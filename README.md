@@ -1,6 +1,4 @@
-# machmallow 🔥🧁
-
-*Soft on the outside, supersonic on the inside.*
+# machmallow
 
 A 2D compressible CFD solver (Euler and Navier–Stokes) with block-structured
 hybrid CPU/GPU AMR, written from scratch in C++/Metal for Apple Silicon.
