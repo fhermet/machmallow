@@ -885,15 +885,41 @@ normal velocity, slip). First brick laid:
   **2.4e-7** over the first 3 steps, L1 within 3 %.
   Found on the way, fixed: `AmrGpuMLCut` / `AmrGpuCut::maxStableDtAll`
   ignored the diffusion limit (static viscous cut cells on `hybrid` could be
-  run above their stable step; CPU 5.0e-3 vs GPU 1.1e-2 on the gate). Found,
-  NOT fixed (static scheme, outside this increment): the no-slip cut-cell row
-  develops a noise ALONG the wall, ±1 % of the wall speed on an x-invariant
-  flow, seeded by rounding, bounded by the limiter, identical on the static
-  path. Suspect: the traction uses the velocity extrapolated to the wall with
-  the LSQ gradient (a feedback through the neighbours) rather than the cell
-  value. It caps the wall at first order and makes CPU/GPU runs separate
-  after a few steps (hence the 3-step lock-step) — to be revisited together
-  with the wall-shear order (`cutcell_viscous`, `blasius` to re-baseline).
+  run above their stable step; CPU 5.0e-3 vs GPU 1.1e-2 on the gate).
+
+  **Wall shear and noise along no-slip walls, fixed**
+  (`fix/cutcell-wall-shear`; gates `cutcell_moving_viscous`,
+  `cutcell_moving_gpu`, `cutcell_viscous` re-baselined). The first-order
+  no-slip wall and the "noise along the wall" reported with increment 7 were
+  four separate defects of the cut-cell scheme, static path included:
+  1. **Wall shear.** The traction divided the velocity extrapolated TO the
+     wall by the centre-to-wall distance, which shifts the wall by up to half
+     a cell (measured on Rayleigh: u_cut/u_next = 0.484 against the 0.481 this
+     predicts, exact 0.317). It now takes the velocity at a probe point inside
+     the fluid, at the distance it divides by (`wallProbeDistance`; CPU static
+     O1/O2, `moving::rate`, kernels `cc_dc_o2`, `mv_du`).
+  2. **Limiter.** Barth–Jespersen with an exact bound flips between 0 and 1
+     on the last bit wherever a field is invariant along one direction: this
+     was the noise (±1–2 % of the wall speed), not an instability of the
+     wall. It now has a tolerance of a few tens of ulp — relative to the
+     smaller bound for ρ and p (positivity next to a vacuum, checked on the
+     Mach 2 cylinder start-up), to the signal speed for the velocities.
+  3. **Base-grid gradient ghosts** stayed zero: the viscous tangential
+     derivatives were halved on every face of the domain boundary. Now the
+     periodic image, otherwise the nearest interior cell (same fallback for
+     patch ghosts without a sibling, viscous runs only).
+  4. **Base-grid redistribution, periodic in x**: the edge columns averaged
+     over ghosts holding D^c = 0 and lost what they shed there. The ghost
+     columns now hold their periodic image (static and moving paths, CPU and
+     GPU). Non-periodic edges are unchanged (nothing shed across them).
+  Rayleigh, L1(u)/W at N = 128, before → after: sliding 1.9e-3 → **3.1e-5**
+  (order 2.2), advancing 2.0e-3 → **1.3e-4** (2.1), retreating 1.8e-3 →
+  **1.4e-4** (1.9); variation along the wall **0** (new check); moving path
+  vs static path 2e-5 → 1.7e-6. `cutcell_viscous`: 2.7e-3 → 8.6e-4 at N = 96,
+  order 1.53 → 1.84. CPU/GPU lock-step: viscous Rayleigh over the WHOLE run
+  1.9e-4 → **6e-7**, shock piston 2.9e-4 → **3.5e-6** (the limiter flips were
+  what separated the two). Thresholds tightened accordingly. Whole CI + every
+  `cutcell_*` gate: 50/50 PASS.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 

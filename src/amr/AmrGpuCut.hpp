@@ -423,11 +423,51 @@ private:
                 if (pi >= 0) {
                     gx[pidx_(i, j)] = pool_.poolGdx(patches[pi].slot)[pidx_(si, sj)];
                     gy[pidx_(i, j)] = pool_.poolGdy(patches[pi].slot)[pidx_(si, sj)];
+                } else if (cfg_.mu > 0) { // viscous tangential derivatives
+                    const std::size_t c =
+                        pidx_(std::clamp(i, NG, NG + nf_ - 1),
+                              std::clamp(j, NG, NG + nf_ - 1));
+                    gx[pidx_(i, j)] = gx[c];
+                    gy[pidx_(i, j)] = gy[c];
                 } else {
                     gx[pidx_(i, j)] = Cons{0, 0, 0, 0};
                     gy[pidx_(i, j)] = Cons{0, 0, 0, 0};
                 }
             }
+    }
+
+    // Base-grid 2nd-order divergence with its ghost exchanges (cf. Amr2):
+    // gradient ghosts (periodic image, else nearest interior cell) in a
+    // viscous run, periodic D^c ghost columns. One CPU pass (a
+    // synchronisation) only where it changes something.
+    void baseDivO2_() {
+        std::function<void()> afterGrad, afterDc;
+        if (cfg_.mu > 0)
+            afterGrad = [&] {
+                Cons* gx = coarse_.gdxData();
+                Cons* gy = coarse_.gdyData();
+                for (int j = 0; j < ny_ + 2 * NG; ++j)
+                    for (int i = 0; i < nx_ + 2 * NG; ++i) {
+                        if (i >= NG && i < NG + nx_ && j >= NG && j < NG + ny_)
+                            continue;
+                        int si = i - NG;
+                        const int sj = std::clamp(j - NG, 0, ny_ - 1);
+                        si = cfg_.periodicX ? (si % nx_ + nx_) % nx_
+                                            : std::clamp(si, 0, nx_ - 1);
+                        gx[cidx_(i, j)] = gx[cidx_(NG + si, NG + sj)];
+                        gy[cidx_(i, j)] = gy[cidx_(NG + si, NG + sj)];
+                    }
+            };
+        if (cfg_.periodicX)
+            afterDc = [&] {
+                Cons* f = coarse_.dcData();
+                for (int j = NG; j < NG + ny_; ++j)
+                    for (int k = 0; k < NG; ++k) {
+                        f[cidx_(k, j)] = f[cidx_(k + nx_, j)];
+                        f[cidx_(NG + nx_ + k, j)] = f[cidx_(NG + k, j)];
+                    }
+            };
+        coarse_.divO2(afterGrad, afterDc);
     }
 
     // One composite 2nd-order divergence of every patch (no update): GPU
@@ -465,7 +505,7 @@ private:
         // ---- stage 1 ----
         fillPhysicalGhosts(c, t);
         fillAllPatchGhosts_(t, Real(-1));
-        coarse_.divO2();
+        baseDivO2_();
         std::vector<Cons> Fc1x(coarse_.fxData(), coarse_.fxData() + coarseN_());
         std::vector<Cons> Fc1y(coarse_.fyData(), coarse_.fyData() + coarseN_());
         std::vector<std::vector<Cons>> pF1x(np), pF1y(np);
@@ -483,7 +523,7 @@ private:
         // ---- stage 2 ----
         fillPhysicalGhosts(c, t + dt);
         fillAllPatchGhosts_(t + dt, Real(-1));
-        coarse_.divO2();
+        baseDivO2_();
         if (np) fineDivergenceO2_(active);
         coarse_.rk2Stage2(dt);
         if (np) pool_.rk2Stage2Pool(dt, active);
@@ -554,12 +594,12 @@ private:
 
         // base RK2 over dtC, averaged flux in cutFxC_/cutFyC_ (CPU copies)
         fillPhysicalGhosts(c, t);
-        coarse_.divO2();
+        baseDivO2_();
         std::vector<Cons> Fc1x(coarse_.fxData(), coarse_.fxData() + coarseN_());
         std::vector<Cons> Fc1y(coarse_.fyData(), coarse_.fyData() + coarseN_());
         coarse_.rk2Stage1(dtC);
         fillPhysicalGhosts(c, t + dtC);
-        coarse_.divO2();
+        baseDivO2_();
         coarse_.rk2Stage2(dtC);
         std::vector<Cons> Fcx(coarse_.fxData(), coarse_.fxData() + coarseN_());
         std::vector<Cons> Fcy(coarse_.fyData(), coarse_.fyData() + coarseN_());

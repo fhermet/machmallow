@@ -216,6 +216,11 @@ inline float4 recon(float4 w, float4 gdx, float4 gdy, float ox, float oy) {
 // The fluid fraction is read through a float view of the geometry buffer
 // (vol[id * vs + vo]): CCMom has it at (8, 0), the moving-geometry record
 // MVMom at (16, 0) for t^n and (16, 1) for t^{n+1}.
+// No-slip wall shear probe distance (mirror of solver/CutCell2D.hpp).
+inline float wallProbeDistance(float ox, float oy, float nx, float ny,
+                               float dx) {
+    return max(-(ox * nx + oy * ny), 0.5f * dx);
+}
 inline void ccGradBody(device const float4* q, device const float* vol, int vs,
                        int vo, device float4* Gdx, device float4* Gdy,
                        int tx, float dx, float dy, int base, int i, int j) {
@@ -245,6 +250,13 @@ inline void ccGradBody(device const float4* q, device const float* vol, int vs,
         for (int c = 0; c < 4; ++c) {
             const float gx = (Syy * bx[c] - Sxy * by[c]) / det;
             const float gy = (Sxx * by[c] - Sxy * bx[c]) / det;
+            // tolerance of a few tens of ulp: an exact bound flips the
+            // limiter on rounding (cf. lsqGradients)
+            const float tol =
+                (c == 1 || c == 2)
+                    ? 2e-6f * (fabs(wc.y) + fabs(wc.z) +
+                               sqrt(GAMMA * wc.w / wc.x))
+                    : 2e-6f * min(whi[c], wlo[c]);
             float phi = 1.0f;
             for (int dj = -1; dj <= 1; ++dj)
                 for (int di = -1; di <= 1; ++di) {
@@ -254,8 +266,8 @@ inline void ccGradBody(device const float4* q, device const float* vol, int vs,
                     const float d = gx * (float(di) * dx) +
                                     gy * (float(dj) * dy);
                     float lim = 1.0f;
-                    if (d > 1e-30f) lim = min(1.0f, (whi[c] - wc[c]) / d);
-                    else if (d < -1e-30f) lim = min(1.0f, (wlo[c] - wc[c]) / d);
+                    if (d > tol) lim = min(1.0f, (whi[c] - wc[c] + tol) / d);
+                    else if (d < -tol) lim = min(1.0f, (wlo[c] - wc[c] - tol) / d);
                     phi = min(phi, lim);
                 }
             gdx[c] = phi * gx; gdy[c] = phi * gy;
@@ -343,12 +355,14 @@ inline void ccDcO2Body(device const float4* q, device const CCMom* geo,
     if (kc < 1.0f - TINY && m.ebArea > TINY) {
         const float4 w = recon(toPrim(q[id]), Gdx[id], Gdy[id], m.pad0, m.pad1);
         float4 feb = ebWallFlux(w, -m.ebnx, -m.ebny);
-        if (P.mu > 0.0f) { // no-slip EB traction (tangential shear / wall dist)
-            const float dn =
-                max(fabs(m.pad0 * m.ebnx + m.pad1 * m.ebny), 0.25f * P.dx);
-            const float un = w.y * m.ebnx + w.z * m.ebny;
-            feb.y += P.mu * (w.y - un * m.ebnx) / dn;
-            feb.z += P.mu * (w.z - un * m.ebny) / dn;
+        if (P.mu > 0.0f) { // no-slip EB traction, velocity at the probe point
+            const float dn = wallProbeDistance(m.pad0, m.pad1, m.ebnx, m.ebny,
+                                               P.dx);
+            const float4 wp = recon(toPrim(q[id]), Gdx[id], Gdy[id],
+                                    m.pad0 + dn * m.ebnx, m.pad1 + dn * m.ebny);
+            const float un = wp.y * m.ebnx + wp.z * m.ebny;
+            feb.y += P.mu * (wp.y - un * m.ebnx) / dn;
+            feb.z += P.mu * (wp.z - un * m.ebny) / dn;
         }
         dU -= m.ebArea * feb;
     }
@@ -675,12 +689,17 @@ inline void mvDuBody(device const float4* q, device const MVMom* M,
                       P.stage == 0 ? m.cy0 : m.cy1);
         float4 fw = ebMovingWallFlux(w, m.nox, m.noy, m.wx, m.wy);
         if (P.mu > 0.0f) { // no-slip traction RELATIVE to the wall + its work
+            // velocity at the probe point (cf. wallProbeDistance)
             const float cx = P.stage == 0 ? m.cx0 : m.cx1;
             const float cy = P.stage == 0 ? m.cy0 : m.cy1;
-            const float dn = cut ? max(fabs(cx * m.nox + cy * m.noy),
-                                       0.25f * P.dx)
+            const float dn = cut ? wallProbeDistance(cx, cy, -m.nox, -m.noy,
+                                                     P.dx)
                                  : 0.5f * P.dx;
-            const float ru = w.y - m.wx, rv = w.z - m.wy;
+            float4 wp = w;
+            if (cut)
+                wp = recon(toPrim(q[id]), Gdx[id], Gdy[id], cx - dn * m.nox,
+                           cy - dn * m.noy);
+            const float ru = wp.y - m.wx, rv = wp.z - m.wy;
             const float rn = ru * m.nox + rv * m.noy;
             const float tx = P.mu * (ru - rn * m.nox) / dn;
             const float ty = P.mu * (rv - rn * m.noy) / dn;

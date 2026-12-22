@@ -367,7 +367,11 @@ private:
             for (int j = 0; j < g.toty(); ++j)
                 for (int i = 0; i < g.totx(); ++i) {
                     int si, sj;
-                    if (interior(g, i, j) ||
+                    // base grid, periodic in x: the x-ghost columns are the
+                    // image of interior cells (exchanged in `composite`)
+                    const bool img = !u.p && cfg_.periodicX && j >= NG &&
+                                     j < NG + g.ny;
+                    if (interior(g, i, j) || img ||
                         (u.p && siblingCell_(l, *u.p, i, j, si, sj)))
                         u.own[g.idx(i, j)] = 1;
                 }
@@ -386,8 +390,10 @@ private:
         const auto gradients = [&](int stage) {
             if (!o2) return; // gradient buffers stay zero: 1st order
             dev->mvGradPhase(stage, act);
-            for (Unit& u : us)
+            for (Unit& u : us) {
                 if (u.p) fillPatchGradGhosts_(l, *u.p);
+                else fillBaseGradGhosts_(dev->mvGdx(-1), dev->mvGdy(-1));
+            }
         };
         const auto prepare = [&](int stage, double tt, Real th) {
             gradients(stage);
@@ -416,6 +422,7 @@ private:
             const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
             for (Unit& u : us) {
                 if (u.p) fillPatchDcGhosts_(l, *u.p);
+                else if (cfg_.periodicX) baseWrapX_(dev->mvDc(-1));
                 std::memset(dev->mvExtra(u.slot), 0, n * sizeof(Cons));
             }
             for (Unit& u : us) { // freshly covered cells: hand M1 over
@@ -451,6 +458,7 @@ private:
                         d = d + ex[pidx_(i, j)];
                     }
             }
+            if (l == 0 && cfg_.periodicX) baseFoldX_(dev->mvExtra(-1));
             dev->mvUpdatePhase(dt, act);
         };
 
@@ -494,6 +502,53 @@ private:
         Grid tmp(g.nx, g.ny, g.x0, g.y0, g.nx * g.dx, g.ny * g.dy);
         return cutcell::buildPolygons(tmp, bodiesAt(tGeo_ + horizon_),
                                       lattice_());
+    }
+
+    // ---- base-grid ghosts of the cut-cell operator (cf. AmrML) -----------
+    // Gradient ghosts: periodic image, otherwise the nearest interior cell
+    // (the viscous face fluxes average the gradients of both cells of a face).
+    void fillBaseGradGhosts_(Cons* gx, Cons* gy) const {
+        for (int j = 0; j < ny_ + 2 * NG; ++j)
+            for (int i = 0; i < ctxs_; ++i) {
+                if (i >= NG && i < NG + nx_ && j >= NG && j < NG + ny_)
+                    continue;
+                int si = i - NG;
+                const int sj = std::clamp(j - NG, 0, ny_ - 1);
+                si = cfg_.periodicX ? (si % nx_ + nx_) % nx_
+                                    : std::clamp(si, 0, nx_ - 1);
+                gx[cidx_(i, j)] = gx[cidx_(NG + si, NG + sj)];
+                gy[cidx_(i, j)] = gy[cidx_(NG + si, NG + sj)];
+            }
+    }
+    // x-ghost columns of a base-grid field <- their periodic image
+    void baseWrapX_(Cons* f) const {
+        for (int j = NG; j < NG + ny_; ++j)
+            for (int k = 0; k < NG; ++k) {
+                f[cidx_(k, j)] = f[cidx_(k + nx_, j)];
+                f[cidx_(NG + nx_ + k, j)] = f[cidx_(NG + k, j)];
+            }
+    }
+    // what landed in the x-ghost columns goes to their periodic image
+    void baseFoldX_(Cons* f) const {
+        for (int j = NG; j < NG + ny_; ++j)
+            for (int k = 0; k < NG; ++k) {
+                Cons& lo = f[cidx_(k, j)];
+                Cons& hi = f[cidx_(NG + nx_ + k, j)];
+                f[cidx_(k + nx_, j)] = f[cidx_(k + nx_, j)] + lo;
+                f[cidx_(NG + k, j)] = f[cidx_(NG + k, j)] + hi;
+                lo = hi = Cons{0, 0, 0, 0};
+            }
+    }
+    // Base-grid 2nd-order divergence with its ghost exchanges; a CPU pass
+    // (one synchronisation) only where it changes something.
+    void baseDivO2_() {
+        std::function<void()> afterGrad, afterDc;
+        if (cfg_.mu > 0)
+            afterGrad = [&] {
+                fillBaseGradGhosts_(coarse_.gdxData(), coarse_.gdyData());
+            };
+        if (cfg_.periodicX) afterDc = [&] { baseWrapX_(coarse_.dcData()); };
+        coarse_.divO2(afterGrad, afterDc);
     }
 
     // ---- composite cut-cell advance of one level (no reflux) -------------
@@ -557,7 +612,8 @@ private:
     }
 
     // Fill patch p's gradient ghosts from same-level siblings (2nd-order at
-    // seams); no sibling -> zeroed (constant reconstruction there).
+    // seams); no sibling -> zeroed (constant reconstruction there), or, in a
+    // viscous run, the nearest interior cell (cf. AmrML).
     void fillPatchGradGhosts_(int l, const Patch& p) {
         Level& L = lvls_[l - 1];
         Cons* gx = L.pool->poolGdx(p.slot);
@@ -571,6 +627,12 @@ private:
                 if (s) {
                     gx[pidx_(i, j)] = L.pool->poolGdx(s->slot)[pidx_(si, sj)];
                     gy[pidx_(i, j)] = L.pool->poolGdy(s->slot)[pidx_(si, sj)];
+                } else if (cfg_.mu > 0) {
+                    const std::size_t c =
+                        pidx_(std::clamp(i, NG, NG + nf_ - 1),
+                              std::clamp(j, NG, NG + nf_ - 1));
+                    gx[pidx_(i, j)] = gx[c];
+                    gy[pidx_(i, j)] = gy[c];
                 } else {
                     gx[pidx_(i, j)] = Cons{0, 0, 0, 0};
                     gy[pidx_(i, j)] = Cons{0, 0, 0, 0};
@@ -593,7 +655,7 @@ private:
     // registers so the existing reflux stays conservative.
     void advanceCutLevelO2_(int l, Real dt, double tS2, Real thetaS2) {
         if (l == 0) {
-            coarse_.divO2();
+            baseDivO2_();
             std::vector<Cons> F1x(coarse_.fxData(),
                                   coarse_.fxData() + coarseN_());
             std::vector<Cons> F1y(coarse_.fyData(),
@@ -601,7 +663,7 @@ private:
             coarse_.rk2Stage1(dt);
             GridRef b = coarseRef();
             fillPhysicalGhosts(b, tS2);
-            coarse_.divO2();
+            baseDivO2_();
             coarse_.rk2Stage2(dt);
             avgInPlace_(const_cast<Cons*>(coarse_.fxData()), F1x.data(),
                         coarseN_());

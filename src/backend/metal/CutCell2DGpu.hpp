@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <functional>
 #include <vector>
 
 namespace mm {
@@ -188,18 +189,33 @@ public:
     }
     // 2nd-order FRD'd divergence D from the current state (grad -> flux ->
     // D^c -> hybrid). Ghosts filled by the caller.
-    void divO2() {
+    // `afterGrad` / `afterDc` (optional): CPU work on the shared buffers
+    // between the phases — gradient ghosts, D^c ghosts — as an AMR base grid
+    // needs it; each one costs a synchronisation.
+    void divO2(const std::function<void()>& afterGrad = {},
+               const std::function<void()>& afterDc = {}) {
         const Params p{tx_,  ty_,        nx_,        ny_, float(dx_),
                        float(dy_), 0, 0, float(mu_), float(kT_)};
         MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
+        const auto sync = [&](const std::function<void()>& f) {
+            if (!f) return;
+            cmd->commit();
+            cmd->waitUntilCompleted();
+            f();
+            cmd = ctx_.queue()->commandBuffer();
+        };
         encode(cmd, grad_, {q_, geo_, Gdx_, Gdy_}, p, nx_, ny_);
+        sync(afterGrad);
         encode(cmd, fluxXo2_, {q_, geo_, Gdx_, Gdy_, Fx_}, p, nx_ + 1, ny_);
         encode(cmd, fluxYo2_, {q_, geo_, Gdx_, Gdy_, Fy_}, p, nx_, ny_ + 1);
         encode(cmd, dcO2_, {q_, geo_, Gdx_, Gdy_, Fx_, Fy_, Dc_}, p, nx_, ny_);
+        sync(afterDc);
         encode(cmd, hybrid_, {geo_, Dc_, D_}, p, nx_, ny_);
         cmd->commit();
         cmd->waitUntilCompleted();
     }
+    Cons* gdxData() { return static_cast<Cons*>(Gdx_->contents()); }
+    Cons* gdyData() { return static_cast<Cons*>(Gdy_->contents()); }
     // RK2 stage 1: save q^n, then q <- floor(q + dt D). Call divO2() first.
     void rk2Stage1(Real dt) {
         std::memcpy(qn_->contents(), q_->contents(),

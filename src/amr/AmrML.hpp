@@ -481,7 +481,10 @@ private:
                 }
     }
     // Fill patch p's gradient ghosts from same-level siblings (2nd-order
-    // reconstruction at sibling seams); no sibling -> stays 0 (constant there).
+    // reconstruction at sibling seams); no sibling -> stays 0 (constant
+    // there), or, in a viscous run, the nearest interior cell: the viscous
+    // face fluxes average the gradients of both cells of a face, a zero
+    // ghost would halve the tangential derivatives on coarse-fine faces.
     void fillPatchGradGhosts_(int l, Patch& p) {
         for (int j = 0; j < p.grid.toty(); ++j)
             for (int i = 0; i < p.grid.totx(); ++i) {
@@ -491,6 +494,58 @@ private:
                 if (Patch* s = siblingCell_(l, p, i, j, si, sj))
                     p.cutGrad[p.grid.idx(i, j)] =
                         s->cutGrad[s->grid.idx(si, sj)];
+                else if (cfg_.mu > 0) // viscous tangential derivatives
+                    p.cutGrad[p.grid.idx(i, j)] = p.cutGrad[p.grid.idx(
+                        std::clamp(i, NG, NG + nf_ - 1),
+                        std::clamp(j, NG, NG + nf_ - 1))];
+            }
+    }
+    // Gradient ghosts of the base grid: periodic image, otherwise the
+    // nearest interior cell. The viscous face fluxes average the gradients of
+    // the two cells of a face for the tangential derivatives: a zero ghost
+    // gradient would halve the shear on every face of the domain boundary.
+    void fillBaseGradGhosts_(std::vector<PrimGrad>& grad) const {
+        const int nx = base.nx, ny = base.ny;
+        for (int j = 0; j < base.toty(); ++j)
+            for (int i = 0; i < base.totx(); ++i) {
+                if (i >= NG && i < NG + nx && j >= NG && j < NG + ny) continue;
+                int si = i - NG, sj = std::clamp(j - NG, 0, ny - 1);
+                si = cfg_.periodicX ? (si % nx + nx) % nx
+                                    : std::clamp(si, 0, nx - 1);
+                grad[base.idx(i, j)] = grad[base.idx(NG + si, NG + sj)];
+            }
+    }
+    // Hybrid divergence of the base grid. Periodic in x: the conservative
+    // divergence of the ghost columns is that of their periodic image, and
+    // what the redistribution sheds into them goes to that image. (Without
+    // this the neighbourhood averages of the edge columns saw D^c = 0 there
+    // and their redistribution was lost.)
+    std::vector<Cons> baseHybridD_(std::vector<Cons> Dc) const {
+        if (!cfg_.periodicX) return cutCellHybridD(base, baseGeo_, Dc);
+        baseWrapX_(Dc);
+        std::vector<Cons> D = cutCellHybridD(base, baseGeo_, Dc);
+        baseFoldX_(D);
+        return D;
+    }
+    // x-ghost columns of a base-grid field <- their periodic image
+    void baseWrapX_(std::vector<Cons>& f) const {
+        const int nx = base.nx;
+        for (int j = NG; j < NG + base.ny; ++j)
+            for (int k = 0; k < NG; ++k) {
+                f[base.idx(k, j)] = f[base.idx(k + nx, j)];
+                f[base.idx(NG + nx + k, j)] = f[base.idx(NG + k, j)];
+            }
+    }
+    // what landed in the x-ghost columns goes to their periodic image
+    void baseFoldX_(std::vector<Cons>& f) const {
+        const int nx = base.nx;
+        for (int j = NG; j < NG + base.ny; ++j)
+            for (int k = 0; k < NG; ++k) {
+                Cons& lo = f[base.idx(k, j)];
+                Cons& hi = f[base.idx(NG + nx + k, j)];
+                f[base.idx(k + nx, j)] = f[base.idx(k + nx, j)] + lo;
+                f[base.idx(NG + k, j)] = f[base.idx(NG + k, j)] + hi;
+                lo = hi = Cons{0, 0, 0, 0};
             }
     }
     // Per-patch 2nd-order composite divergence (records extensive fluxes in
@@ -516,8 +571,8 @@ private:
     void advanceCutLevelO2_(int l, Real dt, double tS2, Real thetaS2) {
         if (l == 0) {
             auto grad = lsqGradients(base, baseGeo_);
-            const std::vector<Cons> D1 = cutCellHybridD(
-                base, baseGeo_,
+            fillBaseGradGhosts_(grad);
+            const std::vector<Cons> D1 = baseHybridD_(
                 cutCellDcO2(base, baseGeo_, grad, baseFx_, baseFy_,
                             SideLeft | SideRight | SideBottom | SideTop,
                             cfg_.mu));
@@ -526,8 +581,8 @@ private:
             applyCutUpdate(base, baseGeo_, D1, dt);
             fillPhysicalGhosts(base, tS2);
             grad = lsqGradients(base, baseGeo_);
-            const std::vector<Cons> D2 = cutCellHybridD(
-                base, baseGeo_,
+            fillBaseGradGhosts_(grad);
+            const std::vector<Cons> D2 = baseHybridD_(
                 cutCellDcO2(base, baseGeo_, grad, baseFx_, baseFy_,
                             SideLeft | SideRight | SideBottom | SideTop,
                             cfg_.mu));
@@ -613,7 +668,12 @@ private:
                     int si, sj;
                     const bool in = i >= NG && i < NG + u.g->nx && j >= NG &&
                                     j < NG + u.g->ny;
-                    if (in || (u.p && siblingCell_(l, *u.p, i, j, si, sj)))
+                    // base grid, periodic in x: the x-ghost columns are the
+                    // image of interior cells (exchanged in `composite`)
+                    const bool img = !u.p && cfg_.periodicX && j >= NG &&
+                                     j < NG + u.g->ny;
+                    if (in || img ||
+                        (u.p && siblingCell_(l, *u.p, i, j, si, sj)))
                         u.s->own[u.g->idx(i, j)] = 1;
                 }
         }
@@ -626,8 +686,10 @@ private:
             if (!o2) return;
             for (Unit& u : us)
                 *u.grad = lsqGradients(*u.g, end ? u.s->M.g1 : u.s->M.g0);
-            for (Unit& u : us)
+            for (Unit& u : us) {
                 if (u.p) fillPatchGradGhosts_(l, *u.p);
+                else fillBaseGradGhosts_(*u.grad);
+            }
         };
         // Gradients on the stage geometry; cells without fluid there but alive
         // during the step get a state by extension, then the ghosts follow.
@@ -685,8 +747,10 @@ private:
                 moving::conservative(*u.g, u.s->M, u.s->dU, dt, own, *u.Dc,
                                      u.s->extra);
             }
-            for (Unit& u : us)
+            for (Unit& u : us) {
                 if (u.p) fillPatchDcGhosts_(l, *u.p);
+                else if (cfg_.periodicX) baseWrapX_(*u.Dc);
+            }
             for (Unit& u : us) {
                 const auto own = [&](int i, int j) {
                     return u.s->own[u.g->idx(i, j)] != 0;
@@ -695,6 +759,11 @@ private:
             }
             scatter(&Patch::cutD, nullptr);
             scatter(nullptr, &MovingScratch::extra);
+            for (Unit& u : us)
+                if (!u.p && cfg_.periodicX) {
+                    baseFoldX_(*u.D);
+                    baseFoldX_(u.s->extra);
+                }
             for (Unit& u : us)
                 moving::apply(*u.g, *u.g, u.s->M, *u.D, u.s->extra, dt);
         };

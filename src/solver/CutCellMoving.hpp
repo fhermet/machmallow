@@ -262,13 +262,14 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
                                : toPrim(g.at(i, j));
             const Real wx = M.wx[g.idx(i, j)], wy = M.wy[g.idx(i, j)];
             Cons fw = ebMovingWallFlux(w, nox, noy, wx, wy);
-            if (visc) { // no-slip traction on the gas RELATIVE to the wall
-                const Real dn =
-                    cut ? std::max(std::fabs((m.eb.cx - g.xc(i)) * nox +
-                                             (m.eb.cy - g.yc(j)) * noy),
-                                   Real(0.25) * dx)
-                        : Real(0.5) * dx;
-                const Real ru = w.u - wx, rv = w.v - wy;
+            if (visc) { // no-slip traction on the gas RELATIVE to the wall,
+                        // velocity at the probe point (cf. wallProbeDistance)
+                const Real ox = m.eb.cx - g.xc(i), oy = m.eb.cy - g.yc(j);
+                const Real dn = cut ? wallProbeDistance(ox, oy, -nox, -noy, dx)
+                                    : Real(0.5) * dx;
+                const Prim wp = cut ? state(i, j, ox - dn * nox, oy - dn * noy)
+                                    : w;
+                const Real ru = wp.u - wx, rv = wp.v - wy;
                 const Real rn = ru * nox + rv * noy;
                 const Real tx = mu * (ru - rn * nox) / dn;
                 const Real ty = mu * (rv - rn * noy) / dn;
