@@ -132,8 +132,14 @@ velocity), or **no-slip (adherent)** walls as soon as `mu > 0` (the viscous
 fluxes impose zero wall velocity — validated on Blasius, gate
 `immersed_noslip`). The shapes are the IC region shapes — `rect`, `circle`,
 `halfplane`, `band`, `sinex` — plus **`triangle x1 y1 x2 y2 x3 y3`** (three
-vertices, any order), without the `: NAME` (a solid has no state) or `speed`
-(static).
+vertices, any order) and **`polygon x1 y1 x2 y2 ... xn yn`** (the outline of
+a body: at least 3 vertices, in order around it, either way, not closed),
+without the `: NAME` (a solid has no state) or `speed` (static).
+
+A polygon may be **concave**, but its edges must not cross or touch each
+other (rejected at parse time, like a repeated vertex or a zero area). Curved
+shapes are given as polylines. Keep the whole region on one line (`#` and `;`
+start a comment).
 
 ```ini
 [solid]
@@ -163,8 +169,8 @@ boundary**: each cell knows its fluid volume fraction, its face apertures and
 its wall segment (2nd order, viscous-capable, AMR at any depth on `cpu` and
 `hybrid`; the boundary band is refined automatically).
 
-The `[solid]` regions must be `circle`, `halfplane`, `rect` or `triangle`
-(not `band` / `sinex`). Several regions are combined into **one** geometry:
+The `[solid]` regions must be `circle`, `halfplane`, `rect`, `triangle` or
+`polygon` (not `band` / `sinex`). Several regions are combined into **one** geometry:
 they may **touch** (a ramp against a box makes a trapezoid) but must **not
 overlap**, and two distinct bodies should stay at least one cell apart. A body
 standing on a domain wall should continue beyond it, so the ghost cells under
@@ -177,9 +183,24 @@ region.2 = rect 13 20 -1 0.2           # body, continued below the floor y = 0
 region.3 = rect 12 13 -1 0             # block under the ramp
 ```
 
+Prefer **one `polygon`** to an assembly of touching pieces whenever a body
+has a single outline:
+
+```ini
+[solid]
+# the same body as above, by its outline
+region.1 = polygon 12 0 13 0.2 20 0.2 20 -1 12 -1
+```
+
+Besides being simpler to write, it is more accurate: where two pieces end on
+the same cell face (here the ramp and the box at x = 13, y = 0.2), the
+assembly counts the solid part of that face twice and closes it too much (in
+the cell holding the corner, 0.6 instead of 0.8 in the gate `casedef_test`);
+the polygon has the exact aperture.
+
 Edges lying on cell faces (a box aligned with the grid) are exact walls. See
-`cases/cylinder_cutcell.ini` and `cases/train_tunnel_cutcell.ini` (gate
-`cutcell_poly`).
+`cases/cylinder_cutcell.ini`, `cases/train_tunnel_cutcell.ini` and
+`cases/ogive_cutcell.ini` (gates `cutcell_poly`, `casedef_test`).
 
 ### Moving bodies: `velocity.N`
 
@@ -203,8 +224,8 @@ region.2 = rect 18 60 1 9   # no velocity: static (a tunnel, a wall)
 
 The wall does work on the gas (moving-wall flux), cells are covered and
 uncovered conservatively, and the refined band follows the body. Limits of the
-moving path: `rect` and `triangle` regions only (every region of the case,
-moving or not), single gas, `scheme = muscl`. With `mu > 0` the moving wall is
+moving path: `rect`, `triangle` and `polygon` regions only (every region of
+the case, moving or not), single gas, `scheme = muscl`. With `mu > 0` the moving wall is
 no-slip (the gas sticks to it and receives the work of the wall shear),
 second-order like the static cut cells. It runs on the
 multi-level classes (`cpu` and `hybrid`), and the time step is also limited so

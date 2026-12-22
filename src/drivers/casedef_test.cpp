@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 namespace {
 
@@ -254,6 +255,114 @@ bool gate6_gravityGpuParity() {
 
 } // namespace
 
+// ---- gate 7: polygon solid regions --------------------------------------------
+// "polygon x1 y1 ... xn yn" in [solid]: exact cut-cell moments whatever the
+// orientation, same geometry as the rect + triangle assembly it replaces,
+// Region::inside consistent with the moments, translation as a moving body,
+// and malformed polygons rejected.
+bool gate7_polygon() {
+    const auto parse = [](const std::string& solid) {
+        const std::string path = "/tmp/mm_casedef_polygon.ini";
+        std::FILE* f = std::fopen(path.c_str(), "w");
+        std::fputs(("[domain]\nx0 = 0\nx1 = 1\ny0 = 0\ny1 = 1\n[grid]\n"
+                    "nx = 16\nny = 16\n[state.a]\nrho = 1\nu = 0\nv = 0\n"
+                    "p = 1\n[ic]\ndefault = a\n[bc]\nleft = transmissive\n"
+                    "right = transmissive\nbottom = transmissive\n"
+                    "top = transmissive\n[solid]\n" + solid).c_str(), f);
+        std::fclose(f);
+        return CaseDef::parse(Config::load(path));
+    };
+    const int N = 64;
+    const double h = 1.0 / N;
+    // concave arrow, both orientations: area and agreement
+    const CaseDef ccw = parse(
+        "region.1 = polygon 0.2 0.2 0.8 0.5 0.2 0.8 0.45 0.5\n");
+    const CaseDef cw = parse(
+        "region.1 = polygon 0.2 0.2 0.45 0.5 0.2 0.8 0.8 0.5\n");
+    const double exact = 0.5 * std::fabs(
+        (0.2 * 0.5 - 0.8 * 0.2) + (0.8 * 0.8 - 0.2 * 0.5) +
+        (0.2 * 0.5 - 0.45 * 0.8) + (0.45 * 0.2 - 0.2 * 0.5));
+    double area = 0, dOrient = 0;
+    long badInside = 0;
+    for (int j = 0; j < N; ++j)
+        for (int i = 0; i < N; ++i) {
+            const double x0 = i * h, y0 = j * h;
+            const CellMoments a = ccw.cutCellMoments(x0, x0 + h, y0, y0 + h);
+            const CellMoments b = cw.cutCellMoments(x0, x0 + h, y0, y0 + h);
+            area += (1 - double(a.vol)) * h * h;
+            dOrient = std::max({dOrient, std::fabs(double(a.vol - b.vol)),
+                                std::fabs(double(a.apXlo - b.apXlo)),
+                                std::fabs(double(a.apYlo - b.apYlo))});
+            const bool in = ccw.solidAt(Real(x0 + 0.5 * h), Real(y0 + 0.5 * h));
+            if ((a.vol <= 0 && !in) || (a.vol >= 1 && in)) ++badInside;
+        }
+    const double eArea = std::fabs(area - exact);
+    // one polygon == the touching rect + triangle pieces it replaces
+    const CaseDef one = parse(
+        "region.1 = polygon 0.25 0 0.4375 0.3 0.8125 0.3 0.8125 -1 "
+        "0.25 -1\n");
+    const CaseDef many = parse(
+        "region.1 = triangle 0.25 0 0.4375 0 0.4375 0.3\n"
+        "region.2 = rect 0.4375 0.8125 -1 0.3\n"
+        "region.3 = rect 0.25 0.4375 -1 0\n");
+    // Same volumes everywhere, same apertures away from the junction of the
+    // pieces. ON the junction face (x = 0.4375, where the triangle and the
+    // rect both end at y = 0.3) the assembly counts the solid part of the
+    // face twice; the single polygon has the exact aperture there.
+    double dPieces = 0, eJunction = 1;
+    long apOff = 0;
+    for (int j = -2; j < N; ++j)
+        for (int i = 0; i < N; ++i) {
+            const double x0 = i * h, y0 = j * h;
+            const CellMoments a = one.cutCellMoments(x0, x0 + h, y0, y0 + h);
+            const CellMoments b = many.cutCellMoments(x0, x0 + h, y0, y0 + h);
+            dPieces = std::max(dPieces, std::fabs(double(a.vol - b.vol)));
+            const double dAp =
+                std::max({std::fabs(double(a.apXlo - b.apXlo)),
+                          std::fabs(double(a.apXhi - b.apXhi)),
+                          std::fabs(double(a.apYlo - b.apYlo)),
+                          std::fabs(double(a.apYhi - b.apYhi))});
+            const bool junction = std::fabs(x0 - 0.4375) < 1e-9 ||
+                                  std::fabs(x0 + h - 0.4375) < 1e-9;
+            if (dAp > 1e-6 && !junction) ++apOff;
+            if (i == 27 && j == 19) // face x = 0.4375, y in [0.296875, 0.3125]
+                eJunction = std::fabs(double(a.apXhi) - (0.3125 - 0.3) / h);
+        }
+    // moving body: the polygon translated, vertex for vertex
+    const CaseDef mv = parse(
+        "region.1 = polygon 0.2 0.2 0.8 0.5 0.2 0.8 0.45 0.5\n"
+        "velocity.1 = 0.5 -0.25\n");
+    const auto b0 = mv.bodiesAt(0), b2 = mv.bodiesAt(2);
+    bool moved = mv.hasMovingSolids() && mv.movingSupported() &&
+                 mv.cutCellSupported() && b2.size() == 1 && b2[0].size() == 4;
+    for (std::size_t k = 0; moved && k < 4; ++k)
+        moved = std::fabs(b2[0][k][0] - b0[0][k][0] - 1.0) < 1e-6 &&
+                std::fabs(b2[0][k][1] - b0[0][k][1] + 0.5) < 1e-6;
+    // rejected
+    const auto throws = [&](const char* solid) {
+        try { parse(solid); } catch (const std::exception&) { return true; }
+        return false;
+    };
+    const bool rej =
+        throws("region.1 = polygon 0.2 0.2 0.8 0.5\n") &&            // 2 pts
+        throws("region.1 = polygon 0.2 0.2 0.8 0.5 0.2\n") &&        // odd
+        throws("region.1 = polygon 0 0 1 1 1 0 0 1\n") &&            // bow tie
+        throws("region.1 = polygon 0 0 1 0 1 0 0 1\n") &&            // repeat
+        throws("region.1 = polygon 0 0 0.5 0.5 1 1\n") &&            // flat
+        throws("region.1 = polygon 0 0 1 0 0.5 0 0.5 1\n");          // fold
+    const bool ok = eArea < 1e-5 && dOrient < 1e-6 && dPieces < 1e-6 &&
+                    apOff == 0 && eJunction < 1e-6 && badInside == 0 &&
+                    moved && rej;
+    std::printf("gate 7 (polygon regions): area error %.2e, CW vs CCW %.2e, "
+                "one polygon vs rect+triangle pieces: volumes %.2e, "
+                "apertures differing away from the junction %ld, exact "
+                "aperture on the junction face %.2e; inside() "
+                "mismatches %ld, moving %s, malformed rejected %s -> %s\n",
+                eArea, dOrient, dPieces, apOff, eJunction, badInside, moved ? "ok" : "WRONG",
+                rej ? "yes" : "NO", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     bool ok = true;
     ok = gate1_sodL1() && ok;
@@ -262,6 +371,7 @@ int main() {
     ok = gate4_rankineHugoniot() && ok;
     ok = gate5_freeFall() && ok;
     ok = gate6_gravityGpuParity() && ok;
+    ok = gate7_polygon() && ok;
     if (!ok) {
         std::fprintf(stderr, "FAIL\n");
         return EXIT_FAILURE;

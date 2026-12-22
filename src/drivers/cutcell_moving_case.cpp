@@ -15,6 +15,7 @@
 //   4. the state ghosts between the two stages filled on the GPU give the
 //      same bits as the CPU fill (every kind of side the GPU handles), and a
 //      side it cannot handle keeps the CPU fill.
+//   5. a concave `polygon` body carried by a uniform flow leaves it uniform.
 
 #include "amr/AmrGpuMLCut.hpp"
 #include "backend/metal/MetalContext.hpp"
@@ -431,6 +432,46 @@ bool ghosts(MetalContext& ctx) {
 
 } // namespace
 
+// ---- 5. polygon region, moving --------------------------------------------------
+// A concave "polygon" body carried by a uniform flow (same velocity) must
+// leave it uniform: geometry, covered / uncovered cells and wall work of a
+// body given by its outline, through the declarative path.
+bool polygonBody(MetalContext& ctx) {
+    const double u = 0.3, v = 0.1;
+    const Config cfg = fromText(
+        "solid_method = cutcell\n[domain]\nx0 = 0\nx1 = 1\ny0 = 0\ny1 = 1\n"
+        "[grid]\nnx = 32\nny = 32\n"
+        "[state.a]\nrho = 1.4\nu = 0.3\nv = 0.1\np = 1\n[ic]\ndefault = a\n"
+        "[bc]\nleft = transmissive\nright = transmissive\n"
+        "bottom = transmissive\ntop = transmissive\n"
+        "[solid]\n"
+        "region.1 = polygon 0.20 0.22 0.52 0.36 0.21 0.50 0.33 0.36\n"
+        "velocity.1 = 0.3 0.1\n"
+        "[amr]\nlevels = 3\nblock = 4\nsubcycle = true\n"
+        "tag_threshold = 1e30\nregrid_every = 2\n");
+    const CaseDef cd = CaseDef::parse(cfg);
+    double err = 0;
+    std::size_t cells = 0;
+    const Run r = runCase(ctx, cfg, cd, {0.8},
+        [&](const AmrGpuMLCut& amr, const Run& run, double) {
+            forComposite(amr, run.levels, run.bc,
+                [&](const GridRef& g, const cutcell::Geometry& geo, int i,
+                    int j) {
+                    if (geo.at(i, j).vol <= Real(1e-9)) return;
+                    const Prim w = toPrim(g.at(i, j));
+                    ++cells;
+                    err = std::max({err, std::fabs(double(w.rho) - 1.4) / 1.4,
+                                    std::fabs(double(w.u) - u),
+                                    std::fabs(double(w.v) - v),
+                                    std::fabs(double(w.p) - 1.0)});
+                });
+        });
+    std::printf("concave polygon body carried by a uniform flow, 3 subcycled "
+                "levels (%d steps, %zu fluid cells): max deviation %.3e\n",
+                r.steps, cells, err);
+    return err < 1e-5 && cells > 1000 && r.steps > 40;
+}
+
 int main(int argc, char** argv) {
     const std::string dir = argc > 1 ? argv[1] : std::string("cases");
     MetalContext ctx;
@@ -439,6 +480,7 @@ int main(int argc, char** argv) {
     ok = piston(ctx, dir) && ok;
     ok = tunnel(ctx, dir) && ok;
     ok = ghosts(ctx) && ok;
+    ok = polygonBody(ctx) && ok;
     std::printf(ok ? "PASS\n" : "FAIL\n");
     return ok ? 0 : 1;
 }
