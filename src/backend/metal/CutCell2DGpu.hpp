@@ -9,11 +9,15 @@
 // CPU cutCellStepFluxed oracle.
 
 #include "backend/metal/MetalContext.hpp"
+#include "core/Boundary.hpp"
 #include "core/Grid.hpp"
 #include "geometry/CutCell.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace mm {
 
@@ -75,6 +79,15 @@ public:
         for (MTL::ComputePipelineState* p :
              {gradP_, fluxXo2P_, fluxYo2P_, dcO2P_, rk2P_})
             if (p) p->release();
+        for (int k = 0; k < 2; ++k) {
+            for (MTL::Buffer* b : {mv_[k].M, mv_[k].dUa, mv_[k].dUb,
+                                   mv_[k].extra})
+                if (b) b->release();
+            for (MTL::ComputePipelineState* p :
+                 {mv_[k].grad, mv_[k].fluxX, mv_[k].fluxY, mv_[k].du,
+                  mv_[k].dc, mv_[k].hybrid, mv_[k].apply})
+                if (p) p->release();
+        }
         lib_->release();
     }
     CutCell2DGpu(const CutCell2DGpu&) = delete;
@@ -390,7 +403,277 @@ public:
                std::size_t(slot) * tx_ * ty_;
     }
 
+    // ==== moving cut cells (mirror of solver/CutCellMoving.hpp) =============
+    // The CPU packs one MVMom per cell and per (sub)step (packMoving), fills
+    // the ghosts, gives a state to the uncovered cells and hands the content
+    // of the covered ones over (`extra`); the GPU does the gradients, the
+    // fluxes, the extensive rate dU, D^c, the gathered redistribution and the
+    // update. `active` = pool slots (nullptr: the plain single grid).
+    struct MVMom { // matches struct MVMom in cutcell.metal (64 bytes)
+        float k0 = 1, k1 = 1;
+        float ax = 1, ay = 1;
+        float ebA = 0, nox = 0, noy = 0;
+        float wx = 0, wy = 0;
+        float cx0 = 0, cy0 = 0, cx1 = 0, cy1 = 0;
+        std::int32_t flags = 0;
+        float pad0 = 0, pad1 = 0;
+    };
+    enum : std::int32_t {
+        MV_OWN = 1, MV_ALIVE = 2, MV_CUT0 = 4, MV_CUT1 = 8, MV_CONSTX = 16,
+        MV_CONSTY = 32
+    };
+    struct MVParams {
+        std::int32_t tx, ty, nx, ny;
+        float dx, dy, dt;
+        std::int32_t stride, stage, avg, pad0 = 0, pad1 = 0;
+    };
+
+    // Pack a MovingGeometry for the kernels, with the arithmetic of
+    // moving::rate: averaged apertures closed where a neighbour never holds
+    // fluid, EB vector from their closure. `own`: 1 on the interior and on the
+    // ghosts a sibling owns. `physSides`: edges that are physical boundaries.
+    void packMoving(const cutcell::MovingGeometry& G, Real x0, Real y0,
+                    const std::uint8_t* own, unsigned physSides,
+                    MVMom* out) const {
+        const double tiny = 1e-9;
+        const auto alive = [&](int i, int j) {
+            return G.g0.at(i, j).vol > Real(1e-9) ||
+                   G.g1.at(i, j).vol > Real(1e-9);
+        };
+        const auto ax = [&](int i, int j) -> Real {
+            if (i < 0 || i + 1 >= tx_) return 0;
+            if (!alive(i, j) || !alive(i + 1, j)) return 0;
+            return G.avg.at(i, j).apXhi;
+        };
+        const auto ay = [&](int i, int j) -> Real {
+            if (j < 0 || j + 1 >= ty_) return 0;
+            if (!alive(i, j) || !alive(i, j + 1)) return 0;
+            return G.avg.at(i, j).apYhi;
+        };
+        for (int j = 0; j < ty_; ++j)
+            for (int i = 0; i < tx_; ++i) {
+                const std::size_t id = std::size_t(j) * tx_ + i;
+                MVMom m;
+                const CellMoments& a = G.g0.at(i, j);
+                const CellMoments& b = G.g1.at(i, j);
+                m.k0 = float(a.vol);
+                m.k1 = float(b.vol);
+                m.ax = float(ax(i, j));
+                m.ay = float(ay(i, j));
+                m.wx = float(G.wx[id]);
+                m.wy = float(G.wy[id]);
+                const Real xc = x0 + (Real(i - NG) + Real(0.5)) * dx_;
+                const Real yc = y0 + (Real(j - NG) + Real(0.5)) * dy_;
+                m.flags = 0;
+                if (own[id]) m.flags |= MV_OWN;
+                if (alive(i, j)) {
+                    m.flags |= MV_ALIVE;
+                    const double sx = (double(ax(i, j)) -
+                                       double(ax(i - 1, j))) * double(dy_);
+                    const double sy = (double(ay(i, j)) -
+                                       double(ay(i, j - 1))) * double(dx_);
+                    const double A = std::hypot(sx, sy);
+                    if (A > tiny * double(dx_)) {
+                        m.ebA = float(A);
+                        m.nox = float(-sx / A);
+                        m.noy = float(-sy / A);
+                    }
+                }
+                const Real tR = Real(1e-9);
+                if (a.vol > tR && a.eb.area > tR * dx_) {
+                    m.flags |= MV_CUT0;
+                    m.cx0 = float(a.eb.cx - xc);
+                    m.cy0 = float(a.eb.cy - yc);
+                }
+                if (b.vol > tR && b.eb.area > tR * dx_) {
+                    m.flags |= MV_CUT1;
+                    m.cx1 = float(b.eb.cx - xc);
+                    m.cy1 = float(b.eb.cy - yc);
+                }
+                if ((i < NG && (physSides & SideLeft)) ||
+                    (i + 1 >= NG + nx_ && (physSides & SideRight)))
+                    m.flags |= MV_CONSTX;
+                if ((j < NG && (physSides & SideBottom)) ||
+                    (j + 1 >= NG + ny_ && (physSides & SideTop)))
+                    m.flags |= MV_CONSTY;
+                out[id] = m;
+            }
+    }
+
+    // Allocate the moving path of the plain grid / of the pool (enablePool
+    // first). Gradient and t^n buffers are shared with the 2nd-order path.
+    void enableMoving() { enableMoving_(0, std::size_t(tx_) * ty_); }
+    void enableMovingPool() {
+        enableMoving_(1, std::size_t(tx_) * ty_ * nSlots_);
+    }
+
+    MVMom* mvMom(int slot = -1) { return at_<MVMom>(mvBuf_(slot).M, slot); }
+    Cons* mvDU(int slot = -1) { return at_<Cons>(mvBuf_(slot).dUa, slot); }
+    Cons* mvExtra(int slot = -1) { return at_<Cons>(mvBuf_(slot).extra, slot); }
+    Cons* mvState(int slot = -1) { return at_<Cons>(slot < 0 ? q_ : qP_, slot); }
+    Cons* mvFx(int slot = -1) { return at_<Cons>(slot < 0 ? Fx_ : FxP_, slot); }
+    Cons* mvFy(int slot = -1) { return at_<Cons>(slot < 0 ? Fy_ : FyP_, slot); }
+    Cons* mvDc(int slot = -1) { return at_<Cons>(slot < 0 ? Dc_ : DcP_, slot); }
+    Cons* mvGdx(int slot = -1) {
+        return at_<Cons>(slot < 0 ? Gdx_ : GdxP_, slot);
+    }
+    Cons* mvGdy(int slot = -1) {
+        return at_<Cons>(slot < 0 ? Gdy_ : GdyP_, slot);
+    }
+    // U^n (extended, with ghosts) kept aside across the predictor
+    void mvSaveRef(int slot = -1) {
+        std::memcpy(at_<Cons>(slot < 0 ? qn_ : qnP_, slot), mvState(slot),
+                    std::size_t(tx_) * ty_ * sizeof(Cons));
+    }
+    void mvRestoreRef(int slot = -1) {
+        std::memcpy(mvState(slot), at_<Cons>(slot < 0 ? qn_ : qnP_, slot),
+                    std::size_t(tx_) * ty_ * sizeof(Cons));
+    }
+
+    // LSQ gradients over the fluid cells of g0 (stage 0) or g1 (stage 1).
+    void mvGradPhase(int stage, const std::vector<int>* active = nullptr) {
+        const Mv& m = mvOf_(active);
+        const MVParams p = mvParams_(active, 0, stage, 0);
+        MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
+        mvEncode_(cmd, m.grad, {q(active), m.M, gx(active), gy(active)}, p,
+                  nx_, ny_, active);
+        cmd->commit();
+        cmd->waitUntilCompleted();
+    }
+    // Face fluxes (-> flux registers) + extensive rate dU of the state on the
+    // stage geometry; `second` stores it as the 2nd stage's.
+    void mvRatePhase(int stage, bool second,
+                     const std::vector<int>* active = nullptr) {
+        const Mv& m = mvOf_(active);
+        const MVParams p = mvParams_(active, 0, stage, 0);
+        MTL::Buffer* F = active ? FxP_ : Fx_;
+        MTL::Buffer* H = active ? FyP_ : Fy_;
+        MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
+        mvEncode_(cmd, m.fluxX, {q(active), m.M, gx(active), gy(active), F},
+                  p, nx_ + 1, ny_, active);
+        mvEncode_(cmd, m.fluxY, {q(active), m.M, gx(active), gy(active), H},
+                  p, nx_, ny_ + 1, active);
+        mvEncode_(cmd, m.du,
+                  {q(active), m.M, gx(active), gy(active), F, H,
+                   second ? m.dUb : m.dUa},
+                  p, nx_, ny_, active);
+        cmd->commit();
+        cmd->waitUntilCompleted();
+        if (second) { // dUa <- 0.5 (dUa + dUb): one rate for the CPU hand-over
+            const auto avg = [&](int slot) {
+                Cons* a = at_<Cons>(m.dUa, slot);
+                const Cons* b = at_<Cons>(m.dUb, slot);
+                const std::size_t n = std::size_t(tx_) * ty_;
+                for (std::size_t k = 0; k < n; ++k)
+                    a[k] = Real(0.5) * (a[k] + b[k]);
+            };
+            if (active) for (int sl : *active) avg(sl);
+            else avg(-1);
+        }
+    }
+    // D^c from the rate in dU (interior).
+    void mvDcPhase(Real dt, const std::vector<int>* active = nullptr) {
+        const Mv& m = mvOf_(active);
+        const MVParams p = mvParams_(active, dt, 0, 0);
+        MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
+        mvEncode_(cmd, m.dc,
+                  {q(active), m.M, m.dUa, m.dUb, active ? DcP_ : Dc_}, p, nx_,
+                  ny_, active);
+        cmd->commit();
+        cmd->waitUntilCompleted();
+    }
+    // Hybrid divergence + gathered redistribution, then the update
+    // q <- floor(q + dt D + extra). D^c ghosts and `extra` set by the caller.
+    void mvUpdatePhase(Real dt, const std::vector<int>* active = nullptr) {
+        const Mv& m = mvOf_(active);
+        const MVParams p = mvParams_(active, dt, 0, 0);
+        MTL::Buffer* Dc = active ? DcP_ : Dc_;
+        MTL::Buffer* D = active ? DP_ : D_;
+        MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
+        mvEncode_(cmd, m.hybrid, {m.M, Dc, D}, p, nx_, ny_, active);
+        mvEncode_(cmd, m.apply, {q(active), m.M, D, m.extra}, p, nx_, ny_,
+                  active);
+        cmd->commit();
+        cmd->waitUntilCompleted();
+    }
+
 private:
+    struct Mv { // moving path: [0] plain grid, [1] pool
+        MTL::ComputePipelineState *grad = nullptr, *fluxX = nullptr,
+                                  *fluxY = nullptr, *du = nullptr,
+                                  *dc = nullptr, *hybrid = nullptr,
+                                  *apply = nullptr;
+        MTL::Buffer *M = nullptr, *dUa = nullptr, *dUb = nullptr,
+                    *extra = nullptr;
+    };
+    Mv mv_[2];
+    const Mv& mvOf_(const std::vector<int>* active) const {
+        return mv_[active ? 1 : 0];
+    }
+    const Mv& mvBuf_(int slot) const { return mv_[slot < 0 ? 0 : 1]; }
+    MTL::Buffer* q(const std::vector<int>* a) const { return a ? qP_ : q_; }
+    MTL::Buffer* gx(const std::vector<int>* a) const { return a ? GdxP_ : Gdx_; }
+    MTL::Buffer* gy(const std::vector<int>* a) const { return a ? GdyP_ : Gdy_; }
+    template <class T>
+    T* at_(MTL::Buffer* b, int slot) const {
+        return static_cast<T*>(b->contents()) +
+               (slot < 0 ? 0 : std::size_t(slot) * tx_ * ty_);
+    }
+    MVParams mvParams_(const std::vector<int>* active, Real dt, int stage,
+                       int avg) const {
+        return MVParams{tx_, ty_, nx_, ny_, float(dx_), float(dy_), float(dt),
+                        active ? tx_ * ty_ : 0, stage, avg};
+    }
+    void mvEncode_(MTL::CommandBuffer* cmd, MTL::ComputePipelineState* pso,
+                   std::initializer_list<MTL::Buffer*> bufs, const MVParams& p,
+                   int w, int h, const std::vector<int>* active) {
+        MTL::ComputeCommandEncoder* enc = cmd->computeCommandEncoder();
+        enc->setComputePipelineState(pso);
+        int slot = 0;
+        for (MTL::Buffer* b : bufs) enc->setBuffer(b, 0, slot++);
+        enc->setBytes(&p, sizeof(p), slot++);
+        int z = 1;
+        if (active) {
+            setSlots_(*active);
+            enc->setBuffer(slots_, 0, slot);
+            z = int(active->size());
+        }
+        enc->dispatchThreads(MTL::Size(w, h, z), MTL::Size(16, 16, 1));
+        enc->endEncoding();
+    }
+    void enableMoving_(int k, std::size_t n) {
+        Mv& m = mv_[k];
+        if (m.M) return;
+        const char* sfx = k ? "_pool" : "";
+        const auto pso = [&](const char* name) {
+            return ctx_.makePipeline(lib_, (std::string(name) + sfx).c_str());
+        };
+        m.grad = pso("mv_grad");
+        m.fluxX = pso("mv_flux_x");
+        m.fluxY = pso("mv_flux_y");
+        m.du = pso("mv_du");
+        m.dc = pso("mv_dc");
+        m.hybrid = pso("mv_hybrid");
+        m.apply = pso("mv_apply");
+        const auto mk = [&](std::size_t bytes) {
+            MTL::Buffer* b = ctx_.device()->newBuffer(
+                bytes, MTL::ResourceStorageModeShared);
+            std::memset(b->contents(), 0, bytes);
+            return b;
+        };
+        m.M = mk(n * sizeof(MVMom));
+        m.dUa = mk(n * sizeof(Cons));
+        m.dUb = mk(n * sizeof(Cons));
+        m.extra = mk(n * sizeof(Cons));
+        // gradients (zero = 1st order) and the t^n copy
+        MTL::Buffer*& Gx = k ? GdxP_ : Gdx_;
+        MTL::Buffer*& Gy = k ? GdyP_ : Gdy_;
+        MTL::Buffer*& Qn = k ? qnP_ : qn_;
+        if (!Gx) Gx = mk(n * sizeof(Cons));
+        if (!Gy) Gy = mk(n * sizeof(Cons));
+        if (!Qn) Qn = mk(n * sizeof(Cons));
+    }
+
     void encode(MTL::CommandBuffer* cmd, MTL::ComputePipelineState* pso,
                 std::initializer_list<MTL::Buffer*> bufs, const Params& p,
                 int w, int h) const {

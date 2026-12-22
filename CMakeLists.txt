@@ -98,6 +98,8 @@ add_executable(cutcell_moving_o2 src/drivers/cutcell_moving_o2.cpp)
 target_include_directories(cutcell_moving_o2 PRIVATE src)
 add_executable(cutcell_moving_amr src/drivers/cutcell_moving_amr.cpp)
 target_include_directories(cutcell_moving_amr PRIVATE src)
+add_executable(cutcell_moving_gpu src/drivers/cutcell_moving_gpu.cpp)
+target_link_libraries(cutcell_moving_gpu PRIVATE mm_metal)
 
 add_executable(cutcell_o2 src/drivers/cutcell_o2.cpp)
 target_include_directories(cutcell_o2 PRIVATE src)

@@ -21,6 +21,7 @@
 #include "core/Boundary.hpp"
 #include "core/Grid.hpp"
 #include "geometry/CutCell.hpp"
+#include "solver/CutCellMoving.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -56,6 +57,11 @@ public:
     std::function<void(GridRef&, double)> fillPhysicalGhosts;
     std::function<void(GridRef&, double, unsigned)> fillPatchPhysical;
     std::function<CellMoments(double, double, double, double)> momentFn;
+
+    // Moving cut cells (prescribed rigid translation): the body polygons at
+    // time t, same order and vertex for vertex. Replaces momentFn; GPU mirror
+    // of AmrML::bodiesAt (1st order, or 2nd order with cfg.cutCellO2; Euler).
+    std::function<std::vector<cutcell::Polygon>(double)> bodiesAt;
 
     AmrGpuMLCut(MetalContext& ctx, int nx, int ny, Real x0, Real y0, Real lx,
                 Real ly, AmrConfig cfg)
@@ -157,7 +163,10 @@ public:
         return dt;
     }
 
+    const cutcell::Geometry& baseGeo() const { return baseGeo_; }
+
     void step(Real dt, double t) {
+        if (movingOn_() && baseGeo_.cell.empty()) tGeo_ = t;
         if (baseGeo_.cell.empty()) buildBaseGeo_();
         GridRef b = coarseRef();
         fillPhysicalGhosts(b, t);
@@ -238,6 +247,8 @@ private:
     cutcell::Geometry buildGeo_(int nx, int ny, Real ox, Real oy, Real lx,
                                 Real ly) const {
         Grid tmp(nx, ny, ox, oy, lx, ly); // geometry-only
+        if (movingOn_()) // geometry "now"
+            return cutcell::buildPolygons(tmp, bodiesAt(tGeo_), lattice_());
         return cutcell::build(tmp, [&](double a, double b, double c0,
                                        double d) {
             return momentFn(a, b, c0, d);
@@ -247,6 +258,14 @@ private:
     void buildBaseGeo_() {
         baseGeo_ = buildGeo_(nx_, ny_, x0_, y0_, nx_ * dxc_, ny_ * dyc_);
         coarse_.setGeometry(baseGeo_, x0_, y0_);
+        if (movingOn_()) { // own pipelines + (zeroed) gradient buffers
+            if (!mvReady_) {
+                coarse_.enableMoving();
+                for (Level& L : lvls_) L.pool->enableMovingPool();
+                mvReady_ = true;
+            }
+            return;
+        }
         if (cfg_.cutCellO2 && !o2Ready_) {
             coarse_.enableO2();
             for (Level& L : lvls_) L.pool->enableO2Pool();
@@ -261,6 +280,203 @@ private:
     const cutcell::Geometry* parentGeo_(int lp, int cg, int cgj) const {
         if (lp == 0) return &baseGeo_;
         return &ownerAt_(lp, cg, cgj)->geo;
+    }
+
+    // ---- moving cut cells ------------------------------------------------
+    bool movingOn_() const { return bool(bodiesAt); }
+    cutcell::Lattice lattice_() const {
+        return cutcell::Lattice{double(x0_), double(y0_), double(dxc_),
+                                double(dyc_)};
+    }
+
+    // One step of level l over [t, t+dt] with the bodies in prescribed motion:
+    // GPU mirror of AmrML::advanceMovingLevel_. CPU: geometry of the step,
+    // ghosts, extension of the uncovered cells, sibling exchanges, hand-over
+    // of the covered cells. GPU: gradients, fluxes, rate, D^c, gathered
+    // redistribution, update. The flux registers end up with the extensive
+    // fluxes (stage average at 2nd order); on exit geo = geometry at t+dt.
+    void advanceMovingLevel_(int l, Real dt, double t, Real thBase,
+                             Real thSpan) {
+        const bool o2 = cfg_.cutCellO2;
+        struct Unit {
+            GridRef g;
+            int slot; // -1: base
+            cutcell::Geometry* geo;
+            unsigned sides;
+            Patch* p;
+            cutcell::MovingGeometry M;
+            std::vector<std::uint8_t> own;
+        };
+        std::vector<Unit> us;
+        std::vector<int> active;
+        CutCell2DGpu* dev = &coarse_;
+        if (l == 0) {
+            us.push_back({coarseRef(), -1, &baseGeo_,
+                          SideLeft | SideRight | SideBottom | SideTop, nullptr,
+                          {}, {}});
+        } else {
+            Level& L = lvls_[l - 1];
+            if (L.patches.empty()) return;
+            dev = L.pool.get();
+            for (Patch& p : L.patches) {
+                us.push_back({patchRef(l, p), p.slot, &p.geo,
+                              domainSides_(l, p), &p, {}, {}});
+                active.push_back(p.slot);
+            }
+        }
+        const std::vector<int>* act = l ? &active : nullptr;
+
+        const double t1 = t + double(dt);
+        std::vector<cutcell::Body> bodies;
+        {
+            std::vector<cutcell::Polygon> p0 = bodiesAt(t), p1 = bodiesAt(t1);
+            assert(p0.size() == p1.size());
+            bodies.resize(p0.size());
+            for (std::size_t k = 0; k < p0.size(); ++k) {
+                bodies[k].dx = p1[k][0][0] - p0[k][0][0];
+                bodies[k].dy = p1[k][0][1] - p0[k][0][1];
+                bodies[k].poly = std::move(p0[k]);
+                bodies[k].end = std::move(p1[k]);
+            }
+        }
+        const auto interior = [&](const GridRef& g, int i, int j) {
+            return i >= NG && i < NG + g.nx && j >= NG && j < NG + g.ny;
+        };
+        for (Unit& u : us) {
+            const GridRef& g = u.g;
+            Grid tmp(g.nx, g.ny, g.x0, g.y0, g.nx * g.dx, g.ny * g.dy);
+            u.M = cutcell::buildMoving(tmp, bodies, double(dt), lattice_());
+            u.own.assign(std::size_t(g.totx()) * g.toty(), 0);
+            for (int j = 0; j < g.toty(); ++j)
+                for (int i = 0; i < g.totx(); ++i) {
+                    int si, sj;
+                    if (interior(g, i, j) ||
+                        (u.p && siblingCell_(l, *u.p, i, j, si, sj)))
+                        u.own[g.idx(i, j)] = 1;
+                }
+            dev->packMoving(u.M, g.x0, g.y0, u.own.data(), u.sides,
+                            dev->mvMom(u.slot));
+        }
+
+        const auto refill = [&](double tt, Real th) {
+            if (l == 0) {
+                GridRef b = coarseRef();
+                fillPhysicalGhosts(b, tt);
+            } else {
+                fillLevelGhosts_(l, tt, th);
+            }
+        };
+        const auto gradients = [&](int stage) {
+            if (!o2) return; // gradient buffers stay zero: 1st order
+            dev->mvGradPhase(stage, act);
+            for (Unit& u : us)
+                if (u.p) fillPatchGradGhosts_(l, *u.p);
+        };
+        const auto prepare = [&](int stage, double tt, Real th) {
+            gradients(stage);
+            bool any = false;
+            for (Unit& u : us) {
+                const Cons* gx = dev->mvGdx(u.slot);
+                const Cons* gy = dev->mvGdy(u.slot);
+                const auto gradAt = [&](std::size_t id) {
+                    return PrimGrad{
+                        Prim{gx[id].rho, gx[id].mx, gx[id].my, gx[id].E},
+                        Prim{gy[id].rho, gy[id].mx, gy[id].my, gy[id].E}};
+                };
+                any = moving::extendWith(
+                          u.g, u.M, stage ? u.M.g1 : u.M.g0, o2, gradAt,
+                          [&](int i, int j) { return interior(u.g, i, j); }) ||
+                      any;
+            }
+            if (any) {
+                refill(tt, th);
+                gradients(stage);
+            }
+        };
+        // in-place update U_ref -> U_ref + dt D + extra from the rate in dU
+        const auto composite = [&]() {
+            dev->mvDcPhase(dt, act);
+            const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
+            for (Unit& u : us) {
+                if (u.p) fillPatchDcGhosts_(l, *u.p);
+                std::memset(dev->mvExtra(u.slot), 0, n * sizeof(Cons));
+            }
+            for (Unit& u : us) { // freshly covered cells: hand M1 over
+                const GridRef& g = u.g;
+                const Real V = g.dx * g.dy;
+                const Cons* dU = dev->mvDU(u.slot);
+                const auto own = [&](int i, int j) {
+                    return u.own[g.idx(i, j)] != 0;
+                };
+                for (int j = NG; j < NG + g.ny; ++j)
+                    for (int i = NG; i < NG + g.nx; ++i) {
+                        if (!moving::alive(u.M, i, j) ||
+                            double(u.M.g1.at(i, j).vol) > 1e-9)
+                            continue;
+                        const double k0 = double(u.M.g0.at(i, j).vol);
+                        Cons M1 = dt * dU[g.idx(i, j)];
+                        if (k0 > 1e-9)
+                            M1 = M1 + Real(k0 * double(V)) * g.at(i, j);
+                        moving::handOver(g, u.M, i, j, M1, own,
+                                         dev->mvExtra(u.slot));
+                    }
+            }
+            for (Unit& u : us) { // extra landed in ghosts -> owning sibling
+                if (!u.p) continue;
+                const Cons* ex = dev->mvExtra(u.slot);
+                for (int j = 0; j < ptx_; ++j)
+                    for (int i = 0; i < ptx_; ++i) {
+                        if (interior(u.g, i, j)) continue;
+                        int si, sj;
+                        const Patch* q = siblingCell_(l, *u.p, i, j, si, sj);
+                        if (!q) continue;
+                        Cons& d = dev->mvExtra(q->slot)[pidx_(si, sj)];
+                        d = d + ex[pidx_(i, j)];
+                    }
+            }
+            dev->mvUpdatePhase(dt, act);
+        };
+
+        prepare(0, t, thBase); // caller filled the ghosts
+        dev->mvRatePhase(0, false, act);
+        if (o2) {
+            const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
+            std::vector<std::vector<Cons>> F1x(us.size()), F1y(us.size());
+            for (std::size_t k = 0; k < us.size(); ++k) {
+                const int s = us[k].slot;
+                F1x[k].assign(dev->mvFx(s), dev->mvFx(s) + n);
+                F1y[k].assign(dev->mvFy(s), dev->mvFy(s) + n);
+                dev->mvSaveRef(s); // U^n (extended, with ghosts)
+            }
+            composite(); // predictor U*
+            refill(t1, thBase + thSpan);
+            prepare(1, t1, thBase + thSpan);
+            dev->mvRatePhase(1, true, act); // dU = average of both stages
+            for (std::size_t k = 0; k < us.size(); ++k) {
+                const int s = us[k].slot;
+                avgInPlace_(dev->mvFx(s), F1x[k].data(), n);
+                avgInPlace_(dev->mvFy(s), F1y[k].data(), n);
+                dev->mvRestoreRef(s);
+            }
+        }
+        composite();
+        for (Unit& u : us) *u.geo = std::move(u.M.g1);
+    }
+
+    // Tagging band of a moving body: where the boundary is, and where it will
+    // be at the next regrid (cf. AmrML::movedBand_).
+    bool movedBand_(const cutcell::Geometry& geo, const cutcell::Geometry& fut,
+                    int i, int j) const {
+        if (fut.cell.empty()) return false;
+        return cutBand_(fut, i, j) ||
+               std::fabs(fut.at(NG + i, NG + j).vol -
+                         geo.at(NG + i, NG + j).vol) > Real(1e-6);
+    }
+    cutcell::Geometry futureGeo_(const GridRef& g) const {
+        if (!movingOn_() || !(horizon_ > 0)) return {};
+        Grid tmp(g.nx, g.ny, g.x0, g.y0, g.nx * g.dx, g.ny * g.dy);
+        return cutcell::buildPolygons(tmp, bodiesAt(tGeo_ + horizon_),
+                                      lattice_());
     }
 
     // ---- composite cut-cell advance of one level (no reflux) -------------
@@ -528,7 +744,9 @@ private:
         const bool hasKids =
             (l + 1 < cfg_.maxLevels) && !lvls_[l].patches.empty();
         if (hasKids) saveOld_(l);
-        if (cutO2On_())
+        if (movingOn_())
+            advanceMovingLevel_(l, dt, t, thBase, thSpan);
+        else if (cutO2On_())
             advanceCutLevelO2_(l, dt, t + dt, thBase + thSpan);
         else
             advanceCutLevel_(l, dt);
@@ -551,6 +769,11 @@ private:
             if (l == 0) {
                 GridRef b = coarseRef();
                 fillPhysicalGhosts(b, t + dt);
+            }
+            if (movingOn_()) { // band where the bodies will be at next regrid
+                tGeo_ = t + double(dt);
+                horizon_ = cfg_.regridEvery < 4096
+                               ? double(cfg_.regridEvery) * double(dt) : 0.0;
             }
             regridFrom_(l + 1);
         }
@@ -794,6 +1017,7 @@ private:
         const auto at = [&](int a, int bb) -> const Cons& {
             return b.at(NG + a, NG + bb);
         };
+        const cutcell::Geometry fut = futureGeo_(b);
         for (int j = 0; j < ny_; ++j)
             for (int i = 0; i < nx_; ++i) {
                 const int ip = std::min(i + 1, nx_ - 1),
@@ -801,7 +1025,8 @@ private:
                 const int jp = std::min(j + 1, ny_ - 1),
                           jm = std::max(j - 1, 0);
                 if (tagCell_(at, i, j, ip, im, jp, jm) ||
-                    cutBand_(baseGeo_, i, j))
+                    cutBand_(baseGeo_, i, j) ||
+                    movedBand_(baseGeo_, fut, i, j))
                     markDilated_(want, lv, nx_, ny_, i, j);
             }
     }
@@ -813,10 +1038,12 @@ private:
             const auto at = [&](int a, int b) -> const Cons& {
                 return g.at(NG + a, NG + b);
             };
+            const cutcell::Geometry fut = futureGeo_(g);
             for (int j = 0; j < nf_; ++j)
                 for (int i = 0; i < nf_; ++i)
                     if (tagCell_(at, i, j, i + 1, i - 1, j + 1, j - 1) ||
-                        cutBand_(p.geo, i, j))
+                        cutBand_(p.geo, i, j) ||
+                        movedBand_(p.geo, fut, i, j))
                         markDilated_(want, kid, nx, ny, 2 * p.ci0 + i,
                                      2 * p.cj0 + j);
         }
@@ -985,6 +1212,9 @@ private:
     std::vector<Cons> baseOld_, baseNew_;
     std::vector<int> stepCounts_ = std::vector<int>(16, 0);
     bool o2Ready_ = false; // O2 pipelines/buffers enabled
+    bool mvReady_ = false; // moving pipelines/buffers enabled
+    double tGeo_ = 0;      // time of the stored geometry outside a level step
+    double horizon_ = 0;   // time to the next regrid (tagging look-ahead)
 };
 
 } // namespace mm

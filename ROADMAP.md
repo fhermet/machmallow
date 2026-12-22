@@ -799,6 +799,34 @@ normal velocity, slip). First brick laid:
   `tag_threshold = 0.02`: upstream pressure exactly 1.0000 at t = 3, ~190
   patches (no runaway).
 
+  **Increment 5 done** (`feature/cutcell-moving-gpu`, gate
+  `cutcell_moving_gpu`, CI GPU): Metal port, `AmrGpuMLCut::bodiesAt`, checked
+  against `AmrML` in lock-step. Seven new kernels in `cutcell.metal` (plain +
+  pool): `mv_grad` (the static LSQ body, now reading the fluid fraction through
+  a float view so it serves κ0 and κ1), `mv_flux_x/y`, `mv_du` (extensive rate
+  + moving-wall flux), `mv_dc`, `mv_hybrid` (redistribution in gather form
+  with the ownership mask — no scatter between siblings needed) and
+  `mv_apply`. The CPU packs one 64-byte `MVMom` per cell and per (sub)step
+  (`CutCell2DGpu::packMoving`: κ0, κ1, averaged apertures already closed, EB
+  vector from their closure, wall velocity, both EB centroids, flags) and
+  keeps what is sparse or geometric: `buildMoving`, ghosts, extension of the
+  uncovered cells (`moving::extendWith`), hand-over of the covered ones
+  (`moving::handOver`), sibling exchange of Dᶜ / gradients / `extra`. Unlike
+  the static pool kernels, patch faces on a physical boundary use constant
+  reconstruction, as on the CPU. Gates (GPU value | CPU/GPU gap): free stream,
+  3 subcycled levels, O2 **1.6e-6** | 1.2e-6; closed box, 3 levels, flow
+  tagging: mass drift **1.8e-8** over 108 steps | 3.6e-6, identical
+  hierarchies; entropy blob, 2 levels: L1(ρ) O1 1.1590e-3 (CPU 1.1590e-3),
+  O2 **2.6883e-4** (CPU 2.6882e-4) | 5e-7; shock piston, 2 levels: plateaus
+  at **4e-5** of the jump | 2e-4. Also fixed here, on CPU and GPU: the
+  conservative rate was coded as (M1/(κ1V) − U)/dt, which cancels κVU against
+  itself and costs ε·U per cell and per step in fp32 even far from any body —
+  invisible on power-of-two cell sizes, a steady mass drift otherwise (piston,
+  h = 0.025: 6e-7 over 210 steps). Now Dᶜ = dU/(κ1V) + (κ0−κ1)/(κ1dt)·U,
+  algebraically identical: **1.2e-8** on the same run. Known cost: the geometry of every patch is
+  rebuilt on the CPU at every substep (polygon clipping) — to be measured on
+  the tunnel case (6) before optimising (rebuild only the cells near a body).
+
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their

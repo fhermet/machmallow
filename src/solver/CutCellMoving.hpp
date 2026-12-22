@@ -78,10 +78,12 @@ inline bool alive(const cutcell::MovingGeometry& M, int i, int j) {
 // reconstruction at the centre of the cell being filled, instead of its mean.
 // `which(i,j)` selects the candidate cells (the interior for a single grid;
 // an AMR patch also fills the ghosts no sibling owns).
-template <class Which>
-inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
-                   const cutcell::Geometry& geo,
-                   const std::vector<PrimGrad>* grad, Which which) {
+// Generic form: `G` is a Grid or a GridRef (GPU shared buffer), `gradAt(id)`
+// returns the PrimGrad of a cell (used when `o2`).
+template <class G, class GradAt, class Which>
+inline bool extendWith(G& g, const cutcell::MovingGeometry& M,
+                       const cutcell::Geometry& geo, bool o2, GradAt gradAt,
+                       Which which) {
     const double tiny = 1e-9;
     std::vector<std::pair<std::size_t, Cons>> fresh;
     for (int j = 0; j < g.toty(); ++j)
@@ -99,9 +101,9 @@ inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
                         const double kk = double(geo.at(a, b).vol);
                         if (kk <= tiny) continue;
                         sw += kk;
-                        if (grad) {
+                        if (o2) {
                             const Prim w = reconstruct(
-                                toPrim(g.at(a, b)), (*grad)[g.idx(a, b)],
+                                toPrim(g.at(a, b)), gradAt(g.idx(a, b)),
                                 g.xc(i) - g.xc(a), g.yc(j) - g.yc(b));
                             // extrapolated state unusable: fall back on the
                             // neighbour's mean
@@ -121,6 +123,13 @@ inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
         }
     for (const auto& f : fresh) g.q[f.first] = f.second;
     return !fresh.empty();
+}
+template <class Which>
+inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
+                   const cutcell::Geometry& geo,
+                   const std::vector<PrimGrad>* grad, Which which) {
+    return extendWith(g, M, geo, grad != nullptr,
+                      [&](std::size_t id) { return (*grad)[id]; }, which);
 }
 inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
                    const cutcell::Geometry& geo,
@@ -231,6 +240,36 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
 // during the step. Cells with fluid at t^{n+1} get the conservative rate
 // D^c = (M1/(kappa1 V) - U_ref)/dt; covered cells hand M1 over to their fluid
 // neighbours through `extra` (a state increment, possibly in owned ghosts).
+// Hand the extensive content M1 of the freshly covered cell (i,j) over to the
+// owned cells around it that hold fluid at t^{n+1} (kappa1-weighted; 3x3,
+// widened once if needed), as a state increment in `extra`. `G`: Grid/GridRef.
+template <class G, class Own>
+inline void handOver(const G& g, const cutcell::MovingGeometry& M, int i, int j,
+                     const Cons& M1, Own own, Cons* extra) {
+    const double tiny = 1e-9, V = double(g.dx * g.dy);
+    const auto k1 = [&](int a, int b) { return double(M.g1.at(a, b).vol); };
+    const auto in = [&](int a, int b) {
+        return a >= 0 && a < g.totx() && b >= 0 && b < g.toty();
+    };
+    for (int r = 1; r <= 2; ++r) {
+        double sumk = 0;
+        for (int dj = -r; dj <= r; ++dj)
+            for (int di = -r; di <= r; ++di)
+                if (in(i + di, j + dj) && own(i + di, j + dj) &&
+                    k1(i + di, j + dj) > tiny)
+                    sumk += k1(i + di, j + dj);
+        if (sumk <= 0) continue;
+        const Cons dq = Real(1.0 / (sumk * V)) * M1;
+        for (int dj = -r; dj <= r; ++dj)
+            for (int di = -r; di <= r; ++di)
+                if (in(i + di, j + dj) && own(i + di, j + dj) &&
+                    k1(i + di, j + dj) > tiny)
+                    extra[g.idx(i + di, j + dj)] =
+                        extra[g.idx(i + di, j + dj)] + dq;
+        return;
+    }
+}
+
 template <class Own>
 inline void conservative(const Grid& g, const cutcell::MovingGeometry& M,
                          const std::vector<Cons>& dU, Real dt, Own own,
@@ -239,40 +278,26 @@ inline void conservative(const Grid& g, const cutcell::MovingGeometry& M,
     const double tiny = 1e-9;
     const auto k0 = [&](int i, int j) { return double(M.g0.at(i, j).vol); };
     const auto k1 = [&](int i, int j) { return double(M.g1.at(i, j).vol); };
-    const auto in = [&](int i, int j) {
-        return i >= 0 && i < g.totx() && j >= 0 && j < g.toty();
-    };
     Dc.assign(g.q.size(), Cons{0, 0, 0, 0});
     extra.assign(g.q.size(), Cons{0, 0, 0, 0});
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i) {
             if (!alive(M, i, j)) continue;
-            Cons M1 = dt * dU[g.idx(i, j)];
-            if (k0(i, j) > tiny)
-                M1 = M1 + Real(k0(i, j) * double(V)) * g.at(i, j);
+            const double k0e = k0(i, j) > tiny ? k0(i, j) : 0.0;
             if (k1(i, j) > tiny) {
+                // (M1/(kappa1 V) - U)/dt written without the cancellation of
+                // kappa V U against itself, which would cost eps*U per cell
+                // and per step (fp32) even far from any body:
+                //   D^c = dU/(kappa1 V) + (kappa0 - kappa1)/(kappa1 dt) U
                 Dc[g.idx(i, j)] =
-                    Real(1.0 / double(dt)) *
-                    (Real(1.0 / (k1(i, j) * double(V))) * M1 - g.at(i, j));
+                    Real(1.0 / (k1(i, j) * double(V))) * dU[g.idx(i, j)] +
+                    Real((k0e - k1(i, j)) / (k1(i, j) * double(dt))) *
+                        g.at(i, j);
                 continue;
             }
-            for (int r = 1; r <= 2; ++r) {           // covered: hand over M1
-                double sumk = 0;
-                for (int dj = -r; dj <= r; ++dj)
-                    for (int di = -r; di <= r; ++di)
-                        if (in(i + di, j + dj) && own(i + di, j + dj) &&
-                            k1(i + di, j + dj) > tiny)
-                            sumk += k1(i + di, j + dj);
-                if (sumk <= 0) continue;
-                const Cons dq = Real(1.0 / (sumk * double(V))) * M1;
-                for (int dj = -r; dj <= r; ++dj)
-                    for (int di = -r; di <= r; ++di)
-                        if (in(i + di, j + dj) && own(i + di, j + dj) &&
-                            k1(i + di, j + dj) > tiny)
-                            extra[g.idx(i + di, j + dj)] =
-                                extra[g.idx(i + di, j + dj)] + dq;
-                break;
-            }
+            Cons M1 = dt * dU[g.idx(i, j)];
+            if (k0e > 0) M1 = M1 + Real(k0e * double(V)) * g.at(i, j);
+            handOver(g, M, i, j, M1, own, extra.data()); // covered cell
         }
 }
 
