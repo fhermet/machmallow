@@ -151,6 +151,8 @@ public:
                 }
             }
         buildCoarseSolid_();
+        // (a single-level run never regrids: build the cut geometry here)
+        if (cutCellOn_() && baseGeo_.cell.empty()) baseGeo_ = buildGeo_(base);
         fillPhysicalGhosts(base, 0);
         if (cfg_.species) baseScalarGhosts_();
         // Repeated regrids let each new level tag from real (IC) data.
@@ -226,6 +228,8 @@ public:
     }
 
     double totalMass() const {
+        // cut cells: fluid mass (kappa-weighted on the current geometry)
+        if (cutCellOn_() && !baseGeo_.cell.empty()) return fluidIntegral(0);
         double m = 0;
         const double a0 = double(base.dx) * base.dy;
         for (int j = 0; j < base.ny; ++j)
@@ -601,7 +605,8 @@ private:
             }
         }
         for (Unit& u : us) {
-            u.s->M = cutcell::buildMoving(*u.g, bodies, double(dt), lattice_());
+            u.s->M = cutcell::buildMoving(*u.g, bodies, double(dt), lattice_(),
+                                          u.geo);
             u.s->own.assign(u.g->q.size(), 0);
             for (int j = 0; j < u.g->toty(); ++j)
                 for (int i = 0; i < u.g->totx(); ++i) {

@@ -161,9 +161,30 @@ public:
         // (same shape grammar as IC regions, but no state and no motion).
         // The solver masks these cells off and treats fluid/solid faces as
         // reflective walls (slip). See [solid] in CASE_FORMAT.md.
-        for (const std::string& key : numbered_(cfg, "solid.region."))
-            c.solids_.push_back(
-                c.parseSolidRegion_(cfg.requireString(key)));
+        for (const std::string& key : numbered_(cfg, "solid.region.")) {
+            Region r = c.parseSolidRegion_(cfg.requireString(key));
+            // Prescribed rigid translation of region N (cut cells only):
+            //   velocity.N = u v     constant velocity
+            //   ramp.N     = T       optional: smooth start from rest over
+            //                        [0, T] (C2 quintic ramp), then (u, v)
+            const std::string n = key.substr(std::string("solid.region.").size());
+            if (cfg.has("solid.velocity." + n)) {
+                const auto v = tokens_(cfg.requireString("solid.velocity." + n));
+                if (v.size() != 2)
+                    throw std::runtime_error(
+                        "solid velocity." + n + ": expected 'u v'");
+                r.vel[0] = num_(v[0]);
+                r.vel[1] = num_(v[1]);
+                r.ramp = Real(cfg.getReal("solid.ramp." + n, 0));
+                if (r.ramp < 0)
+                    throw std::runtime_error("solid ramp." + n +
+                                             " must be >= 0");
+            } else if (cfg.has("solid.ramp." + n)) {
+                throw std::runtime_error("solid ramp." + n +
+                                         " without velocity." + n);
+            }
+            c.solids_.push_back(r);
+        }
 
         c.periodicX = cfg.getString("bc.x", "") == "periodic";
         c.periodicY = cfg.getString("bc.y", "") == "periodic";
@@ -222,6 +243,60 @@ public:
                 return false;
         return true;
     }
+    // ---- moving bodies (prescribed rigid translation, cut cells) ----------
+    // Any [solid] region with a velocity?
+    bool hasMovingSolids() const {
+        for (const Region& r : solids_)
+            if (r.vel[0] != 0 || r.vel[1] != 0) return true;
+        return false;
+    }
+    // The moving path handles polygons only: every region (moving or not)
+    // must be a rect or a triangle.
+    bool movingSupported() const {
+        if (solids_.empty()) return false;
+        for (const Region& r : solids_)
+            if (r.shape != Region::Shape::Rect &&
+                r.shape != Region::Shape::Triangle)
+                return false;
+        return true;
+    }
+    // Largest body speed (time-step limit: a wall must not cross a cell).
+    double maxBodySpeed() const {
+        double w = 0;
+        for (const Region& r : solids_)
+            w = std::max(w, std::hypot(double(r.vel[0]), double(r.vel[1])));
+        return w;
+    }
+    // Displacement factor s(t) such that a region sits at x0 + vel * s(t):
+    // t without ramp; with ramp T the velocity grows as the quintic
+    // 10a^3 - 15a^4 + 6a^5 (a = t/T), so s = T (2.5a^4 - 3a^5 + a^6), then
+    // s = t - T/2.
+    static double travel(double t, double T) {
+        if (T <= 0) return t;
+        if (t >= T) return t - 0.5 * T;
+        const double a = t / T, a4 = a * a * a * a;
+        return T * (2.5 * a4 - 3 * a4 * a + a4 * a * a);
+    }
+    // One polygon per [solid] region at time t, in declaration order and
+    // vertex for vertex (what AmrML / AmrGpuMLCut::bodiesAt expect).
+    std::vector<cutcell::Polygon> bodiesAt(double t) const {
+        std::vector<cutcell::Polygon> out;
+        out.reserve(solids_.size());
+        for (const Region& r : solids_) {
+            const double s = travel(t, double(r.ramp));
+            const double ox = double(r.vel[0]) * s, oy = double(r.vel[1]) * s;
+            cutcell::Polygon P;
+            if (r.shape == Region::Shape::Rect)
+                P = {{r.p[0], r.p[2]}, {r.p[1], r.p[2]}, {r.p[1], r.p[3]},
+                     {r.p[0], r.p[3]}};
+            else
+                P = {{r.p[0], r.p[1]}, {r.p[2], r.p[3]}, {r.p[4], r.p[5]}};
+            for (auto& v : P) { v[0] += ox; v[1] += oy; }
+            out.push_back(std::move(P));
+        }
+        return out;
+    }
+
     // Exact cut-cell moments of the cell [x0,x1]x[y0,y1] against the UNION of
     // the [solid] regions (which may touch but must not overlap).
     CellMoments cutCellMoments(double x0, double x1, double y0,
@@ -342,6 +417,8 @@ private:
         } shape;
         Real p[6] = {0, 0, 0, 0, 0, 0};
         Real speed = 0, norm = 1; // half-plane front motion
+        Real vel[2] = {0, 0};     // [solid] prescribed translation velocity
+        Real ramp = 0;            // [solid] smooth-start duration (0 = none)
         Prim st{};
         Real Y = 0; // mass fraction of gas 2 (two-gas cases)
 

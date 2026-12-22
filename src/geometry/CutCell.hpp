@@ -17,6 +17,7 @@
 #pragma once
 
 #include "core/Grid.hpp"
+#include "core/Parallel.hpp"
 
 #include <algorithm>
 #include <array>
@@ -270,10 +271,19 @@ inline double edgeFluidPolygon(const Polygon& poly, int axis, double c,
     return std::clamp(1.0 - cov / (t1 - t0), 0.0, 1.0);
 }
 
-inline CellMoments polygonMoments(const Polygon& polyIn, double x0, double x1,
-                                  double y0, double y1) {
-    CellMoments m;
-    if (polyIn.size() < 3) return m;
+// One polygon against one cell, in double precision: fluid fractions of the
+// volume and of the four faces (xlo, xhi, ylo, yhi), and the length-weighted
+// sum of the polygon boundary inside the closed cell (EB centroid = s/len).
+struct PolyCut {
+    bool far = true;               // bounding boxes apart: full fluid
+    double vol = 1, ap[4] = {1, 1, 1, 1};
+    double sx = 0, sy = 0, sl = 0;
+};
+
+inline PolyCut polygonCut(const Polygon& polyIn, double x0, double x1,
+                          double y0, double y1) {
+    PolyCut c;
+    if (polyIn.size() < 3) return c;
     double bx0 = polyIn[0][0], bx1 = bx0, by0 = polyIn[0][1], by1 = by0;
     for (const auto& P : polyIn) {
         bx0 = std::min(bx0, P[0]); bx1 = std::max(bx1, P[0]);
@@ -284,7 +294,40 @@ inline CellMoments polygonMoments(const Polygon& polyIn, double x0, double x1,
     // they share
     const double ex = 1e-9 * std::max(bx1 - bx0, by1 - by0), ey = ex;
     if (bx1 < x0 - ex || bx0 > x1 + ex || by1 < y0 - ey || by0 > y1 + ey)
-        return m;                                   // far away: full fluid
+        return c;                                   // far away: full fluid
+    c.far = false;
+    // Fast path (no allocation): no polygon edge comes near the cell, so the
+    // cell is entirely inside or entirely outside — decided at its centre.
+    // "Near" is the bounding box of the edge against the cell padded by the
+    // snapping tolerance, which is exact for the grid-aligned edges of a box.
+    {
+        bool near = false;
+        const std::size_t nv = polyIn.size();
+        for (std::size_t i = 0; i < nv && !near; ++i) {
+            const auto& P = polyIn[i];
+            const auto& Q = polyIn[(i + 1) % nv];
+            near = std::max(P[0], Q[0]) >= x0 - ex &&
+                   std::min(P[0], Q[0]) <= x1 + ex &&
+                   std::max(P[1], Q[1]) >= y0 - ey &&
+                   std::min(P[1], Q[1]) <= y1 + ey;
+        }
+        if (!near) {
+            const double px = 0.5 * (x0 + x1), py = 0.5 * (y0 + y1);
+            bool in = false;                    // even-odd rule
+            for (std::size_t i = 0, j = nv - 1; i < nv; j = i++) {
+                const auto& A = polyIn[i];
+                const auto& B = polyIn[j];
+                if ((A[1] > py) != (B[1] > py) &&
+                    px < A[0] + (py - A[1]) / (B[1] - A[1]) * (B[0] - A[0]))
+                    in = !in;
+            }
+            if (in) {
+                c.vol = 0;
+                c.ap[0] = c.ap[1] = c.ap[2] = c.ap[3] = 0;
+            }
+            return c;
+        }
+    }
     // Snap the vertices lying within that tolerance of one of this cell's
     // face lines onto it: a polygon edge that close to a face IS on the face
     // (closed face, exact wall). Farther away it leaves a genuine thin fluid
@@ -298,24 +341,14 @@ inline CellMoments polygonMoments(const Polygon& polyIn, double x0, double x1,
         else if (std::fabs(P[1] - y1) <= ey) P[1] = y1;
     }
     const double cellA = (x1 - x0) * (y1 - y0);
-    double vol = std::clamp(
+    c.vol = std::clamp(
         1.0 - polygonBoxArea(poly, x0, x1, y0, y1) / cellA, 0.0, 1.0);
-    if (vol < 1e-9) vol = 0;       // clip roundoff / below the solver's `tiny`
-    m.vol = Real(vol);
-    m.apXlo = Real(edgeFluidPolygon(poly, 0, x0, y0, y1));
-    m.apXhi = Real(edgeFluidPolygon(poly, 0, x1, y0, y1));
-    m.apYlo = Real(edgeFluidPolygon(poly, 1, y0, x0, x1));
-    m.apYhi = Real(edgeFluidPolygon(poly, 1, y1, x0, x1));
-    if (m.vol <= Real(0)) {
-        m.apXlo = m.apXhi = m.apYlo = m.apYhi = 0;   // fully covered
-    } else if (m.vol >= Real(1) &&
-               (m.apXlo < Real(1) || m.apXhi < Real(1) || m.apYlo < Real(1) ||
-                m.apYhi < Real(1))) {
-        m.vol = std::nextafter(Real(1), Real(0));    // grid-aligned wall
-    }
+    c.ap[0] = edgeFluidPolygon(poly, 0, x0, y0, y1);
+    c.ap[1] = edgeFluidPolygon(poly, 0, x1, y0, y1);
+    c.ap[2] = edgeFluidPolygon(poly, 1, y0, x0, x1);
+    c.ap[3] = edgeFluidPolygon(poly, 1, y1, x0, x1);
     // EB centroid: length-weighted midpoint of the polygon boundary inside
     // the (closed) cell — Liang-Barsky clip of every polygon edge.
-    double sx = 0, sy = 0, sl = 0;
     const std::size_t n = poly.size();
     for (std::size_t i = 0; i < n; ++i) {
         const auto P = poly[i], Q = poly[(i + 1) % n];
@@ -333,13 +366,89 @@ inline CellMoments polygonMoments(const Polygon& polyIn, double x0, double x1,
         if (!hit || tb <= ta) continue;
         const double len = (tb - ta) * std::hypot(dx, dy);
         const double tm = 0.5 * (ta + tb);
-        sx += len * (P[0] + tm * dx);
-        sy += len * (P[1] + tm * dy);
-        sl += len;
+        c.sx += len * (P[0] + tm * dx);
+        c.sy += len * (P[1] + tm * dy);
+        c.sl += len;
     }
-    m.eb.cx = Real(sl > 0 ? sx / sl : 0.5 * (x0 + x1));
-    m.eb.cy = Real(sl > 0 ? sy / sl : 0.5 * (y0 + y1));
+    return c;
+}
+
+// The single rounding to Real of double-precision fractions, with the
+// conventions of the solver: roundoff below `tiny` is a covered cell, and a
+// full cell with a closed face (grid-aligned wall) stays a cut cell.
+inline CellMoments roundMoments(double vol, const double ap[4], double cx,
+                                double cy) {
+    CellMoments m;
+    if (vol < 1e-9) vol = 0;       // clip roundoff / below the solver's `tiny`
+    m.vol = Real(vol);
+    m.apXlo = Real(ap[0]);
+    m.apXhi = Real(ap[1]);
+    m.apYlo = Real(ap[2]);
+    m.apYhi = Real(ap[3]);
+    if (m.vol <= Real(0)) {
+        m.apXlo = m.apXhi = m.apYlo = m.apYhi = 0;   // fully covered
+    } else if (m.vol >= Real(1) &&
+               (m.apXlo < Real(1) || m.apXhi < Real(1) || m.apYlo < Real(1) ||
+                m.apYhi < Real(1))) {
+        m.vol = std::nextafter(Real(1), Real(0));    // grid-aligned wall
+    }
+    m.eb.cx = Real(cx);
+    m.eb.cy = Real(cy);
     return m;
+}
+
+inline CellMoments polygonMoments(const Polygon& poly, double x0, double x1,
+                                  double y0, double y1) {
+    const PolyCut c = polygonCut(poly, x0, x1, y0, y1);
+    if (c.far) return CellMoments{};
+    return roundMoments(c.vol, c.ap, c.sl > 0 ? c.sx / c.sl : 0.5 * (x0 + x1),
+                        c.sl > 0 ? c.sy / c.sl : 0.5 * (y0 + y1));
+}
+
+// Union of n polygons that do NOT overlap (they may touch): the covered
+// fractions add up IN DOUBLE, and the result is rounded to Real once. Adding
+// already-rounded fractions (unionMoments) leaves ~1e-8 of fluid in a cell
+// two touching bodies cover together — harmless for a static geometry, but a
+// moving junction then drags a wake of ghost cells whose volume is pure
+// rounding noise. `polyAt(k)` returns polygon k. The EB centroid is weighted
+// by each body's own closure area, as in unionMoments.
+// `skip(k)`: polygons known to leave the cell full (bounding box apart).
+template <class PolyAt, class Skip>
+inline CellMoments polygonsMoments(std::size_t n, PolyAt polyAt, Skip skip,
+                                   double x0, double x1, double y0,
+                                   double y1) {
+    double cv = 0, cl[4] = {0, 0, 0, 0};       // covered fractions
+    double w = 0, wcx = 0, wcy = 0;            // closure-weighted centroid
+    double cx1 = 0.5 * (x0 + x1), cy1 = 0.5 * (y0 + y1);   // first body's
+    std::size_t hits = 0;
+    PolyCut one;
+    for (std::size_t k = 0; k < n; ++k) {
+        if (skip(k)) continue;
+        const PolyCut c = polygonCut(polyAt(k), x0, x1, y0, y1);
+        if (c.far || (c.vol >= 1 && c.ap[0] >= 1 && c.ap[1] >= 1 &&
+                      c.ap[2] >= 1 && c.ap[3] >= 1))
+            continue;                          // this body leaves the cell full
+        const double kx = c.sl > 0 ? c.sx / c.sl : 0.5 * (x0 + x1);
+        const double ky = c.sl > 0 ? c.sy / c.sl : 0.5 * (y0 + y1);
+        if (++hits == 1) { one = c; cx1 = kx; cy1 = ky; }
+        cv += 1.0 - c.vol;
+        for (int f = 0; f < 4; ++f) cl[f] += 1.0 - c.ap[f];
+        const double wk = std::hypot((c.ap[1] - c.ap[0]) * (y1 - y0),
+                                     (c.ap[3] - c.ap[2]) * (x1 - x0));
+        w += wk;
+        wcx += wk * kx;
+        wcy += wk * ky;
+    }
+    if (hits == 0) return CellMoments{};
+    if (hits == 1)                             // exactly polygonMoments
+        return roundMoments(one.vol, one.ap, cx1, cy1);
+    double ap[4];
+    for (int f = 0; f < 4; ++f) {
+        ap[f] = std::clamp(1.0 - cl[f], 0.0, 1.0);
+        if (ap[f] < 1e-9) ap[f] = 0;           // two bodies closing the face
+    }
+    return roundMoments(std::clamp(1.0 - cv, 0.0, 1.0), ap,
+                        w > 1e-30 ? wcx / w : cx1, w > 1e-30 ? wcy / w : cy1);
 }
 
 // ---- union of bodies ----------------------------------------------------
@@ -576,63 +685,174 @@ struct MovingGeometry {
     std::vector<Real> wx, wy;   // wall velocity seen by each cell
 };
 
+// Bounding box of a polygon, padded by its snapping tolerance (polygonCut):
+// a cell outside it is left full by that polygon.
+struct PolyBox {
+    double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+    bool apart(double cx0, double cx1, double cy0, double cy1) const {
+        return x1 < cx0 || x0 > cx1 || y1 < cy0 || y0 > cy1;
+    }
+    void add(const Polygon& P) {
+        for (const auto& v : P) {
+            x0 = std::min(x0, v[0]); x1 = std::max(x1, v[0]);
+            y0 = std::min(y0, v[1]); y1 = std::max(y1, v[1]);
+        }
+    }
+    void pad() {
+        const double e = 1e-9 * std::max(x1 - x0, y1 - y0);
+        x0 -= e; x1 += e; y0 -= e; y1 += e;
+    }
+    static PolyBox empty() { return PolyBox{1e300, -1e300, 1e300, -1e300}; }
+    static PolyBox of(const Polygon& P) {
+        PolyBox b = empty();
+        b.add(P);
+        b.pad();
+        return b;
+    }
+};
+
+// Union of the polygons `at(k)`, k < n, skipping those whose box does not
+// reach the cell (they leave it full).
+template <class PolyAt>
+inline CellMoments polygonsMomentsBoxed(std::size_t n, PolyAt at,
+                                        const std::vector<PolyBox>& box,
+                                        double x0, double x1, double y0,
+                                        double y1) {
+    return polygonsMoments(
+        n, at, [&](std::size_t k) { return box[k].apart(x0, x1, y0, y1); },
+        x0, x1, y0, y1);
+}
+
+// build() with the rows in parallel: fn(id, x0, x1, y0, y1) -> CellMoments,
+// id = storage index of the cell, must be safe to call concurrently.
+template <class F>
+inline Geometry buildRows(const Grid& g, F fn, const Lattice& base) {
+    Geometry G;
+    G.totx = g.totx();
+    G.toty = g.toty();
+    G.dx = g.dx;
+    G.dy = g.dy;
+    G.cell.resize(std::size_t(G.totx) * G.toty);
+    const double rx = std::round(base.dx / double(g.dx));
+    const double ry = std::round(base.dy / double(g.dy));
+    const double dxl = base.dx / rx, dyl = base.dy / ry;
+    const double I0 = std::round((double(g.x0) - base.x0) / dxl);
+    const double J0 = std::round((double(g.y0) - base.y0) / dyl);
+    std::vector<double> xf(std::size_t(G.totx) + 1), yf(std::size_t(G.toty) + 1);
+    for (int i = 0; i <= G.totx; ++i)
+        xf[std::size_t(i)] = base.x0 + (I0 + double(i - NG)) * dxl;
+    for (int j = 0; j <= G.toty; ++j)
+        yf[std::size_t(j)] = base.y0 + (J0 + double(j - NG)) * dyl;
+    std::vector<std::array<std::size_t, 3>> count(std::size_t(G.toty),
+                                                  {0, 0, 0});
+    parallelFor(std::size_t(G.toty), [&](std::size_t j) {
+        for (int i = 0; i < G.totx; ++i) {
+            const std::size_t id = j * std::size_t(G.totx) + std::size_t(i);
+            CellMoments m = fn(id, xf[std::size_t(i)], xf[std::size_t(i) + 1],
+                               yf[j], yf[j + 1]);
+            closeEB(m, g.dx, g.dy);
+            ++count[j][m.vol > Real(1) - Real(1e-6) ? 0
+                       : m.vol < Real(1e-6) ? 1 : 2];
+            G.cell[id] = m;
+        }
+    });
+    for (const auto& c : count) {
+        G.nFull += c[0];
+        G.nCovered += c[1];
+        G.nCut += c[2];
+    }
+    return G;
+}
+
 // Static moments of a union of polygons (the same expression buildMoving uses
 // for g0 / g1, so both agree bit for bit for the same vertices).
 inline Geometry buildPolygons(const Grid& g, const std::vector<Polygon>& polys,
                               const Lattice& base) {
-    const double dxg = double(g.dx), dyg = double(g.dy);
-    return build(g, [&](double x0, double x1, double y0, double y1) {
-        CellMoments m;
-        for (const Polygon& P : polys)
-            m = unionMoments(m, polygonMoments(P, x0, x1, y0, y1), dxg, dyg);
-        return m;
+    std::vector<PolyBox> box(polys.size());
+    for (std::size_t k = 0; k < polys.size(); ++k) box[k] = PolyBox::of(polys[k]);
+    const auto at = [&](std::size_t k) -> const Polygon& { return polys[k]; };
+    return buildRows(g, [&](std::size_t, double x0, double x1, double y0,
+                            double y1) {
+        return polygonsMomentsBoxed(polys.size(), at, box, x0, x1, y0, y1);
     }, base);
 }
 
+// `g0known`: the moments of this grid at t^n when the caller already holds
+// them (the g1 of its previous step, or buildPolygons on the same vertices):
+// they are copied instead of being rebuilt.
 inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies,
-                                  double dt, const Lattice& base) {
+                                  double dt, const Lattice& base,
+                                  const Geometry* g0known = nullptr) {
     MovingGeometry M;
     const std::size_t nb = bodies.size();
     std::vector<Polygon> half(nb), end(nb);
-    struct Box { double x0, x1, y0, y1; };
-    std::vector<Box> box(nb);
+    // box0 / box1: each body at t^n / t^{n+1}. swept: for the bodies that
+    // actually move, the box of every edge over the step (both end positions:
+    // the edge stays in their convex hull). A cell none of them reaches sees
+    // no boundary during the step, so it keeps its t^n moments throughout.
+    std::vector<PolyBox> box0(nb), box1(nb), swept;
+    std::vector<char> moves(nb, 0);
     for (std::size_t k = 0; k < nb; ++k) {
         const Body& b = bodies[k];
         half[k] = translated(b.poly, 0.5 * b.dx, 0.5 * b.dy);
         end[k] = b.end.empty() ? translated(b.poly, b.dx, b.dy) : b.end;
-        Box bb{1e300, -1e300, 1e300, -1e300};
-        for (const Polygon* P : {&b.poly, static_cast<const Polygon*>(&end[k])})
-            for (const auto& v : *P) {
-                bb.x0 = std::min(bb.x0, v[0]); bb.x1 = std::max(bb.x1, v[0]);
-                bb.y0 = std::min(bb.y0, v[1]); bb.y1 = std::max(bb.y1, v[1]);
+        box0[k] = PolyBox::of(b.poly);
+        box1[k] = PolyBox::of(end[k]);
+        moves[k] = b.dx != 0 || b.dy != 0 || end[k] != b.poly;
+        if (moves[k]) {
+            PolyBox all = PolyBox::empty();
+            all.add(b.poly);
+            all.add(end[k]);
+            const double e = 1e-9 * std::max(all.x1 - all.x0, all.y1 - all.y0);
+            const std::size_t nv = b.poly.size();
+            for (std::size_t i = 0; i < nv; ++i) {
+                const std::size_t j = (i + 1) % nv;
+                PolyBox s = PolyBox::empty();
+                for (const auto& v :
+                     {b.poly[i], b.poly[j], end[k][i], end[k][j]}) {
+                    s.x0 = std::min(s.x0, v[0]); s.x1 = std::max(s.x1, v[0]);
+                    s.y0 = std::min(s.y0, v[1]); s.y1 = std::max(s.y1, v[1]);
+                }
+                s.x0 -= e; s.x1 += e; s.y0 -= e; s.y1 += e;
+                swept.push_back(s);
             }
-        box[k] = bb;
+        }
     }
-    const double dxg = double(g.dx), dyg = double(g.dy);
-    M.g0 = build(g, [&](double x0, double x1, double y0, double y1) {
-        CellMoments m;
-        for (const Body& b : bodies)
-            m = unionMoments(m, polygonMoments(b.poly, x0, x1, y0, y1), dxg,
-                             dyg);
-        return m;
-    }, base);
-    M.g1 = build(g, [&](double x0, double x1, double y0, double y1) {
-        CellMoments m;
-        for (std::size_t k = 0; k < nb; ++k)
-            m = unionMoments(m, polygonMoments(end[k], x0, x1, y0, y1), dxg,
-                             dyg);
-        return m;
+    const auto still = [&](double x0, double x1, double y0, double y1) {
+        for (const PolyBox& s : swept)
+            if (!s.apart(x0, x1, y0, y1)) return false;
+        return true;
+    };
+    if (g0known && g0known->totx == g.totx() && g0known->toty == g.toty() &&
+        g0known->cell.size() == g.q.size())
+        M.g0 = *g0known;
+    else
+        M.g0 = buildRows(g, [&](std::size_t, double x0, double x1, double y0,
+                                double y1) {
+            return polygonsMomentsBoxed(
+                nb,
+                [&](std::size_t k) -> const Polygon& { return bodies[k].poly; },
+                box0, x0, x1, y0, y1);
+        }, base);
+    M.g1 = buildRows(g, [&](std::size_t id, double x0, double x1, double y0,
+                            double y1) {
+        if (still(x0, x1, y0, y1)) return M.g0.cell[id];
+        return polygonsMomentsBoxed(
+            nb, [&](std::size_t k) -> const Polygon& { return end[k]; }, box1,
+            x0, x1, y0, y1);
     }, base);
     M.wx.assign(g.q.size(), Real(0));
     M.wy.assign(g.q.size(), Real(0));
-    std::size_t cellIdx = 0;
-    M.avg = build(g, [&](double x0, double x1, double y0, double y1) {
+    M.avg = buildRows(g, [&](std::size_t id, double x0, double x1, double y0,
+                             double y1) {
+        // nothing moves here: the averaged apertures are the static ones
+        if (still(x0, x1, y0, y1)) return M.g0.cell[id];
         CellMoments m;                       // closed fractions add up
         double cl[4] = {0, 0, 0, 0}, wsum = 0, wxs = 0, wys = 0;
         for (std::size_t k = 0; k < nb; ++k) {
             const Body& b = bodies[k];
-            const Box& bb = box[k];
-            if (bb.x1 < x0 || bb.x0 > x1 || bb.y1 < y0 || bb.y0 > y1) continue;
+            if (box0[k].apart(x0, x1, y0, y1) && box1[k].apart(x0, x1, y0, y1))
+                continue;
             const double a[4] = {
                 edgeFluidPolygonAvg(b, half[k], end[k], 0, x0, y0, y1),
                 edgeFluidPolygonAvg(b, half[k], end[k], 0, x1, y0, y1),
@@ -651,10 +871,9 @@ inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies
         m.apYlo = Real(std::clamp(1.0 - cl[2], 0.0, 1.0));
         m.apYhi = Real(std::clamp(1.0 - cl[3], 0.0, 1.0));
         if (wsum > 0) {
-            M.wx[cellIdx] = Real(wxs / wsum);
-            M.wy[cellIdx] = Real(wys / wsum);
+            M.wx[id] = Real(wxs / wsum);
+            M.wy[id] = Real(wys / wsum);
         }
-        ++cellIdx;                           // build() scans in storage order
         return m;
     }, base);
     return M;

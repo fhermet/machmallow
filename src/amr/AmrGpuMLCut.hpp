@@ -345,7 +345,8 @@ private:
         for (Unit& u : us) {
             const GridRef& g = u.g;
             Grid tmp(g.nx, g.ny, g.x0, g.y0, g.nx * g.dx, g.ny * g.dy);
-            u.M = cutcell::buildMoving(tmp, bodies, double(dt), lattice_());
+            u.M = cutcell::buildMoving(tmp, bodies, double(dt), lattice_(),
+                                       u.geo);
             u.own.assign(std::size_t(g.totx()) * g.toty(), 0);
             for (int j = 0; j < g.toty(); ++j)
                 for (int i = 0; i < g.totx(); ++i) {

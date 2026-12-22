@@ -827,6 +827,44 @@ normal velocity, slip). First brick laid:
   rebuilt on the CPU at every substep (polygon clipping) — to be measured on
   the tunnel case (6) before optimising (rebuild only the cells near a body).
 
+  **Increment 6 done** (`feature/cutcell-moving-case`, gate
+  `cutcell_moving_case`, CI GPU, plus `run cases/piston_moving.ini`): the
+  declarative path. `[solid] velocity.N = u v` (and `ramp.N = T`, a C² start
+  from rest) turn a region into a body in prescribed translation;
+  `CaseDef::bodiesAt(t)` feeds `AmrML` / `AmrGpuMLCut` from `run.cpp`, which
+  also limits dt to half a cell of wall travel and repaints the covered cells
+  after every step (the flow tagging, the diagnostics and the output read
+  them; without it the run depended on the output cadence). New cases
+  `cases/piston_moving.ini` and `cases/train_tunnel_entry.ini` (train entering
+  a tunnel in the ground frame: static rock + moving train, 6 regions).
+  Gate: ramp law and rejected inputs; piston plateaus at **3.7e-5 / 4.3e-5**
+  of the jump; tunnel entry at half resolution: pressure untouched (**0**)
+  ahead of the first sound wave; across the moving nose, in the train frame,
+  mass flow rate equal to **1.5e-5** between the section ahead and the
+  annulus, and total enthalpy to **3.4e-4** of the kinetic energy gained;
+  the wave ahead is a simple wave to **3e-4** of its rise. The
+  plateau itself (dp/p0 = 0.0218 at half resolution, 0.0212 at full) sits 10 %
+  below the ideal quasi-1D value 0.0237, which assumes the annulus exhausts at
+  ambient pressure: here it sits at −0.3 % (2D portal, tail of the train close
+  to it) — a property of the configuration, not of the scheme, hence not
+  gated. Also specific to 2D planar: the train is a slab, so the air its nose
+  displaces in front of the portal drives most of the wave into the tunnel
+  before the nose enters (+1.8 % already when it reaches the portal).
+  Fixed on the way: (1) the union of touching bodies added fluid fractions
+  already rounded to fp32, leaving ~1e-8 of fluid in cells two bodies cover
+  together; static, that is harmless, but a moving junction dragged cells of
+  pure rounding noise (ρ = 0.18 in a Mach 0.25 flow, dt collapsing). The
+  union is now summed in double and rounded once (`polygonsMoments`).
+  (2) `AmrML` on a single level never built its cut geometry (`totalMass` is
+  now the fluid mass when cut cells are on). (3) Cost of the per-substep
+  geometry, on the tunnel case (77k base cells + 25 patches): 198 → 29 ms per
+  base step (allocation-free fast path for cells no edge crosses, cells away
+  from every swept edge keep their moments, t^n geometry reused from the
+  previous step, rows in parallel), all gates bit-identical. The full case
+  runs in 64 s (2151 steps, 2.8 Mcell-steps/s); what remains is CPU work
+  proportional to the number of cells at every substep (packing, masks) and
+  the GPU round trips — far from the 150 Mcell-steps/s of the static path.
+
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
