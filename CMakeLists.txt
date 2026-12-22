@@ -114,6 +114,9 @@ target_include_directories(cutcell_amr PRIVATE src)
 add_executable(cutcell_amr_prod src/drivers/cutcell_amr_prod.cpp)
 target_include_directories(cutcell_amr_prod PRIVATE src)
 
+add_executable(cutcell_inject src/drivers/cutcell_inject.cpp)
+target_include_directories(cutcell_inject PRIVATE src)
+
 add_executable(cutcell_amr_ml src/drivers/cutcell_amr_ml.cpp)
 target_include_directories(cutcell_amr_ml PRIVATE src)
 
@@ -164,6 +167,10 @@ target_link_libraries(cutcell_gpu_amr PRIVATE mm_metal)
 target_include_directories(cutcell_gpu_amr PRIVATE src)
 
 # Hybrid CPU/GPU multi-level cut-cell AMR, lock-step vs the AmrML cut oracle.
+add_executable(cutcell_inject_gpu src/drivers/cutcell_inject_gpu.cpp)
+target_link_libraries(cutcell_inject_gpu PRIVATE mm_metal)
+target_include_directories(cutcell_inject_gpu PRIVATE src)
+
 add_executable(cutcell_gpu_ml src/drivers/cutcell_gpu_ml.cpp)
 target_link_libraries(cutcell_gpu_ml PRIVATE mm_metal)
 target_include_directories(cutcell_gpu_ml PRIVATE src)

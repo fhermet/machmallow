@@ -202,6 +202,42 @@ Edges lying on cell faces (a box aligned with the grid) are exact walls. See
 `cases/cylinder_cutcell.ini`, `cases/train_tunnel_cutcell.ini` and
 `cases/ogive_cutcell.ini` (gates `cutcell_poly`, `casedef_test`).
 
+### Injection through a body face: `inject.N`
+
+With `solid_method = cutcell`, edges of a `rect`, `triangle` or `polygon`
+region can blow a named state instead of being a wall — a nozzle outlet, a
+blowing slot, a control jet:
+
+```ini
+[state.jet]
+rho = 0.5
+u = 0
+v = -5.0
+p = 1.0
+
+[solid]
+region.1 = polygon 1.1 0.6 1.3 0.6 1.3 1.2 1.2 1.45 1.1 1.2
+inject.1 = 1 jet         # edge 1 of region 1 blows the state `jet`
+```
+
+- `inject.N = EDGE [EDGE ...] STATE`. Edge `k` (from 1) joins vertex `k` to
+  vertex `k+1` of the region, the last one closing the outline. For a `rect`:
+  1 bottom, 2 right, 3 top, 4 left.
+- The flux through the edge is the Riemann (HLLC) flux between the gas
+  outside and `STATE`, as on a domain `inflow` side: with a **supersonic**
+  outlet the mass, momentum and energy rates are exactly those of `STATE`
+  (`rho un L` per unit depth); with a subsonic one the outside pressure
+  feeds back, as it should. Give the velocity of `STATE` pointing out of the
+  body.
+- The rest of the body stays a wall, including the part of a cut cell an
+  injecting edge shares with a wall edge at a corner.
+
+Limits: static bodies only (not with `velocity.N`), single gas, `scheme =
+muscl`, one injected state per case; the viscous wall traction is kept on the
+injecting edge when `mu > 0`. The start is impulsive: a strong jet opens a
+starting shock (and may touch the pressure floor on the very first steps).
+See `cases/jet_cutcell.ini` (gates `cutcell_inject`, `cutcell_inject_gpu`).
+
 ### Moving bodies: `velocity.N`
 
 With `solid_method = cutcell`, a region becomes a **body in prescribed

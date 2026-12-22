@@ -581,6 +581,95 @@ inline Geometry build(const Grid& g, F momentFn) {
                          double(g.dy)});
 }
 
+// ---- injection through a piece of the embedded boundary ------------------
+//
+// A straight piece of a body's outline (an edge of a polygon, or part of one)
+// through which a prescribed state is blown instead of being a wall. Per cell
+// it is the vector a = (length of the piece inside the cell) * n, n the unit
+// normal of the piece pointing solid -> fluid. The cell's own EB vector A*n
+// (closure of the apertures) minus `a` is what stays a wall.
+struct InjEdge {
+    double x0 = 0, y0 = 0, x1 = 0, y1 = 0; // the piece
+    double nx = 0, ny = 0;                 // unit normal, solid -> fluid
+    double size = 0;  // largest extent of the body (0: length of the piece)
+};
+struct InjCell {
+    int i = 0, j = 0;      // cell, ghost-inclusive indices
+    Real ax = 0, ay = 0;   // injecting vector of the cell
+};
+
+// Cells of grid `g` (interior) the pieces go through, on the same face lattice
+// as build(): a piece belongs to the cut cell that holds it, i.e. the cell
+// whose EB it is part of. A piece ON a cell face (within the snapping
+// tolerance of polygonCut: 1e-9 of the body size) touches two cells: the
+// geometry closed that face, the solid one has no fluid and the fluid one
+// carries the EB. Farther from the face — an "aligned" outlet at a coordinate
+// fp32 does not hit — the piece is inside a sliver cell, which carries the EB
+// and receives the injection (the flux redistribution spreads it).
+inline std::vector<InjCell> buildInjection(const Grid& g,
+                                           const std::vector<InjEdge>& edges,
+                                           const Geometry& geo,
+                                           const Lattice& base) {
+    std::vector<InjCell> out;
+    if (edges.empty()) return out;
+    const double rx = std::round(base.dx / double(g.dx));
+    const double ry = std::round(base.dy / double(g.dy));
+    const double dxl = base.dx / rx, dyl = base.dy / ry;
+    const double I0 = std::round((double(g.x0) - base.x0) / dxl);
+    const double J0 = std::round((double(g.y0) - base.y0) / dyl);
+    const auto xf = [&](int i) { return base.x0 + (I0 + double(i - NG)) * dxl; };
+    const auto yf = [&](int j) { return base.y0 + (J0 + double(j - NG)) * dyl; };
+    std::vector<double> ax(geo.cell.size(), 0.0), ay(geo.cell.size(), 0.0);
+    std::vector<std::size_t> hit;
+    for (const InjEdge& e : edges) {
+        const double px = e.x0, py = e.y0;
+        const double ex = e.x1 - e.x0, ey = e.y1 - e.y0;
+        const double len = std::hypot(ex, ey);
+        if (!(len > 0)) continue;
+        const double tol = 1e-9 * (e.size > 0 ? e.size : len);
+        const double bx0 = std::min(px, px + ex), bx1 = std::max(px, px + ex);
+        const double by0 = std::min(py, py + ey), by1 = std::max(py, py + ey);
+        const int i0 = std::max(NG, NG + int(std::floor((bx0 - xf(NG)) / dxl)) - 1);
+        const int i1 = std::min(NG + g.nx - 1,
+                                NG + int(std::floor((bx1 - xf(NG)) / dxl)) + 1);
+        const int j0 = std::max(NG, NG + int(std::floor((by0 - yf(NG)) / dyl)) - 1);
+        const int j1 = std::min(NG + g.ny - 1,
+                                NG + int(std::floor((by1 - yf(NG)) / dyl)) + 1);
+        for (int j = j0; j <= j1; ++j)
+            for (int i = i0; i <= i1; ++i) {
+                // Liang-Barsky: part [t0, t1] of the piece inside the cell
+                double t0 = 0, t1 = 1;
+                const auto clip = [&](double p, double q) {
+                    if (p == 0) return q >= 0;
+                    const double r = q / p;
+                    if (p < 0) { if (r > t1) return false; t0 = std::max(t0, r); }
+                    else { if (r < t0) return false; t1 = std::min(t1, r); }
+                    return true;
+                };
+                if (!clip(-ex, px - (xf(i) - tol)) ||
+                    !clip(ex, xf(i + 1) + tol - px) ||
+                    !clip(-ey, py - (yf(j) - tol)) ||
+                    !clip(ey, yf(j + 1) + tol - py))
+                    continue;
+                const double l = (t1 - t0) * len;
+                if (!(l > 1e-5 * dxl)) continue; // (a corner grazing a cell)
+                const std::size_t id = std::size_t(j) * geo.totx + i;
+                const CellMoments& m = geo.cell[id];
+                if (!(m.vol > Real(1e-9)) || !(m.eb.area > Real(1e-9)))
+                    continue; // not a cut cell: the other side of a face
+                if (ax[id] == 0 && ay[id] == 0) hit.push_back(id);
+                ax[id] += l * e.nx;
+                ay[id] += l * e.ny;
+            }
+    }
+    std::sort(hit.begin(), hit.end());
+    for (std::size_t id : hit)
+        out.push_back({int(id % std::size_t(geo.totx)),
+                       int(id / std::size_t(geo.totx)), Real(ax[id]),
+                       Real(ay[id])});
+    return out;
+}
+
 // ---- moving bodies (prescribed rigid translation) ------------------------
 //
 // Over a step [t, t+dt] a body translates by d = w*dt. The finite-volume

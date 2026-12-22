@@ -37,6 +37,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -184,6 +185,63 @@ public:
                 throw std::runtime_error("solid ramp." + n +
                                          " without velocity." + n);
             }
+            // Injection through edges of region N (static cut cells):
+            //   inject.N = EDGE [EDGE ...] STATE
+            // EDGE k (from 1) joins vertex k to vertex k+1 of the region (a
+            // rect: 1 bottom, 2 right, 3 top, 4 left); STATE is blown
+            // through them instead of them being a wall.
+            if (cfg.has("solid.inject." + n)) {
+                const auto v = tokens_(cfg.requireString("solid.inject." + n));
+                const cutcell::Polygon P = r.polygon();
+                if (r.shape != Region::Shape::Rect &&
+                    r.shape != Region::Shape::Triangle &&
+                    r.shape != Region::Shape::Polygon)
+                    throw std::runtime_error(
+                        "solid inject." + n +
+                        ": the region must be a rect, a triangle or a polygon");
+                if (r.vel[0] != 0 || r.vel[1] != 0)
+                    throw std::runtime_error(
+                        "solid inject." + n +
+                        ": injection through a moving body is not supported");
+                if (v.size() < 2)
+                    throw std::runtime_error(
+                        "solid inject." + n + ": expected 'EDGE [EDGE ...] STATE'");
+                const NamedState& st = c.lookupState_(v.back());
+                if (!c.injEdges_.empty() &&
+                    std::memcmp(&st.w, &c.injState_, sizeof(Prim)) != 0)
+                    throw std::runtime_error(
+                        "solid inject." + n +
+                        ": one injected state per case (for now)");
+                c.injState_ = st.w;
+                double area = 0;
+                for (std::size_t i = 0; i < P.size(); ++i) {
+                    const auto& a = P[i];
+                    const auto& b = P[(i + 1) % P.size()];
+                    area += a[0] * b[1] - b[0] * a[1];
+                }
+                const double sg = area > 0 ? 1.0 : -1.0;
+                double bx0 = P[0][0], bx1 = bx0, by0 = P[0][1], by1 = by0;
+                for (const auto& q : P) {
+                    bx0 = std::min(bx0, q[0]); bx1 = std::max(bx1, q[0]);
+                    by0 = std::min(by0, q[1]); by1 = std::max(by1, q[1]);
+                }
+                const double size = std::max(bx1 - bx0, by1 - by0);
+                for (std::size_t k = 0; k + 1 < v.size(); ++k) {
+                    const double e = double(num_(v[k]));
+                    if (e != std::floor(e) || e < 1 || e > double(P.size()))
+                        throw std::runtime_error(
+                            "solid inject." + n + ": edge " + v[k] +
+                            " is not one of the " + std::to_string(P.size()) +
+                            " edges of the region");
+                    const auto& a = P[std::size_t(e) - 1];
+                    const auto& b = P[std::size_t(e) % P.size()];
+                    const double ex = b[0] - a[0], ey = b[1] - a[1];
+                    const double l = std::hypot(ex, ey);
+                    // outward normal: (ey, -ex) for a counter-clockwise outline
+                    c.injEdges_.push_back({a[0], a[1], b[0], b[1],
+                                           sg * ey / l, -sg * ex / l, size});
+                }
+            }
             c.solids_.push_back(r);
         }
 
@@ -246,6 +304,13 @@ public:
                 return false;
         return true;
     }
+    // ---- injection through body faces ([solid] inject.N, cut cells) --------
+    bool hasInjection() const { return !injEdges_.empty(); }
+    const std::vector<cutcell::InjEdge>& injectEdges() const {
+        return injEdges_;
+    }
+    Prim injectState() const { return injState_; }
+
     // ---- moving bodies (prescribed rigid translation, cut cells) ----------
     // Any [solid] region with a velocity?
     bool hasMovingSolids() const {
@@ -1047,6 +1112,8 @@ private:
     Prim def_{};
     std::vector<Region> regions_;
     std::vector<Region> solids_; // immersed solid regions ([solid])
+    std::vector<cutcell::InjEdge> injEdges_; // [solid] inject.N
+    Prim injState_{};
     std::vector<Perturb> perturbs_;
     Side sides_[4];
 };

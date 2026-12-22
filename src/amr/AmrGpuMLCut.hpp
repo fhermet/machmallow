@@ -56,6 +56,7 @@ public:
         int ci0, cj0;  // block origin in level-(l-1) cells
         int slot;      // index into the level's pool
         cutcell::Geometry geo;   // cut-cell moments (CPU mirror)
+        std::vector<cutcell::InjCell> inj; // injecting cells
         std::vector<Cons> old;   // own state at parent-substep start (subcycle)
         std::vector<Cons> nw;    // own state at the end of its step, pre-reflux
         MvWin mvWin;             // moving path: state of the slot's pack
@@ -75,6 +76,12 @@ public:
     std::function<void(GridRef&, double)> fillPhysicalGhosts;
     std::function<void(GridRef&, double, unsigned)> fillPatchPhysical;
     std::function<CellMoments(double, double, double, double)> momentFn;
+    // Injection through pieces of the (static) embedded boundary, as in
+    // AmrML: `injectState` is blown through `injectEdges` (cf. injectDcO2).
+    // The few cells concerned are corrected by the CPU where the divergence
+    // is synchronised anyway (shared buffers): same code as the CPU class.
+    std::vector<cutcell::InjEdge> injectEdges;
+    Prim injectState{};
     // Promise of the caller about the two callbacks above: each ghost cell
     // they write is either the copy of a cell of the same grid, up to the
     // sign of each component, WHATEVER THE STATE (transmissive, reflective,
@@ -293,8 +300,40 @@ private:
         }, cutcell::Lattice{double(x0_), double(y0_), double(dxc_),
                             double(dyc_)});
     }
+    std::vector<cutcell::InjCell> buildInj_(int nx, int ny, Real ox, Real oy,
+                                            Real lx, Real ly,
+                                            const cutcell::Geometry& geo) const {
+        if (injectEdges.empty()) return {};
+        if (movingOn_() || !cutO2On_())
+            throw std::runtime_error(
+                "injection through a body face needs static 2nd-order cut "
+                "cells");
+        Grid tmp(nx, ny, ox, oy, lx, ly); // geometry-only
+        return cutcell::buildInjection(
+            tmp, injectEdges, geo,
+            cutcell::Lattice{double(x0_), double(y0_), double(dxc_),
+                             double(dyc_)});
+    }
+    // D^c of grid `g` (shared buffer `Dc`) += the injection of its cells
+    void inject_(const GridRef& g, const cutcell::Geometry& geo,
+                 const Cons* gx, const Cons* gy,
+                 const std::vector<cutcell::InjCell>& cells, Cons* Dc) const {
+        if (cells.empty()) return;
+        injectDcO2(geo, g.dx, g.dy,
+                   [&](int i, int j) { return g.at(i, j); },
+                   [&](int i, int j) {
+                       const std::size_t id = g.idx(i, j);
+                       return PrimGrad{
+                           Prim{gx[id].rho, gx[id].mx, gx[id].my, gx[id].E},
+                           Prim{gy[id].rho, gy[id].mx, gy[id].my, gy[id].E}};
+                   },
+                   [&](int i) { return g.xc(i); },
+                   [&](int j) { return g.yc(j); }, cells, injectState, Dc);
+    }
     void buildBaseGeo_() {
         baseGeo_ = buildGeo_(nx_, ny_, x0_, y0_, nx_ * dxc_, ny_ * dyc_);
+        baseInj_ = buildInj_(nx_, ny_, x0_, y0_, nx_ * dxc_, ny_ * dyc_,
+                             baseGeo_);
         coarse_.setGeometry(baseGeo_, x0_, y0_);
         if (movingOn_()) { // own pipelines + (zeroed) gradient buffers
             if (!mvReady_) {
@@ -937,7 +976,12 @@ private:
             afterGrad = [&] {
                 fillBaseGradGhosts_(coarse_.gdxData(), coarse_.gdyData());
             };
-        if (cfg_.periodicX) afterDc = [&] { baseWrapX_(coarse_.dcData()); };
+        if (cfg_.periodicX || !baseInj_.empty())
+            afterDc = [&] {
+                inject_(coarseRef(), baseGeo_, coarse_.gdxData(),
+                        coarse_.gdyData(), baseInj_, coarse_.dcData());
+                if (cfg_.periodicX) baseWrapX_(coarse_.dcData());
+            };
         coarse_.divO2(afterGrad, afterDc);
     }
 
@@ -1036,6 +1080,9 @@ private:
         L.pool->gradPhasePool(active);
         for (const Patch& p : L.patches) fillPatchGradGhosts_(l, p);
         L.pool->dcO2PhasePool(active);
+        for (const Patch& p : L.patches)
+            inject_(patchRef(l, p), p.geo, L.pool->poolGdx(p.slot),
+                    L.pool->poolGdy(p.slot), p.inj, L.pool->poolDc(p.slot));
         for (const Patch& p : L.patches) fillPatchDcGhosts_(l, p);
         L.pool->hybridPhasePool(active);
     }
@@ -1611,6 +1658,9 @@ private:
         p.geo = buildGeo_(nf_, nf_, x0_ + ci0 * dxAt_(l - 1),
                           y0_ + cj0 * dyAt_(l - 1), nf_ * dxAt_(l),
                           nf_ * dyAt_(l));
+        p.inj = buildInj_(nf_, nf_, x0_ + ci0 * dxAt_(l - 1),
+                          y0_ + cj0 * dyAt_(l - 1), nf_ * dxAt_(l),
+                          nf_ * dyAt_(l), p.geo);
         L.pool->setPoolGeometry(slot, p.geo, x0_ + ci0 * dxAt_(l - 1),
                                 y0_ + cj0 * dyAt_(l - 1));
         return p;
@@ -1683,6 +1733,7 @@ private:
     int nf_, ptx_ = 0, ctxs_ = 0;
     std::vector<Level> lvls_;
     cutcell::Geometry baseGeo_;
+    std::vector<cutcell::InjCell> baseInj_;
     std::vector<Cons> baseOld_, baseNew_;
     std::vector<int> stepCounts_ = std::vector<int>(16, 0);
     bool baseMvMaps_ = false, baseMvGhostGpu_ = false;

@@ -466,6 +466,66 @@ inline std::vector<Cons> cutCellDcO2(const Grid& g,
     return Dc;
 }
 
+// HLLC flux along the unit direction (nx, ny), left state behind it.
+inline Cons hllcFluxN(const Prim& L, const Prim& R, Real nx, Real ny) {
+    const Prim l{L.rho, L.u * nx + L.v * ny, L.v * nx - L.u * ny, L.p};
+    const Prim r{R.rho, R.u * nx + R.v * ny, R.v * nx - R.u * ny, R.p};
+    const Cons f = hllcFluxX(l, r);
+    return Cons{f.rho, f.mx * nx - f.my * ny, f.mx * ny + f.my * nx, f.E};
+}
+
+// Injection through pieces of the embedded boundary (cutcell::InjCell), as a
+// correction of the conservative divergence D^c of cutCellDcO2 (apply it
+// before the ghost exchange and the hybrid divergence). In each listed cell
+// the wall term the divergence already holds (the whole EB, state
+// reconstructed at its centroid) is taken back, the wall that remains (EB
+// vector minus the injecting vector) is put again with the same state, and
+// the injecting piece gets the HLLC flux between the cell and the injected
+// state `inj` — the treatment of a domain `inflow` side: exact upwind flux
+// when the jet is supersonic, a Riemann problem otherwise. `state(i, j)` is
+// the conserved state, `gradAt(i, j)` its PrimGrad. The viscous wall traction
+// is left on the whole EB.
+template <class StateAt, class GradAt, class XC, class YC>
+inline void injectDcO2(const cutcell::Geometry& geo, Real dx, Real dy,
+                       StateAt&& state, GradAt&& gradAt, XC&& xc, YC&& yc,
+                       const std::vector<cutcell::InjCell>& cells,
+                       const Prim& inj, Cons* Dc) {
+    const Real tiny = Real(1e-9), V = dx * dy;
+    for (const cutcell::InjCell& c : cells) {
+        const CellMoments& m = geo.at(c.i, c.j);
+        const Real L = std::hypot(c.ax, c.ay);
+        if (m.vol <= tiny || L <= tiny * dx) continue;
+        const Prim wc = toPrim(state(c.i, c.j));
+        Cons d{0, 0, 0, 0};
+        if (m.vol < Real(1) - tiny && m.eb.area > tiny) {
+            const Prim w = reconstruct(wc, gradAt(c.i, c.j),
+                                       m.eb.cx - xc(c.i), m.eb.cy - yc(c.j));
+            d = m.eb.area * ebWallFlux(w, -m.eb.nx, -m.eb.ny);
+            const Real wx = m.eb.area * m.eb.nx - c.ax;
+            const Real wy = m.eb.area * m.eb.ny - c.ay;
+            const Real wl = std::hypot(wx, wy);
+            if (wl > Real(1e-5) * dx)
+                d = d - wl * ebWallFlux(w, -wx / wl, -wy / wl);
+        }
+        // flux leaving the cell through the piece (outward normal -a/L)
+        d = d - L * hllcFluxN(wc, inj, -c.ax / L, -c.ay / L);
+        const std::size_t id = std::size_t(c.j) * geo.totx + c.i;
+        Dc[id] = Dc[id] + Real(1.0 / (double(m.vol) * V)) * d;
+    }
+}
+// Grid overload (CPU classes).
+inline void injectDcO2(const Grid& g, const cutcell::Geometry& geo,
+                       const std::vector<PrimGrad>& grad,
+                       const std::vector<cutcell::InjCell>& cells,
+                       const Prim& inj, std::vector<Cons>& Dc) {
+    if (cells.empty()) return;
+    injectDcO2(geo, g.dx, g.dy,
+               [&](int i, int j) { return g.at(i, j); },
+               [&](int i, int j) { return grad[g.idx(i, j)]; },
+               [&](int i) { return g.xc(i); }, [&](int j) { return g.yc(j); },
+               cells, inj, Dc.data());
+}
+
 // Hybrid divergence D^hyb = kappa D^c + (1-kappa) D^nc plus flux
 // redistribution over the 3x3 fluid neighbourhood. Dc must be supplied with
 // its GHOSTS FILLED (from same-level neighbours) so cut cells touching a patch

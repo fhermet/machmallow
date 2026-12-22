@@ -1016,6 +1016,45 @@ normal velocity, slip). First brick laid:
   polygon is exact there. Fixing the assembly changes the results of
   `train_tunnel_cutcell.ini`; rewriting such bodies as one polygon avoids it.
 
+  **Injection through a face of a cut-cell body** (`feature/cutcell-wall-injection`;
+  gates `cutcell_inject` + `casedef_test` CI CPU, `cutcell_inject_gpu` CI GPU;
+  case `cases/jet_cutcell.ini`). `inject.N = EDGE [EDGE ...] STATE` in
+  `[solid]`: the named state is blown through edges of a rect / triangle /
+  polygon region instead of them being a wall (nozzle outlet, blowing slot).
+  - Geometry (`cutcell::buildInjection`): per cut cell, the vector a =
+    (length of the edge inside the cell) × outward normal. A piece belongs to
+    the cell that carries the EB there — with the snapping tolerance of the
+    polygon cut, so an outlet on a grid line and an "aligned" outlet at a
+    coordinate fp32 does not hit (a sliver cell of volume ~4e-6) are both
+    handled.
+  - Scheme (`injectDcO2`, a correction of D^c before the hybrid divergence):
+    the wall term of the cell is taken back, the remaining wall (EB vector −
+    a) put again with the same reconstructed state, and the piece gets the
+    HLLC flux between the cell and the injected state, as on a domain
+    `inflow` side. Flux redistribution then treats small cells as usual.
+  - CPU first (`AmrML`), then `AmrGpuMLCut`: the few injecting cells are
+    corrected by the CPU in the shared buffers, at the points where the
+    divergence is synchronised anyway — the same code, no new kernel. `run`
+    sends cases with injection to the multi-level classes.
+  Gates: sum of the injecting vectors = length × normal (8e-9); in a closed
+  box, mass and energy rates equal to those of the injected state once the
+  outlet is supersonic (2.6e-7 at worst), edge on a grid line and oblique, 2
+  levels and 3 subcycled levels; a state at rest at the ambient pressure
+  leaves the gas at rest; grammar (normals whatever the orientation,
+  malformed inputs rejected); GPU: same hierarchy as the CPU class, state gap
+  < 1e-4 over the first 4 steps, GPU mass rate 2.8e-7 from the injected one.
+  Limits: static bodies, single gas, MUSCL, one injected state per case,
+  impulsive start (no ramp), viscous wall traction kept on the injecting edge.
+  **Found on the way:** (1) the first version sent the injection of an
+  "aligned" outlet to the full cell next to the sliver cell that carries the
+  wall — near-vacuum and time-step collapse on `jet_cutcell.ini`; fixed by
+  the assignment rule above. (2) The CPU/GPU lock-step of a strong aligned
+  jet cannot hold at 1e-5 over a run: on a strong discontinuity the limited
+  scheme amplifies rounding differences — WITHOUT injection, a symmetric
+  high-pressure slab on the CPU alone loses its left-right symmetry by 6e-4
+  in 12 steps. Not a defect of the port (the GPU stays symmetric); worth
+  knowing when reading lock-step gaps on violent flows.
+
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
