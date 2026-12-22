@@ -48,6 +48,11 @@ public:
     }
 
     bool has(const std::string& key) const { return kv_.count(key) > 0; }
+    // Override (or add) a key, as "section.key": lets a gate driver run a
+    // shipped case at another resolution or end time.
+    void set(const std::string& key, const std::string& value) {
+        kv_[key] = value;
+    }
 
     std::string getString(const std::string& key,
                           const std::string& def) const {

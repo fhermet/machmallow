@@ -213,12 +213,15 @@ inline float4 recon(float4 w, float4 gdx, float4 gdy, float ox, float oy) {
 // Least-squares primitive gradients over the fluid 3x3 neighbourhood, Barth-
 // Jespersen limited (matches the CPU lsqGradients). Uniform grid, so the
 // neighbour offset is exactly (di*dx, dj*dy).
-inline void ccGradBody(device const float4* q, device const CCMom* geo,
-                       device float4* Gdx, device float4* Gdy, constant CCP& P,
-                       int base, int i, int j) {
-    const int id = base + j * P.tx + i;
-    if (geo[id].vol <= TINY) { Gdx[id] = float4(0.0f); Gdy[id] = float4(0.0f);
-        return; }
+// The fluid fraction is read through a float view of the geometry buffer
+// (vol[id * vs + vo]): CCMom has it at (8, 0), the moving-geometry record
+// MVMom at (16, 0) for t^n and (16, 1) for t^{n+1}.
+inline void ccGradBody(device const float4* q, device const float* vol, int vs,
+                       int vo, device float4* Gdx, device float4* Gdy,
+                       int tx, float dx, float dy, int base, int i, int j) {
+    const int id = base + j * tx + i;
+    if (vol[id * vs + vo] <= TINY) { Gdx[id] = float4(0.0f);
+        Gdy[id] = float4(0.0f); return; }
     const float4 wc = toPrim(q[id]);
     float Sxx = 0.0f, Sxy = 0.0f, Syy = 0.0f;
     float4 bx = float4(0.0f), by = float4(0.0f);
@@ -226,9 +229,9 @@ inline void ccGradBody(device const float4* q, device const CCMom* geo,
     for (int dj = -1; dj <= 1; ++dj)
         for (int di = -1; di <= 1; ++di) {
             if (di == 0 && dj == 0) continue;
-            const int nb = id + dj * P.tx + di;
-            if (geo[nb].vol <= TINY) continue;
-            const float dxk = float(di) * P.dx, dyk = float(dj) * P.dy;
+            const int nb = id + dj * tx + di;
+            if (vol[nb * vs + vo] <= TINY) continue;
+            const float dxk = float(di) * dx, dyk = float(dj) * dy;
             const float w = 1.0f / (dxk * dxk + dyk * dyk);
             Sxx += w * dxk * dxk; Sxy += w * dxk * dyk; Syy += w * dyk * dyk;
             const float4 wk = toPrim(q[nb]);
@@ -246,10 +249,10 @@ inline void ccGradBody(device const float4* q, device const CCMom* geo,
             for (int dj = -1; dj <= 1; ++dj)
                 for (int di = -1; di <= 1; ++di) {
                     if (di == 0 && dj == 0) continue;
-                    const int nb = id + dj * P.tx + di;
-                    if (geo[nb].vol <= TINY) continue;
-                    const float d = gx * (float(di) * P.dx) +
-                                    gy * (float(dj) * P.dy);
+                    const int nb = id + dj * tx + di;
+                    if (vol[nb * vs + vo] <= TINY) continue;
+                    const float d = gx * (float(di) * dx) +
+                                    gy * (float(dj) * dy);
                     float lim = 1.0f;
                     if (d > 1e-30f) lim = min(1.0f, (whi[c] - wc[c]) / d);
                     else if (d < -1e-30f) lim = min(1.0f, (wlo[c] - wc[c]) / d);
@@ -451,12 +454,13 @@ kernel void cc_update_pool(device float4* q [[buffer(0)]],
 
 // ---- 2nd-order plain kernels (one grid) ---------------------------------
 kernel void cc_grad(device const float4* q [[buffer(0)]],
-                    device const CCMom* geo [[buffer(1)]],
+                    device const float* geo [[buffer(1)]],
                     device float4* Gdx [[buffer(2)]],
                     device float4* Gdy [[buffer(3)]],
                     constant CCP& P [[buffer(4)]],
                     uint2 g [[thread_position_in_grid]]) {
-    ccGradBody(q, geo, Gdx, Gdy, P, 0, int(g.x) + NG, int(g.y) + NG);
+    ccGradBody(q, geo, 8, 0, Gdx, Gdy, P.tx, P.dx, P.dy, 0, int(g.x) + NG,
+               int(g.y) + NG);
 }
 kernel void cc_flux_x_o2(device const float4* q [[buffer(0)]],
                          device const CCMom* geo [[buffer(1)]],
@@ -501,14 +505,14 @@ kernel void cc_rk2(device float4* q [[buffer(0)]],
 
 // ---- 2nd-order pool kernels (composite AMR; gid.z = slot) ---------------
 kernel void cc_grad_pool(device const float4* q [[buffer(0)]],
-                         device const CCMom* geo [[buffer(1)]],
+                         device const float* geo [[buffer(1)]],
                          device float4* Gdx [[buffer(2)]],
                          device float4* Gdy [[buffer(3)]],
                          constant CCP& P [[buffer(4)]],
                          device const uint* slots [[buffer(5)]],
                          uint3 g [[thread_position_in_grid]]) {
-    ccGradBody(q, geo, Gdx, Gdy, P, int(slots[g.z]) * P.stride,
-               int(g.x) + NG, int(g.y) + NG);
+    ccGradBody(q, geo, 8, 0, Gdx, Gdy, P.tx, P.dx, P.dy,
+               int(slots[g.z]) * P.stride, int(g.x) + NG, int(g.y) + NG);
 }
 kernel void cc_flux_x_o2_pool(device const float4* q [[buffer(0)]],
                               device const CCMom* geo [[buffer(1)]],
@@ -554,4 +558,333 @@ kernel void cc_rk2_pool(device float4* q [[buffer(0)]],
                         uint3 g [[thread_position_in_grid]]) {
     ccRk2Body(q, qn, geo, D, P, int(slots[g.z]) * P.stride,
               int(g.x) + NG, int(g.y) + NG);
+}
+
+// ==== moving cut cells (prescribed rigid translation) ========================
+// GPU mirror of solver/CutCellMoving.hpp (moving::rate / conservative /
+// hybrid / apply). The CPU packs one MVMom per cell and per (sub)step: fluid
+// fractions at t^n and t^{n+1}, the time-averaged apertures already closed
+// where a neighbour never holds fluid, the EB vector from their closure, the
+// wall velocity, the EB centroids of both geometries and the ownership mask.
+// Cells the body uncovers are given a state on the CPU beforehand, and the
+// content of the cells it covers is handed over on the CPU (`extra`).
+
+struct MVMom {
+    float k0, k1;              // fluid fraction at t^n / t^{n+1}
+    float ax, ay;              // averaged hi-face apertures (sanitized)
+    float ebA, nox, noy;       // closure EB area + outward-from-fluid normal
+    float wx, wy;              // wall velocity
+    float cx0, cy0, cx1, cy1;  // EB centroid - cell centre, on g0 / g1
+    int flags;                 // MV_* bits
+    float pad0, pad1;
+};
+constant int MV_OWN = 1;     // interior or sibling-owned ghost
+constant int MV_ALIVE = 2;   // holds fluid at t^n or t^{n+1}
+constant int MV_CUT0 = 4;    // cut by the EB on g0 (wall state at centroid)
+constant int MV_CUT1 = 8;    // cut by the EB on g1
+constant int MV_CONSTX = 16; // hi x-face on a physical boundary
+constant int MV_CONSTY = 32; // hi y-face on a physical boundary
+
+struct MVP {
+    int tx, ty, nx, ny;
+    float dx, dy, dt;
+    int stride;   // cells per pool slot (0 for plain kernels)
+    int stage;    // 0: state on g0, 1: predicted state on g1
+    int avg;      // mv_dc: 1 -> use 0.5 (dUa + dUb)
+    float mu, kT; // dynamic viscosity + heat conductivity (0 = inviscid)
+};
+
+// Moving-wall flux: no mass, wall pressure from the Riemann problem on the
+// normal velocity RELATIVE to the wall, work p* w.n.
+inline float4 ebMovingWallFlux(float4 w, float nox, float noy, float wx,
+                               float wy) {
+    const float un = (w.y - wx) * nox + (w.z - wy) * noy;
+    const float ps = wallPressure(w, un);
+    return float4(0.0f, ps * nox, ps * noy, ps * (wx * nox + wy * noy));
+}
+
+inline void mvFluxXBody(device const float4* q, device const MVMom* M,
+                        device const float4* Gdx, device const float4* Gdy,
+                        device float4* Fx, constant MVP& P, int base, int i,
+                        int j) {
+    const int id = base + j * P.tx + i;
+    const float a = M[id].ax;
+    if (a <= TINY) { Fx[id] = float4(0.0f); return; }
+    const float ox = (M[id].flags & MV_CONSTX) ? 0.0f : 0.5f * P.dx;
+    const float4 wL = recon(toPrim(q[id]), Gdx[id], Gdy[id], ox, 0.0f);
+    const float4 wR = recon(toPrim(q[id + 1]), Gdx[id + 1], Gdy[id + 1], -ox,
+                            0.0f);
+    float4 f = (a * P.dy) * hllcFluxX(wL, wR);
+    if (P.mu > 0.0f) { // Stokes + Fourier (as ccFluxXo2Body)
+        const float4 a0 = toPrim(q[id]), a1 = toPrim(q[id + 1]);
+        const float ux = (a1.y - a0.y) / P.dx;
+        const float vx = (a1.z - a0.z) / P.dx;
+        const float uy = 0.5f * (Gdy[id].y + Gdy[id + 1].y);
+        const float vy = 0.5f * (Gdy[id].z + Gdy[id + 1].z);
+        const float txx = P.mu * (4.0f / 3.0f * ux - 2.0f / 3.0f * vy);
+        const float txy = P.mu * (uy + vx);
+        const float ub = 0.5f * (a0.y + a1.y), vb = 0.5f * (a0.z + a1.z);
+        const float Tx = (a1.w / a1.x - a0.w / a0.x) / P.dx;
+        f -= (a * P.dy) *
+             float4(0.0f, txx, txy, ub * txx + vb * txy + P.kT * Tx);
+    }
+    Fx[id] = f;
+}
+inline void mvFluxYBody(device const float4* q, device const MVMom* M,
+                        device const float4* Gdx, device const float4* Gdy,
+                        device float4* Fy, constant MVP& P, int base, int i,
+                        int j) {
+    const int id = base + j * P.tx + i;
+    const float a = M[id].ay;
+    if (a <= TINY) { Fy[id] = float4(0.0f); return; }
+    const float oy = (M[id].flags & MV_CONSTY) ? 0.0f : 0.5f * P.dy;
+    const float4 wB = recon(toPrim(q[id]), Gdx[id], Gdy[id], 0.0f, oy);
+    const float4 wT = recon(toPrim(q[id + P.tx]), Gdx[id + P.tx],
+                            Gdy[id + P.tx], 0.0f, -oy);
+    float4 f = (a * P.dx) * hllcFluxY(wB, wT);
+    if (P.mu > 0.0f) {
+        const float4 a0 = toPrim(q[id]), a1 = toPrim(q[id + P.tx]);
+        const float uy = (a1.y - a0.y) / P.dy;
+        const float vy = (a1.z - a0.z) / P.dy;
+        const float ux = 0.5f * (Gdx[id].y + Gdx[id + P.tx].y);
+        const float vx = 0.5f * (Gdx[id].z + Gdx[id + P.tx].z);
+        const float txy = P.mu * (uy + vx);
+        const float tyy = P.mu * (4.0f / 3.0f * vy - 2.0f / 3.0f * ux);
+        const float ub = 0.5f * (a0.y + a1.y), vb = 0.5f * (a0.z + a1.z);
+        const float Ty = (a1.w / a1.x - a0.w / a0.x) / P.dy;
+        f -= (a * P.dx) *
+             float4(0.0f, txy, tyy, ub * txy + vb * tyy + P.kT * Ty);
+    }
+    Fy[id] = f;
+}
+// Extensive rate dU (not divided by the volume): face balance + moving wall.
+inline void mvDuBody(device const float4* q, device const MVMom* M,
+                     device const float4* Gdx, device const float4* Gdy,
+                     device const float4* Fx, device const float4* Fy,
+                     device float4* dU, constant MVP& P, int base, int i,
+                     int j) {
+    const int id = base + j * P.tx + i;
+    const MVMom m = M[id];
+    if (!(m.flags & MV_ALIVE)) { dU[id] = float4(0.0f); return; }
+    float4 d = (Fx[id - 1] - Fx[id]) + (Fy[id - P.tx] - Fy[id]);
+    if (m.ebA > 0.0f) {
+        const bool cut = (m.flags & (P.stage == 0 ? MV_CUT0 : MV_CUT1)) != 0;
+        float4 w = toPrim(q[id]);
+        if (cut)
+            w = recon(w, Gdx[id], Gdy[id], P.stage == 0 ? m.cx0 : m.cx1,
+                      P.stage == 0 ? m.cy0 : m.cy1);
+        float4 fw = ebMovingWallFlux(w, m.nox, m.noy, m.wx, m.wy);
+        if (P.mu > 0.0f) { // no-slip traction RELATIVE to the wall + its work
+            const float cx = P.stage == 0 ? m.cx0 : m.cx1;
+            const float cy = P.stage == 0 ? m.cy0 : m.cy1;
+            const float dn = cut ? max(fabs(cx * m.nox + cy * m.noy),
+                                       0.25f * P.dx)
+                                 : 0.5f * P.dx;
+            const float ru = w.y - m.wx, rv = w.z - m.wy;
+            const float rn = ru * m.nox + rv * m.noy;
+            const float tx = P.mu * (ru - rn * m.nox) / dn;
+            const float ty = P.mu * (rv - rn * m.noy) / dn;
+            fw += float4(0.0f, tx, ty, tx * m.wx + ty * m.wy);
+        }
+        d -= m.ebA * fw;
+    }
+    dU[id] = d;
+}
+// Conservative rate D^c = (M1 / (kappa1 V) - U_ref) / dt on the cells holding
+// fluid at t^{n+1}; M1 = kappa0 V U_ref + dt dU. Covered cells: 0 (CPU).
+inline void mvDcBody(device const float4* q, device const MVMom* M,
+                     device const float4* dUa, device const float4* dUb,
+                     device float4* Dc, constant MVP& P, int base, int i,
+                     int j) {
+    const int id = base + j * P.tx + i;
+    const MVMom m = M[id];
+    if (!(m.flags & MV_ALIVE) || m.k1 <= TINY) { Dc[id] = float4(0.0f); return; }
+    const float4 d = P.avg ? 0.5f * (dUa[id] + dUb[id]) : dUa[id];
+    // cancellation-free form of (M1/(kappa1 V) - U)/dt (cf. the CPU)
+    const float V = P.dx * P.dy;
+    const float k0e = m.k0 > TINY ? m.k0 : 0.0f;
+    Dc[id] = (1.0f / (m.k1 * V)) * d + ((k0e - m.k1) / (m.k1 * P.dt)) * q[id];
+}
+// (S, D^nc) over the owned 3x3 neighbours holding fluid at t^{n+1}.
+inline void mvNeighAvg(device const MVMom* M, device const float4* Dc, int id,
+                       int tx, thread float& S, thread float4& Dnc) {
+    S = 0.0f;
+    float4 w = float4(0.0f);
+    for (int dj = -1; dj <= 1; ++dj)
+        for (int di = -1; di <= 1; ++di) {
+            const int nb = id + dj * tx + di;
+            const float k = M[nb].k1;
+            if ((M[nb].flags & MV_OWN) && k > TINY) { S += k; w += k * Dc[nb]; }
+        }
+    Dnc = w / S;
+}
+// Hybrid divergence + redistribution in GATHER form (cf. ccHybridBody): a
+// cell collects what its owned cut neighbours shed to it.
+inline void mvHybridBody(device const MVMom* M, device const float4* Dc,
+                         device float4* D, constant MVP& P, int base, int i,
+                         int j) {
+    const int id = base + j * P.tx + i;
+    const float kc = M[id].k1;
+    if (kc <= TINY) { D[id] = float4(0.0f); return; }
+    float Sc; float4 Dncc;
+    mvNeighAvg(M, Dc, id, P.tx, Sc, Dncc);
+    float4 Dv = kc * Dc[id] + (1.0f - kc) * Dncc;
+    for (int dj = -1; dj <= 1; ++dj)
+        for (int di = -1; di <= 1; ++di) {
+            const int nb = id + dj * P.tx + di;
+            const float kn = M[nb].k1;
+            if (!(M[nb].flags & MV_OWN) || kn <= TINY || kn >= 1.0f - TINY)
+                continue;
+            float Sn; float4 Dncn;
+            mvNeighAvg(M, Dc, nb, P.tx, Sn, Dncn);
+            Dv += (kn * (1.0f - kn) / Sn) * (Dc[nb] - Dncn);
+        }
+    D[id] = Dv;
+}
+inline void mvApplyBody(device float4* q, device const MVMom* M,
+                        device const float4* D, device const float4* extra,
+                        constant MVP& P, int base, int i, int j) {
+    const int id = base + j * P.tx + i;
+    if (M[id].k1 <= TINY) return; // covered at t^{n+1}: left as is
+    q[id] = floorState(q[id] + P.dt * D[id] + extra[id]);
+}
+
+// ---- moving kernels: plain (one grid) and pool (gid.z = slot) ------------
+kernel void mv_grad(device const float4* q [[buffer(0)]],
+                    device const float* M [[buffer(1)]],
+                    device float4* Gdx [[buffer(2)]],
+                    device float4* Gdy [[buffer(3)]],
+                    constant MVP& P [[buffer(4)]],
+                    uint2 g [[thread_position_in_grid]]) {
+    ccGradBody(q, M, 16, P.stage, Gdx, Gdy, P.tx, P.dx, P.dy, 0,
+               int(g.x) + NG, int(g.y) + NG);
+}
+kernel void mv_flux_x(device const float4* q [[buffer(0)]],
+                      device const MVMom* M [[buffer(1)]],
+                      device const float4* Gdx [[buffer(2)]],
+                      device const float4* Gdy [[buffer(3)]],
+                      device float4* Fx [[buffer(4)]],
+                      constant MVP& P [[buffer(5)]],
+                      uint2 g [[thread_position_in_grid]]) {
+    mvFluxXBody(q, M, Gdx, Gdy, Fx, P, 0, int(g.x) + NG - 1, int(g.y) + NG);
+}
+kernel void mv_flux_y(device const float4* q [[buffer(0)]],
+                      device const MVMom* M [[buffer(1)]],
+                      device const float4* Gdx [[buffer(2)]],
+                      device const float4* Gdy [[buffer(3)]],
+                      device float4* Fy [[buffer(4)]],
+                      constant MVP& P [[buffer(5)]],
+                      uint2 g [[thread_position_in_grid]]) {
+    mvFluxYBody(q, M, Gdx, Gdy, Fy, P, 0, int(g.x) + NG, int(g.y) + NG - 1);
+}
+kernel void mv_du(device const float4* q [[buffer(0)]],
+                  device const MVMom* M [[buffer(1)]],
+                  device const float4* Gdx [[buffer(2)]],
+                  device const float4* Gdy [[buffer(3)]],
+                  device const float4* Fx [[buffer(4)]],
+                  device const float4* Fy [[buffer(5)]],
+                  device float4* dU [[buffer(6)]],
+                  constant MVP& P [[buffer(7)]],
+                  uint2 g [[thread_position_in_grid]]) {
+    mvDuBody(q, M, Gdx, Gdy, Fx, Fy, dU, P, 0, int(g.x) + NG, int(g.y) + NG);
+}
+kernel void mv_dc(device const float4* q [[buffer(0)]],
+                  device const MVMom* M [[buffer(1)]],
+                  device const float4* dUa [[buffer(2)]],
+                  device const float4* dUb [[buffer(3)]],
+                  device float4* Dc [[buffer(4)]],
+                  constant MVP& P [[buffer(5)]],
+                  uint2 g [[thread_position_in_grid]]) {
+    mvDcBody(q, M, dUa, dUb, Dc, P, 0, int(g.x) + NG, int(g.y) + NG);
+}
+kernel void mv_hybrid(device const MVMom* M [[buffer(0)]],
+                      device const float4* Dc [[buffer(1)]],
+                      device float4* D [[buffer(2)]],
+                      constant MVP& P [[buffer(3)]],
+                      uint2 g [[thread_position_in_grid]]) {
+    mvHybridBody(M, Dc, D, P, 0, int(g.x) + NG, int(g.y) + NG);
+}
+kernel void mv_apply(device float4* q [[buffer(0)]],
+                     device const MVMom* M [[buffer(1)]],
+                     device const float4* D [[buffer(2)]],
+                     device const float4* extra [[buffer(3)]],
+                     constant MVP& P [[buffer(4)]],
+                     uint2 g [[thread_position_in_grid]]) {
+    mvApplyBody(q, M, D, extra, P, 0, int(g.x) + NG, int(g.y) + NG);
+}
+
+kernel void mv_grad_pool(device const float4* q [[buffer(0)]],
+                         device const float* M [[buffer(1)]],
+                         device float4* Gdx [[buffer(2)]],
+                         device float4* Gdy [[buffer(3)]],
+                         constant MVP& P [[buffer(4)]],
+                         device const uint* slots [[buffer(5)]],
+                         uint3 g [[thread_position_in_grid]]) {
+    ccGradBody(q, M, 16, P.stage, Gdx, Gdy, P.tx, P.dx, P.dy,
+               int(slots[g.z]) * P.stride, int(g.x) + NG, int(g.y) + NG);
+}
+kernel void mv_flux_x_pool(device const float4* q [[buffer(0)]],
+                           device const MVMom* M [[buffer(1)]],
+                           device const float4* Gdx [[buffer(2)]],
+                           device const float4* Gdy [[buffer(3)]],
+                           device float4* Fx [[buffer(4)]],
+                           constant MVP& P [[buffer(5)]],
+                           device const uint* slots [[buffer(6)]],
+                           uint3 g [[thread_position_in_grid]]) {
+    mvFluxXBody(q, M, Gdx, Gdy, Fx, P, int(slots[g.z]) * P.stride,
+                int(g.x) + NG - 1, int(g.y) + NG);
+}
+kernel void mv_flux_y_pool(device const float4* q [[buffer(0)]],
+                           device const MVMom* M [[buffer(1)]],
+                           device const float4* Gdx [[buffer(2)]],
+                           device const float4* Gdy [[buffer(3)]],
+                           device float4* Fy [[buffer(4)]],
+                           constant MVP& P [[buffer(5)]],
+                           device const uint* slots [[buffer(6)]],
+                           uint3 g [[thread_position_in_grid]]) {
+    mvFluxYBody(q, M, Gdx, Gdy, Fy, P, int(slots[g.z]) * P.stride,
+                int(g.x) + NG, int(g.y) + NG - 1);
+}
+kernel void mv_du_pool(device const float4* q [[buffer(0)]],
+                       device const MVMom* M [[buffer(1)]],
+                       device const float4* Gdx [[buffer(2)]],
+                       device const float4* Gdy [[buffer(3)]],
+                       device const float4* Fx [[buffer(4)]],
+                       device const float4* Fy [[buffer(5)]],
+                       device float4* dU [[buffer(6)]],
+                       constant MVP& P [[buffer(7)]],
+                       device const uint* slots [[buffer(8)]],
+                       uint3 g [[thread_position_in_grid]]) {
+    mvDuBody(q, M, Gdx, Gdy, Fx, Fy, dU, P, int(slots[g.z]) * P.stride,
+             int(g.x) + NG, int(g.y) + NG);
+}
+kernel void mv_dc_pool(device const float4* q [[buffer(0)]],
+                       device const MVMom* M [[buffer(1)]],
+                       device const float4* dUa [[buffer(2)]],
+                       device const float4* dUb [[buffer(3)]],
+                       device float4* Dc [[buffer(4)]],
+                       constant MVP& P [[buffer(5)]],
+                       device const uint* slots [[buffer(6)]],
+                       uint3 g [[thread_position_in_grid]]) {
+    mvDcBody(q, M, dUa, dUb, Dc, P, int(slots[g.z]) * P.stride,
+             int(g.x) + NG, int(g.y) + NG);
+}
+kernel void mv_hybrid_pool(device const MVMom* M [[buffer(0)]],
+                           device const float4* Dc [[buffer(1)]],
+                           device float4* D [[buffer(2)]],
+                           constant MVP& P [[buffer(3)]],
+                           device const uint* slots [[buffer(4)]],
+                           uint3 g [[thread_position_in_grid]]) {
+    mvHybridBody(M, Dc, D, P, int(slots[g.z]) * P.stride, int(g.x) + NG,
+                 int(g.y) + NG);
+}
+kernel void mv_apply_pool(device float4* q [[buffer(0)]],
+                          device const MVMom* M [[buffer(1)]],
+                          device const float4* D [[buffer(2)]],
+                          device const float4* extra [[buffer(3)]],
+                          constant MVP& P [[buffer(4)]],
+                          device const uint* slots [[buffer(5)]],
+                          uint3 g [[thread_position_in_grid]]) {
+    mvApplyBody(q, M, D, extra, P, int(slots[g.z]) * P.stride, int(g.x) + NG,
+                int(g.y) + NG);
 }

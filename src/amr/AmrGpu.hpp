@@ -472,6 +472,8 @@ private:
         encodePoolStep_(cmd, dtF); // substep 1
         cmd->commit();
         cmd->waitUntilCompleted();
+        // t^{n+1} coarse copy for the substep-2 ghosts, before reflux
+        coarseNew_.assign(c.q, c.q + std::size_t(c.totx()) * c.toty());
         lap(timings.gpu);
 
         if (cfg_.reflux)
@@ -559,11 +561,12 @@ private:
 
     // Coarse value at (I, J): current state, or the theta-blend between
     // the saved t^n copy and the current state (subcycled ghosts).
+    // The t^{n+1} side of the blend is a copy taken BEFORE reflux (the live
+    // state has lost its coarse flux along the seams; cf. Amr2::coarseAt_).
     Cons coarseAt_(const GridRef& c, int I, int J, Real theta) const {
-        const Cons& cur = c.at(I, J);
-        if (theta < 0) return cur;
-        const Cons& old = coarseOld_[c.idx(I, J)];
-        return (1 - theta) * old + theta * cur;
+        if (theta < 0) return c.at(I, J);
+        const std::size_t id = c.idx(I, J);
+        return (1 - theta) * coarseOld_[id] + theta * coarseNew_[id];
     }
 
     Cons prolong_(int ci, int cj, int ox, int oy,
@@ -781,6 +784,7 @@ private:
     std::vector<int> blockOf_;
     std::vector<int> freeSlots_;
     std::vector<Cons> coarseOld_; // coarse t^n copy (subcycled ghosts)
+    std::vector<Cons> coarseNew_; // coarse t^{n+1} copy, before reflux
     int stepCount_ = 0;
     bool haveWave_ = false;
     Real sxC_ = 0, syC_ = 0, sxF_ = 0, syF_ = 0;

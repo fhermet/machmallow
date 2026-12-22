@@ -91,6 +91,20 @@ target_include_directories(cutcell_geom PRIVATE src)
 add_executable(cutcell_poly src/drivers/cutcell_poly.cpp)
 target_include_directories(cutcell_poly PRIVATE src)
 
+add_executable(cutcell_piston src/drivers/cutcell_piston.cpp)
+target_include_directories(cutcell_piston PRIVATE src)
+
+add_executable(cutcell_moving_o2 src/drivers/cutcell_moving_o2.cpp)
+target_include_directories(cutcell_moving_o2 PRIVATE src)
+add_executable(cutcell_moving_amr src/drivers/cutcell_moving_amr.cpp)
+target_include_directories(cutcell_moving_amr PRIVATE src)
+add_executable(cutcell_moving_viscous src/drivers/cutcell_moving_viscous.cpp)
+target_include_directories(cutcell_moving_viscous PRIVATE src)
+add_executable(cutcell_moving_gpu src/drivers/cutcell_moving_gpu.cpp)
+target_link_libraries(cutcell_moving_gpu PRIVATE mm_metal)
+add_executable(cutcell_moving_case src/drivers/cutcell_moving_case.cpp)
+target_link_libraries(cutcell_moving_case PRIVATE mm_metal)
+
 add_executable(cutcell_o2 src/drivers/cutcell_o2.cpp)
 target_include_directories(cutcell_o2 PRIVATE src)
 
@@ -179,6 +193,11 @@ target_include_directories(ml_amr PRIVATE src)
 # Hybrid multi-level AMR validation + 3-level DMR showcase.
 add_executable(mlgpu_amr src/drivers/mlgpu_amr.cpp)
 target_link_libraries(mlgpu_amr PRIVATE mm_metal)
+add_executable(amr_uniform src/drivers/amr_uniform.cpp)
+target_include_directories(amr_uniform PRIVATE src)
+add_executable(amr_uniform_gpu src/drivers/amr_uniform.cpp)
+target_compile_definitions(amr_uniform_gpu PRIVATE MM_UNIFORM_GPU)
+target_link_libraries(amr_uniform_gpu PRIVATE mm_metal)
 
 # Quantitative Haas & Sturtevant gate (two-gas helium bubble, GPU).
 add_executable(hs_suite src/drivers/hs_suite.cpp)

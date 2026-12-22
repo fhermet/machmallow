@@ -26,6 +26,7 @@ jobs:
           ./build/sod2d
           ./build/sod_amr
           ./build/ml_amr
+          ./build/amr_uniform
           ./build/analytic_suite
           ./build/species_suite
           ./build/weno_suite
@@ -37,6 +38,10 @@ jobs:
           ./build/immersed_wedge
           ./build/immersed_noslip
           ./build/cutcell_poly
+          ./build/cutcell_piston
+          ./build/cutcell_moving_o2
+          ./build/cutcell_moving_amr
+          ./build/cutcell_moving_viscous
           ./build/reactor
           ./build/casedef_test
           for c in cases/*.ini; do ./build/run --check "$c"; done
@@ -62,6 +67,10 @@ jobs:
           ./build/dmr_gpu 60
           ./build/dmr_amr 32 gpu
           ./build/mlgpu_amr 32
+          ./build/amr_uniform_gpu
+          ./build/cutcell_moving_gpu
+          ./build/cutcell_moving_case
+          ./build/run cases/piston_moving.ini
           ./build/immersed_gpu
           ./build/detonation
           ./build/hs_suite

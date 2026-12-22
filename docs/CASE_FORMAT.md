@@ -181,6 +181,38 @@ Edges lying on cell faces (a box aligned with the grid) are exact walls. See
 `cases/cylinder_cutcell.ini` and `cases/train_tunnel_cutcell.ini` (gate
 `cutcell_poly`).
 
+### Moving bodies: `velocity.N`
+
+With `solid_method = cutcell`, a region becomes a **body in prescribed
+translation** as soon as it has a velocity:
+
+```ini
+[solid]
+region.1 = rect 2 2.5 -1 2
+velocity.1 = 0.25 0      # (u, v) of region 1, constant
+ramp.1 = 8               # optional: smooth start from rest over [0, 8]
+region.2 = rect 18 60 1 9   # no velocity: static (a tunnel, a wall)
+```
+
+- `velocity.N = u v` moves region N at that velocity; without `ramp.N` the
+  start is impulsive (a piston).
+- `ramp.N = T` brings the body from rest to (u, v) over `[0, T]` with a smooth
+  (C²) law; it then covers `T/2` less than at constant speed.
+- A body made of several touching regions (ramp + box) needs the same
+  `velocity` / `ramp` on each of them.
+
+The wall does work on the gas (moving-wall flux), cells are covered and
+uncovered conservatively, and the refined band follows the body. Limits of the
+moving path: `rect` and `triangle` regions only (every region of the case,
+moving or not), single gas, `scheme = muscl`. With `mu > 0` the moving wall is
+no-slip (the gas sticks to it and receives the work of the wall shear), with
+the same first-order wall shear as the static cut cells. It runs on the
+multi-level classes (`cpu` and `hybrid`), and the time step is also limited so
+that a wall crosses at most half a cell per step. Cells inside a body are
+written with the ambient state at rest (first domain corner). Cases:
+`cases/piston_moving.ini`, `cases/train_tunnel_entry.ini` (gate
+`cutcell_moving_case`).
+
 ---
 
 ## `[bc]` — boundary conditions

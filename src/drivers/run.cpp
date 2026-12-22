@@ -49,11 +49,37 @@ std::size_t patchTotal(const AMR& amr) {
     }
 }
 template <class AMR>
+int amr_levels(const AMR& amr) {
+    if constexpr (requires { amr.patches; }) return 2;
+    else return amr.numLevels();
+}
+template <class AMR>
 void writeFrame(const std::string& base, const AMR& amr) {
     if constexpr (requires { amr.patches; })
         writeVthb(base, amr);
     else
         writeVthbML(base, amr);
+}
+
+// Moving bodies: the cells a body covers keep the last fluid state they held.
+// The scheme never reads them again, but the flow tagging, the diagnostics
+// and the output do: give them the state `st` after every step, so that all
+// three see the body instead of a frozen trail (and so that the run does not
+// depend on the output cadence).
+template <class AMR>
+void paintCovered(AMR& amr, const Cons& st) {
+    if constexpr (requires { amr.baseGeo(); amr.numLevels(); }) {
+        const auto paint = [&](const GridRef& g, const cutcell::Geometry& geo) {
+            if (geo.cell.empty()) return;
+            for (int j = NG; j < NG + g.ny; ++j)
+                for (int i = NG; i < NG + g.nx; ++i)
+                    if (geo.at(i, j).vol <= Real(1e-9)) g.at(i, j) = st;
+        };
+        paint(amr.coarseRef(), amr.baseGeo());
+        for (int l = 1; l < amr.numLevels(); ++l)
+            for (const auto& p : amr.level(l).patches)
+                paint(amr.patchRef(l, p), p.geo);
+    }
 }
 
 template <class AMR>
@@ -140,6 +166,21 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg) {
         std::printf("note: render.live requires backend = hybrid\n");
     }
 
+    // moving bodies (solid velocity.N with solid_method = cutcell)
+    const double wBody =
+        cfg.getString("solid_method", "staircase") == "cutcell"
+            ? cd.maxBodySpeed() : 0.0;
+    const double hWall = cfg.getBool("amr.subcycle", false)
+        ? double(cd.lx) / cd.nx
+        : double(cd.lx) / cd.nx / double(1 << (amr_levels(amr) - 1));
+
+    Cons bodyFill{};
+    if (wBody > 0) { // the state of the first domain corner, at rest
+        const Prim w0 = toPrim(cd.state(cd.x0, cd.y0, 0));
+        bodyFill = toCons({w0.rho, 0, 0, w0.p});
+        paintCovered(amr, bodyFill);
+    }
+
     std::vector<Cons> prevBase; // base snapshot for the residuals
     const auto logRow = [&](double dt) {
         const double wall =
@@ -156,10 +197,14 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg) {
     while (t < tEnd * (1 - 1e-9) && (maxSteps == 0 || steps < maxSteps)) {
         Real dt = std::min(amr.maxStableDtAll(cfl), Real(tEnd - t));
         if (steps < 10) dt *= Real(0.3); // gentle start
+        // moving bodies: a wall crosses at most half a (finest) cell per
+        // (finest) step
+        if (wBody > 0) dt = std::min(dt, Real(0.5 * hWall / wBody));
         if (log.active()) snapshotBase(amr, prevBase);
         amr.step(dt, t);
         t += dt;
         ++steps;
+        if (wBody > 0) paintCovered(amr, bodyFill);
         cellSteps += amr.cellCount();
         maxPatches = std::max(maxPatches, patchTotal(amr));
         if (log.active() &&
@@ -345,6 +390,8 @@ int list() {
         "             (immersed body: same geometric grammar as [ic],\n"
         "              no state ; reflective wall. backend cpu + muscl\n"
         "              single-gas ; base grid only)\n"
+        "             velocity.N = u v, ramp.N = T (cutcell only): region N\n"
+        "             moves at (u, v), from rest over [0, T] if ramp is set\n"
         "  top level  solid_method = staircase (default) | cutcell\n"
         "             (cutcell: exact embedded boundary, 2nd order + no-slip,\n"
         "              viscous-capable, AMR at any depth on cpu + hybrid,\n"
@@ -449,6 +496,22 @@ int main(int argc, char** argv) {
             acfg.cutCell = true;
             acfg.cutCellO2 = true;
         }
+        // Moving bodies (solid velocity.N): prescribed rigid translation on
+        // the multi-level cut-cell classes (AmrML / AmrGpuMLCut).
+        const bool moving = cd.hasMovingSolids();
+        if (moving) {
+            if (!cutCell)
+                throw std::runtime_error(
+                    "solid velocity.N needs solid_method = cutcell");
+            if (!cd.movingSupported())
+                throw std::runtime_error(
+                    "moving solids: every [solid] region must be a rect or "
+                    "a triangle");
+            if (acfg.species || acfg.weno)
+                throw std::runtime_error(
+                    "moving solids: single gas, scheme = muscl only");
+        }
+        const auto bodiesAt = [&cd](double t) { return cd.bodiesAt(t); };
         const auto momentFn = [&cd](double x0, double x1, double y0,
                                     double y1) {
             return cd.cutCellMoments(x0, x1, y0, y1);
@@ -508,7 +571,8 @@ int main(int argc, char** argv) {
         };
 
         int rc;
-        const bool twoLevel = acfg.maxLevels == 2 && !acfg.species && !acfg.weno;
+        const bool twoLevel = acfg.maxLevels == 2 && !acfg.species &&
+                              !acfg.weno && !moving;
         if (backend == "cpu") {
             // the 2-level classes have no species fields: two-gas / deep
             // hierarchies run on the multi-level classes.
@@ -522,7 +586,8 @@ int main(int argc, char** argv) {
             } else {
                 AmrML amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, acfg);
                 wireCpu(amr);
-                if (cutCell) amr.momentFn = momentFn;
+                if (moving) amr.bodiesAt = bodiesAt;
+                else if (cutCell) amr.momentFn = momentFn;
                 else if (cd.hasSolids())
                     amr.solidAt = [&cd](Real x, Real y) { return cd.solidAt(x, y); };
                 rc = runCase(amr, cd, cfg);
@@ -539,7 +604,8 @@ int main(int argc, char** argv) {
                 AmrGpuMLCut amr(ctx, cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly,
                                 acfg);
                 wireGpu(amr);
-                amr.momentFn = momentFn;
+                if (moving) amr.bodiesAt = bodiesAt;
+                else amr.momentFn = momentFn;
                 rc = runCase(amr, cd, cfg);
             } else if (twoLevel) {
                 AmrGpu amr(ctx, cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, acfg);

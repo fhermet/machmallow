@@ -714,6 +714,186 @@ normal velocity, slip). First brick laid:
   fluid layer, checked stable down to κ = 1e-8 at 1st and 2nd order (hand
   study, not a gate). All 15
   existing `cutcell_*` gates unchanged (PASS).
+  **Increment 2 done** (`feature/cutcell-moving-solver`, gate `cutcell_piston`,
+  CI CPU): the single-grid 1st-order moving solver. Geometry of a step
+  (`cutcell::buildMoving`): κ at tⁿ and tⁿ⁺¹ plus **time-averaged apertures**,
+  EXACT on the faces the body moves across (area of the polygon inside the
+  parallelogram the face sweeps in the body frame; Simpson on faces sliding
+  along themselves, which the GCL does not involve) — the discrete geometric
+  conservation law Δκ·V = dt·w·S_EB then holds identically, with no correction
+  term. Solver (`solver/CutCellMoving.hpp`, `stepCutCellMoving`): extensive
+  balance with the moving-wall flux (0, p*n, p*w·n) — p* from the exact wall
+  Riemann problem on the velocity relative to the wall — then the static
+  scheme's hybrid redistribution on the rate Dᶜ = (M1/(κ1·V) − U_ref)/dt;
+  uncovered cells take U_ref from their fluid neighbours, covered cells hand
+  their whole content over. Restricted to interior neighbours, so a single
+  grid is exactly conservative. Gates: a uniform flow moving with the body
+  stays uniform to **2.4e-6** (oblique motion and aligned box, 150 steps);
+  in a closed box, mass drift **7e-9** and energy gain = wall work to
+  **1.5e-8** over 300 steps; **piston** at 0.25 c0 and 1.0 c0 against the exact
+  shock + centred fan: plateau pressures within **1e-4 / 2e-4 of the jump**,
+  L1(ρ) order **0.79 / 0.83**, and the pressure ripple left by the wall
+  sweeping the cells only **0.04% / 0.02%** of the jump at nx = 800 (the
+  staircase alternative would jump a whole cell at a time).
+  **Increment 3 done** (`feature/cutcell-moving-o2`, gate `cutcell_moving_o2`,
+  CI CPU): 2nd order, `stepCutCellMovingO2`. The solver is split into
+  `moving::extend` / `rate` / `update`; the 2nd-order step reconstructs with
+  the static scheme's LSQ gradients (on the tⁿ geometry for Uⁿ, on tⁿ⁺¹ for the
+  prediction; wall state at that geometry's EB centroid) and integrates in two
+  stages on the extensive balance, M1 = κ0·V·Uⁿ + dt/2·[dU(Uⁿ) + dU(U*)], both
+  stages seeing the same time-averaged apertures — conservation and the GCL are
+  untouched, and the redistribution is applied once to the final balance.
+  Uncovered cells are filled by LINEAR extrapolation from their neighbours
+  (order 1.77 → 1.85 on the blob test vs a plain mean). Gates: free stream
+  **2.8e-6**, closed box mass **1.2e-8** / energy **1.9e-8**; entropy blob
+  crossed by an oblique body moving with the flow: L1 order **1.85** (1st-order
+  scheme 0.82), error **20× lower** at N = 128; smoothly withdrawn piston vs
+  the exact simple wave: order **1.87** (0.93), error **30× lower** at
+  nx = 400; shock piston with the limiter: L1(ρ) **3× lower** than 1st order,
+  plateaus at **4e-5** of the jump, wall ripple **0.02%**. Known limit: the
+  order stays below 2 near a wall (2.0–2.2 with the body away from the wave) —
+  cut-cell states are taken at the cell centre rather than the fluid centroid
+  and the redistribution is 1st order, as in the static scheme. Not yet: AMR
+  (4), GPU (5), `.ini` grammar (6).
+
+  **Increment 4 done** (`feature/cutcell-moving-amr`, gate `cutcell_moving_amr`,
+  CI CPU): the moving scheme inside `AmrML` (CPU reference). New hook
+  `AmrML::bodiesAt(t)` (body polygons at time t; replaces `momentFn`); every
+  level rebuilds its `MovingGeometry` over each of its own (sub)steps, all
+  levels receiving the same end polygon for a given time. The update is split
+  into `moving::conservative` / `hybrid` / `apply` with an ownership mask so a
+  level runs it as a composite: Dᶜ and gradient ghosts filled from siblings,
+  the redistributed part of D and the content of freshly covered cells
+  scattered into the sibling that owns the cell, nothing sent to coarse-fine or
+  physical ghosts. Flux registers hold the extensive fluxes (stage average at
+  2nd order), so reflux and the κ-weighted restriction are reused unchanged,
+  with the geometry at the end of the step. The EB band is tagged where the
+  boundary is now AND where it will be at the next regrid (look-ahead
+  `regridEvery·dt`), so the body never reaches a coarse-fine seam. Gates: one
+  level vs the single-grid solver **9.5e-7**; free stream on 3 subcycled
+  levels, body crossing seams, regrid every 2 steps **2.0e-6**; closed box,
+  3 levels, flow tagging (40–250 finest patches): mass drift **1.3e-8** over
+  108 steps; entropy blob, base 32 + 1 level: L1(ρ) **2.69e-4** = uniform 64
+  (2.69e-4) with 2432 cells instead of 4096 (uniform 32: 7.9e-4); shock piston,
+  base 200 + 1 level: L1(ρ) **2.74e-3** = uniform 400, plateaus at **4e-5** of
+  the jump. Not supported in this path: viscous wall (7), species, WENO, a body
+  crossing a periodic seam.
+
+  **Found on the way, fixed (`fix/amr-subcycle-ghost-interp`, gates
+  `amr_uniform` CI CPU + `amr_uniform_gpu` CI GPU).** With `subcycle` +
+  `reflux`, the fine ghosts of the 2nd substep (and of the later RK stages)
+  were time-interpolated towards the LIVE coarse state, from which the reflux
+  back-out had already removed the coarse flux (and to which the first fine
+  flux had been added): the ghosts were off by O(dt·F/dx) along every
+  coarse-fine seam and a uniform flow was not preserved. This was the upstream
+  "precursor" seen on the train case with `tag_threshold = 0.02`. All six AMR
+  classes (`Amr2`, `AmrML`, `AmrGpu`, `AmrGpuCut`, `AmrGpuML`, `AmrGpuMLCut`)
+  now interpolate between the parent state at the start of its step and a copy
+  taken at its end BEFORE any reflux (two-gas scalars included); CPU-side
+  only, no Metal kernel touched. Gate: a density blob carried by a uniform
+  flow at uniform pressure on periodic subcycled hierarchies, max deviation of
+  (u, v, p) — before **2.2e-2 to 3.9e-2** on every class, after **4e-7 to
+  1.5e-5** (`Amr2`, `AmrML` MUSCL / WENO5 / two-gas, `AmrGpu`, `AmrGpuML`
+  MUSCL / WENO5; CPU/GPU lock-step gap ≤ 7e-6). Whole CI (CPU + GPU) and every
+  `cutcell_*` gate unchanged: 47/47 PASS. `cases/train_tunnel.ini` rerun with
+  `tag_threshold = 0.02`: upstream pressure exactly 1.0000 at t = 3, ~190
+  patches (no runaway).
+
+  **Increment 5 done** (`feature/cutcell-moving-gpu`, gate
+  `cutcell_moving_gpu`, CI GPU): Metal port, `AmrGpuMLCut::bodiesAt`, checked
+  against `AmrML` in lock-step. Seven new kernels in `cutcell.metal` (plain +
+  pool): `mv_grad` (the static LSQ body, now reading the fluid fraction through
+  a float view so it serves κ0 and κ1), `mv_flux_x/y`, `mv_du` (extensive rate
+  + moving-wall flux), `mv_dc`, `mv_hybrid` (redistribution in gather form
+  with the ownership mask — no scatter between siblings needed) and
+  `mv_apply`. The CPU packs one 64-byte `MVMom` per cell and per (sub)step
+  (`CutCell2DGpu::packMoving`: κ0, κ1, averaged apertures already closed, EB
+  vector from their closure, wall velocity, both EB centroids, flags) and
+  keeps what is sparse or geometric: `buildMoving`, ghosts, extension of the
+  uncovered cells (`moving::extendWith`), hand-over of the covered ones
+  (`moving::handOver`), sibling exchange of Dᶜ / gradients / `extra`. Unlike
+  the static pool kernels, patch faces on a physical boundary use constant
+  reconstruction, as on the CPU. Gates (GPU value | CPU/GPU gap): free stream,
+  3 subcycled levels, O2 **1.6e-6** | 1.2e-6; closed box, 3 levels, flow
+  tagging: mass drift **1.8e-8** over 108 steps | 3.6e-6, identical
+  hierarchies; entropy blob, 2 levels: L1(ρ) O1 1.1590e-3 (CPU 1.1590e-3),
+  O2 **2.6883e-4** (CPU 2.6882e-4) | 5e-7; shock piston, 2 levels: plateaus
+  at **4e-5** of the jump | 2e-4. Also fixed here, on CPU and GPU: the
+  conservative rate was coded as (M1/(κ1V) − U)/dt, which cancels κVU against
+  itself and costs ε·U per cell and per step in fp32 even far from any body —
+  invisible on power-of-two cell sizes, a steady mass drift otherwise (piston,
+  h = 0.025: 6e-7 over 210 steps). Now Dᶜ = dU/(κ1V) + (κ0−κ1)/(κ1dt)·U,
+  algebraically identical: **1.2e-8** on the same run. Known cost: the geometry of every patch is
+  rebuilt on the CPU at every substep (polygon clipping) — to be measured on
+  the tunnel case (6) before optimising (rebuild only the cells near a body).
+
+  **Increment 6 done** (`feature/cutcell-moving-case`, gate
+  `cutcell_moving_case`, CI GPU, plus `run cases/piston_moving.ini`): the
+  declarative path. `[solid] velocity.N = u v` (and `ramp.N = T`, a C² start
+  from rest) turn a region into a body in prescribed translation;
+  `CaseDef::bodiesAt(t)` feeds `AmrML` / `AmrGpuMLCut` from `run.cpp`, which
+  also limits dt to half a cell of wall travel and repaints the covered cells
+  after every step (the flow tagging, the diagnostics and the output read
+  them; without it the run depended on the output cadence). New cases
+  `cases/piston_moving.ini` and `cases/train_tunnel_entry.ini` (train entering
+  a tunnel in the ground frame: static rock + moving train, 6 regions).
+  Gate: ramp law and rejected inputs; piston plateaus at **3.7e-5 / 4.3e-5**
+  of the jump; tunnel entry at half resolution: pressure untouched (**0**)
+  ahead of the first sound wave; across the moving nose, in the train frame,
+  mass flow rate equal to **1.5e-5** between the section ahead and the
+  annulus, and total enthalpy to **3.4e-4** of the kinetic energy gained;
+  the wave ahead is a simple wave to **3e-4** of its rise. The
+  plateau itself (dp/p0 = 0.0218 at half resolution, 0.0212 at full) sits 10 %
+  below the ideal quasi-1D value 0.0237, which assumes the annulus exhausts at
+  ambient pressure: here it sits at −0.3 % (2D portal, tail of the train close
+  to it) — a property of the configuration, not of the scheme, hence not
+  gated. Also specific to 2D planar: the train is a slab, so the air its nose
+  displaces in front of the portal drives most of the wave into the tunnel
+  before the nose enters (+1.8 % already when it reaches the portal).
+  Fixed on the way: (1) the union of touching bodies added fluid fractions
+  already rounded to fp32, leaving ~1e-8 of fluid in cells two bodies cover
+  together; static, that is harmless, but a moving junction dragged cells of
+  pure rounding noise (ρ = 0.18 in a Mach 0.25 flow, dt collapsing). The
+  union is now summed in double and rounded once (`polygonsMoments`).
+  (2) `AmrML` on a single level never built its cut geometry (`totalMass` is
+  now the fluid mass when cut cells are on). (3) Cost of the per-substep
+  geometry, on the tunnel case (77k base cells + 25 patches): 198 → 29 ms per
+  base step (allocation-free fast path for cells no edge crosses, cells away
+  from every swept edge keep their moments, t^n geometry reused from the
+  previous step, rows in parallel), all gates bit-identical. The full case
+  runs in 64 s (2151 steps, 2.8 Mcell-steps/s); what remains is CPU work
+  proportional to the number of cells at every substep (packing, masks) and
+  the GPU round trips — far from the 150 Mcell-steps/s of the static path.
+
+  **Increment 7 done** (`feature/cutcell-moving-viscous`, gate
+  `cutcell_moving_viscous`, CI CPU; viscous lock-step added to
+  `cutcell_moving_gpu`): viscous flow around a moving body. `moving::rate`
+  takes `mu`: Stokes + Fourier face fluxes through the averaged apertures, and
+  a NO-SLIP adiabatic wall — traction mu (u − w)_t / d_n on the gas, relative
+  to the wall velocity, plus the work of that traction, τ·w. Same kernels on
+  Metal (`mv_flux_x/y`, `mv_du`; `mu`, `kT` in `MVP`). `run.cpp` accepts
+  `mu > 0` with `velocity.N`. Gate, on Rayleigh's problem (wall sliding at
+  0.05 c0, exact erfc profile, wall off the grid lines): free stream with
+  μ > 0 **1.0e-6**; L1(u)/W at N = 32 / 64 / 128: sliding 7.0e-3 / 3.9e-3 /
+  **1.9e-3**, sliding + advancing 7.0e-3 / 3.4e-3 / **2.0e-3**, sliding +
+  retreating 6.1e-3 / 3.3e-3 / **1.8e-3** — the motion (cells covered and
+  uncovered inside the boundary layer) costs nothing, and the order (~1) is
+  that of the static wall shear; wall at rest: the moving path gives the
+  static scheme back (2e-5, rounding); closed channel: dE = w·dPx to
+  **1.5e-7** of the total energy at wall speeds 0.05 and 0.35 c0 (the work
+  term); base 32 + 1 level: 3.8e-3 with 272 cells vs 1024. GPU: lock-step
+  **2.4e-7** over the first 3 steps, L1 within 3 %.
+  Found on the way, fixed: `AmrGpuMLCut` / `AmrGpuCut::maxStableDtAll`
+  ignored the diffusion limit (static viscous cut cells on `hybrid` could be
+  run above their stable step; CPU 5.0e-3 vs GPU 1.1e-2 on the gate). Found,
+  NOT fixed (static scheme, outside this increment): the no-slip cut-cell row
+  develops a noise ALONG the wall, ±1 % of the wall speed on an x-invariant
+  flow, seeded by rounding, bounded by the limiter, identical on the static
+  path. Suspect: the traction uses the velocity extrapolated to the wall with
+  the LSQ gradient (a feedback through the neighbours) rather than the cell
+  value. It caps the wall at first order and makes CPU/GPU runs separate
+  after a few steps (hence the 3-step lock-step) — to be revisited together
+  with the wall-shear order (`cutcell_viscous`, `blasius` to re-baseline).
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
