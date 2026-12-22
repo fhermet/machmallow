@@ -734,8 +734,27 @@ normal velocity, slip). First brick laid:
   shock + centred fan: plateau pressures within **1e-4 / 2e-4 of the jump**,
   L1(ρ) order **0.79 / 0.83**, and the pressure ripple left by the wall
   sweeping the cells only **0.04% / 0.02%** of the jump at nx = 800 (the
-  staircase alternative would jump a whole cell at a time). Not yet: 2nd
-  order (3), AMR (4), GPU (5), `.ini` grammar (6).
+  staircase alternative would jump a whole cell at a time).
+  **Increment 3 done** (`feature/cutcell-moving-o2`, gate `cutcell_moving_o2`,
+  CI CPU): 2nd order, `stepCutCellMovingO2`. The solver is split into
+  `moving::extend` / `rate` / `update`; the 2nd-order step reconstructs with
+  the static scheme's LSQ gradients (on the tⁿ geometry for Uⁿ, on tⁿ⁺¹ for the
+  prediction; wall state at that geometry's EB centroid) and integrates in two
+  stages on the extensive balance, M1 = κ0·V·Uⁿ + dt/2·[dU(Uⁿ) + dU(U*)], both
+  stages seeing the same time-averaged apertures — conservation and the GCL are
+  untouched, and the redistribution is applied once to the final balance.
+  Uncovered cells are filled by LINEAR extrapolation from their neighbours
+  (order 1.77 → 1.85 on the blob test vs a plain mean). Gates: free stream
+  **2.8e-6**, closed box mass **1.2e-8** / energy **1.9e-8**; entropy blob
+  crossed by an oblique body moving with the flow: L1 order **1.85** (1st-order
+  scheme 0.82), error **20× lower** at N = 128; smoothly withdrawn piston vs
+  the exact simple wave: order **1.87** (0.93), error **30× lower** at
+  nx = 400; shock piston with the limiter: L1(ρ) **3× lower** than 1st order,
+  plateaus at **4e-5** of the jump, wall ripple **0.02%**. Known limit: the
+  order stays below 2 near a wall (2.0–2.2 with the body away from the wave) —
+  cut-cell states are taken at the cell centre rather than the fluid centroid
+  and the redistribution is 1st order, as in the static scheme. Not yet: AMR
+  (4), GPU (5), `.ini` grammar (6).
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 

@@ -1,4 +1,4 @@
-// Moving cut cells — single grid, 1st order (increment 2).
+// Moving cut cells — single grid, 1st and 2nd order (increments 2 and 3).
 //
 // One forward-Euler step from the cut-cell geometry at t^n to the one at
 // t^{n+1} (cutcell::MovingGeometry), for bodies in prescribed rigid
@@ -63,75 +63,98 @@ inline double cutTotalEnergy(const Grid& g, const cutcell::Geometry& geo) {
     return e * double(g.dx) * double(g.dy);
 }
 
-// One step. `fill(Grid&)` applies the boundary conditions. Returns the work
-// done BY the walls ON the fluid during the step (energy balance gate).
-// On return the state lives on M.g1.
-template <class Fill>
-inline double stepCutCellMoving(Grid& g, const cutcell::MovingGeometry& M,
-                                Real dt, Fill fill) {
-    const Real dx = g.dx, dy = g.dy, V = dx * dy, tiny = Real(1e-9);
-    const auto k0 = [&](int i, int j) { return double(M.g0.at(i, j).vol); };
-    const auto k1 = [&](int i, int j) { return double(M.g1.at(i, j).vol); };
-    const auto interior = [&](int i, int j) {
-        return i >= NG && i < NG + g.nx && j >= NG && j < NG + g.ny;
-    };
-    const auto alive = [&](int i, int j) {
-        return k0(i, j) > double(tiny) || k1(i, j) > double(tiny);
-    };
+namespace moving {
 
-    // 1. reference state of the cells being uncovered: kappa0-weighted mean
-    //    of the fluid neighbours (3x3, widened once if needed)
-    fill(g);
-    {
-        std::vector<std::pair<std::size_t, Cons>> fresh;
-        for (int j = NG; j < NG + g.ny; ++j)
-            for (int i = NG; i < NG + g.nx; ++i) {
-                if (k0(i, j) > double(tiny) || k1(i, j) <= double(tiny))
-                    continue;
-                for (int r = 1; r <= 2; ++r) {
-                    double sw = 0;
-                    Cons acc{0, 0, 0, 0};
-                    for (int dj = -r; dj <= r; ++dj)
-                        for (int di = -r; di <= r; ++di) {
-                            const int a = i + di, b = j + dj;
-                            if (a < 0 || a >= g.totx() || b < 0 ||
-                                b >= g.toty())
-                                continue;
-                            const double kk = k0(a, b);
-                            if (kk > double(tiny)) {
-                                sw += kk;
-                                acc = acc + Real(kk) * g.at(a, b);
-                            }
+inline bool alive(const cutcell::MovingGeometry& M, int i, int j) {
+    return M.g0.at(i, j).vol > Real(1e-9) || M.g1.at(i, j).vol > Real(1e-9);
+}
+
+// Give a state to the interior cells that are alive during the step but hold
+// no fluid in `geo` (uncovered cells at t^n, covered cells at t^{n+1}):
+// kappa-weighted mean of the fluid neighbours (3x3, widened once if needed).
+// Returns true if any cell was filled (ghosts must then be refreshed).
+// With `grad` (2nd order) each neighbour contributes its LINEAR
+// reconstruction at the centre of the cell being filled, instead of its mean.
+inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
+                   const cutcell::Geometry& geo,
+                   const std::vector<PrimGrad>* grad = nullptr) {
+    const double tiny = 1e-9;
+    std::vector<std::pair<std::size_t, Cons>> fresh;
+    for (int j = NG; j < NG + g.ny; ++j)
+        for (int i = NG; i < NG + g.nx; ++i) {
+            if (double(geo.at(i, j).vol) > tiny || !alive(M, i, j)) continue;
+            for (int r = 1; r <= 2; ++r) {
+                double sw = 0;
+                Cons acc{0, 0, 0, 0};
+                for (int dj = -r; dj <= r; ++dj)
+                    for (int di = -r; di <= r; ++di) {
+                        const int a = i + di, b = j + dj;
+                        if (a < 0 || a >= g.totx() || b < 0 || b >= g.toty())
+                            continue;
+                        const double kk = double(geo.at(a, b).vol);
+                        if (kk <= tiny) continue;
+                        sw += kk;
+                        if (grad) {
+                            const Prim w = reconstruct(
+                                toPrim(g.at(a, b)), (*grad)[g.idx(a, b)],
+                                g.xc(i) - g.xc(a), g.yc(j) - g.yc(b));
+                            // extrapolated state unusable: fall back on the
+                            // neighbour's mean
+                            acc = acc + Real(kk) * (w.rho > RHO_FLOOR &&
+                                                            w.p > P_FLOOR
+                                                        ? toCons(w)
+                                                        : g.at(a, b));
+                        } else {
+                            acc = acc + Real(kk) * g.at(a, b);
                         }
-                    if (sw > 0) {
-                        fresh.push_back({g.idx(i, j), Real(1.0 / sw) * acc});
-                        break;
                     }
+                if (sw > 0) {
+                    fresh.push_back({g.idx(i, j), Real(1.0 / sw) * acc});
+                    break;
                 }
             }
-        for (const auto& f : fresh) g.q[f.first] = f.second;
-        if (!fresh.empty()) fill(g);
-    }
+        }
+    for (const auto& f : fresh) g.q[f.first] = f.second;
+    return !fresh.empty();
+}
 
-    // 2. averaged apertures, closed wherever a neighbour never holds fluid
-    //    during the step (keeps the closure consistent with the fluxes)
+// Extensive rate of change dU (per cell, NOT divided by the volume) of the
+// state `g` — face fluxes through the time-averaged apertures + moving-wall
+// flux. `geo` is the geometry the state lives on (M.g0 for U^n, M.g1 for the
+// predicted state): it drives the 2nd-order reconstruction (LSQ gradients
+// over its fluid cells, wall state at its EB centroid). `work` accumulates
+// the power given by the walls to the fluid. Ghosts must be filled.
+inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
+                              const cutcell::Geometry& geo, bool o2,
+                              bool limited, double& power) {
+    const Real dx = g.dx, dy = g.dy, tiny = Real(1e-9);
+    const Real hx = Real(0.5) * dx, hy = Real(0.5) * dy;
+    // averaged apertures, closed wherever a neighbour never holds fluid
+    // during the step (keeps the closure consistent with the fluxes)
     const auto ax = [&](int i, int j) -> Real {      // face (i | i+1)
-        if (!alive(i, j) || !alive(i + 1, j)) return 0;
+        if (!alive(M, i, j) || !alive(M, i + 1, j)) return 0;
         return M.avg.at(i, j).apXhi;
     };
     const auto ay = [&](int i, int j) -> Real {      // face (j | j+1)
-        if (!alive(i, j) || !alive(i, j + 1)) return 0;
+        if (!alive(M, i, j) || !alive(M, i, j + 1)) return 0;
         return M.avg.at(i, j).apYhi;
     };
+    std::vector<PrimGrad> grad;
+    if (o2) grad = lsqGradients(g, geo, limited);
+    const auto state = [&](int i, int j, Real ox, Real oy) {
+        const Prim w = toPrim(g.at(i, j));
+        return o2 ? reconstruct(w, grad[g.idx(i, j)], ox, oy) : w;
+    };
 
-    // 3. extensive balance: face fluxes + moving-wall flux
     std::vector<Cons> dU(g.q.size(), Cons{0, 0, 0, 0});
+    // (domain-boundary faces: constant reconstruction, as in cutCellDiv)
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG - 1; i < NG + g.nx; ++i) {
             const Real a = ax(i, j);
             if (a <= tiny) continue;
-            const Cons f = (a * dy) *
-                           hllcFluxX(toPrim(g.at(i, j)), toPrim(g.at(i + 1, j)));
+            const Real ox = (i < NG || i + 1 >= NG + g.nx) ? Real(0) : hx;
+            const Cons f = (a * dy) * hllcFluxX(state(i, j, ox, 0),
+                                                state(i + 1, j, -ox, 0));
             dU[g.idx(i, j)] = dU[g.idx(i, j)] - f;
             dU[g.idx(i + 1, j)] = dU[g.idx(i + 1, j)] + f;
         }
@@ -139,15 +162,15 @@ inline double stepCutCellMoving(Grid& g, const cutcell::MovingGeometry& M,
         for (int j = NG - 1; j < NG + g.ny; ++j) {
             const Real a = ay(i, j);
             if (a <= tiny) continue;
-            const Cons f = (a * dx) *
-                           hllcFluxY(toPrim(g.at(i, j)), toPrim(g.at(i, j + 1)));
+            const Real oy = (j < NG || j + 1 >= NG + g.ny) ? Real(0) : hy;
+            const Cons f = (a * dx) * hllcFluxY(state(i, j, 0, oy),
+                                                state(i, j + 1, 0, -oy));
             dU[g.idx(i, j)] = dU[g.idx(i, j)] - f;
             dU[g.idx(i, j + 1)] = dU[g.idx(i, j + 1)] + f;
         }
-    double work = 0;
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i) {
-            if (!alive(i, j)) continue;
+            if (!alive(M, i, j)) continue;
             // A_EB n_EB = sum abar_f A_f n_f (n_EB: solid -> fluid)
             const double sx =
                 (double(ax(i, j)) - double(ax(i - 1, j))) * double(dy);
@@ -156,25 +179,48 @@ inline double stepCutCellMoving(Grid& g, const cutcell::MovingGeometry& M,
             const double A = std::hypot(sx, sy);
             if (A <= double(tiny) * double(dx)) continue;
             const Real nox = Real(-sx / A), noy = Real(-sy / A);
-            const Cons f = Real(A) *
-                           ebMovingWallFlux(toPrim(g.at(i, j)), nox, noy,
-                                            M.wx[g.idx(i, j)],
-                                            M.wy[g.idx(i, j)]);
+            // wall state: reconstructed to the EB centroid of `geo` when the
+            // cell is cut there, cell value otherwise
+            const CellMoments& m = geo.at(i, j);
+            const bool cut = m.vol > tiny && m.eb.area > tiny * dx;
+            const Prim w = cut ? state(i, j, m.eb.cx - g.xc(i),
+                                       m.eb.cy - g.yc(j))
+                               : toPrim(g.at(i, j));
+            const Cons f = Real(A) * ebMovingWallFlux(w, nox, noy,
+                                                      M.wx[g.idx(i, j)],
+                                                      M.wy[g.idx(i, j)]);
             dU[g.idx(i, j)] = dU[g.idx(i, j)] - f;
-            work -= double(dt) * double(f.E);
+            power -= double(f.E);
         }
+    return dU;
+}
 
-    // 4. extensive content at t^{n+1}; conservative rate D^c; content of the
-    //    covered cells handed over to their fluid neighbours
+// From the reference state `ref` (U^n, with the uncovered cells extended) and
+// the extensive rate dU, write the t^{n+1} state into `out`:
+//   - extensive content M1 = kappa0 V U^n + dt dU ;
+//   - covered cells hand M1 over to their fluid neighbours ;
+//   - hybrid divergence + redistribution on the t^{n+1} geometry, restricted
+//     to the interior (nothing sent to ghosts: exactly conservative).
+// Covered cells keep the state they have in `out`.
+inline void update(Grid& out, const Grid& ref, const cutcell::MovingGeometry& M,
+                   const std::vector<Cons>& dU, Real dt) {
+    const Grid& g = ref;
+    const Real V = g.dx * g.dy;
+    const double tiny = 1e-9;
+    const auto k0 = [&](int i, int j) { return double(M.g0.at(i, j).vol); };
+    const auto k1 = [&](int i, int j) { return double(M.g1.at(i, j).vol); };
+    const auto interior = [&](int i, int j) {
+        return i >= NG && i < NG + g.nx && j >= NG && j < NG + g.ny;
+    };
     std::vector<Cons> Dc(g.q.size(), Cons{0, 0, 0, 0});
     std::vector<Cons> extra(g.q.size(), Cons{0, 0, 0, 0});
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i) {
-            if (!alive(i, j)) continue;
+            if (!alive(M, i, j)) continue;
             Cons M1 = dt * dU[g.idx(i, j)];
-            if (k0(i, j) > double(tiny))
+            if (k0(i, j) > tiny)
                 M1 = M1 + Real(k0(i, j) * double(V)) * g.at(i, j);
-            if (k1(i, j) > double(tiny)) {
+            if (k1(i, j) > tiny) {
                 Dc[g.idx(i, j)] =
                     Real(1.0 / double(dt)) *
                     (Real(1.0 / (k1(i, j) * double(V))) * M1 - g.at(i, j));
@@ -185,35 +231,31 @@ inline double stepCutCellMoving(Grid& g, const cutcell::MovingGeometry& M,
                 for (int dj = -r; dj <= r; ++dj)
                     for (int di = -r; di <= r; ++di)
                         if (interior(i + di, j + dj) &&
-                            k1(i + di, j + dj) > double(tiny))
+                            k1(i + di, j + dj) > tiny)
                             sumk += k1(i + di, j + dj);
                 if (sumk <= 0) continue;
                 const Cons dq = Real(1.0 / (sumk * double(V))) * M1;
                 for (int dj = -r; dj <= r; ++dj)
                     for (int di = -r; di <= r; ++di)
                         if (interior(i + di, j + dj) &&
-                            k1(i + di, j + dj) > double(tiny))
+                            k1(i + di, j + dj) > tiny)
                             extra[g.idx(i + di, j + dj)] =
                                 extra[g.idx(i + di, j + dj)] + dq;
                 break;
             }
         }
-
-    // 5. hybrid divergence + redistribution on the t^{n+1} geometry. The
-    //    neighbourhood is restricted to the interior: nothing is sent to
-    //    ghost cells, so a single grid is exactly conservative.
     std::vector<Cons> D(g.q.size(), Cons{0, 0, 0, 0});
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i) {
             const double kc = k1(i, j);
-            if (kc <= double(tiny)) continue;
+            if (kc <= tiny) continue;
             double sumk = 0;
             Cons wsum{0, 0, 0, 0};
             for (int dj = -1; dj <= 1; ++dj)
                 for (int di = -1; di <= 1; ++di) {
                     if (!interior(i + di, j + dj)) continue;
                     const double kk = k1(i + di, j + dj);
-                    if (kk > double(tiny)) {
+                    if (kk > tiny) {
                         sumk += kk;
                         wsum = wsum + Real(kk) * Dc[g.idx(i + di, j + dj)];
                     }
@@ -221,25 +263,75 @@ inline double stepCutCellMoving(Grid& g, const cutcell::MovingGeometry& M,
             const Cons Dnc = Real(1.0 / sumk) * wsum;
             D[g.idx(i, j)] = D[g.idx(i, j)] +
                              (Real(kc) * Dc[g.idx(i, j)] + Real(1 - kc) * Dnc);
-            if (kc < 1.0 - double(tiny)) {
+            if (kc < 1.0 - tiny) {
                 const Cons dD =
                     Real(kc * (1 - kc) / sumk) * (Dc[g.idx(i, j)] - Dnc);
                 for (int dj = -1; dj <= 1; ++dj)
                     for (int di = -1; di <= 1; ++di)
                         if (interior(i + di, j + dj) &&
-                            k1(i + di, j + dj) > double(tiny))
+                            k1(i + di, j + dj) > tiny)
                             D[g.idx(i + di, j + dj)] =
                                 D[g.idx(i + di, j + dj)] + dD;
             }
         }
-
-    // 6. update (covered cells keep their last state, frozen)
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i)
-            if (k1(i, j) > double(tiny))
-                g.at(i, j) = floorState(g.at(i, j) + dt * D[g.idx(i, j)] +
-                                        extra[g.idx(i, j)]);
-    return work;
+            if (k1(i, j) > tiny)
+                out.at(i, j) = floorState(g.at(i, j) + dt * D[g.idx(i, j)] +
+                                          extra[g.idx(i, j)]);
+}
+
+} // namespace moving
+
+// One 1st-order step (forward Euler, piecewise-constant states).
+// `fill(Grid&)` applies the boundary conditions. Returns the work done BY the
+// walls ON the fluid during the step (energy balance gate). On return the
+// state lives on M.g1.
+template <class Fill>
+inline double stepCutCellMoving(Grid& g, const cutcell::MovingGeometry& M,
+                                Real dt, Fill fill) {
+    fill(g);
+    if (moving::extend(g, M, M.g0)) fill(g);
+    double power = 0;
+    const std::vector<Cons> dU =
+        moving::rate(g, M, M.g0, /*o2=*/false, false, power);
+    moving::update(g, g, M, dU, dt);
+    return power * double(dt);
+}
+
+// One 2nd-order step: LSQ-reconstructed states (Barth-Jespersen limited
+// unless `limited` = false) and a two-stage (Heun) time integration written
+// on the extensive balance,
+//
+//   M1 = kappa0 V U^n + dt/2 [ dU(U^n ; geometry t^n)
+//                              + dU(U*  ; geometry t^{n+1}) ] ,
+//
+// where U* is the 1st-order-in-time prediction at t^{n+1}. Both stages see
+// the SAME time-averaged apertures, so the scheme stays conservative and the
+// geometric conservation law is untouched; the redistribution is applied to
+// the final balance (it is linear in the rate, as in the static RK2).
+template <class Fill>
+inline double stepCutCellMovingO2(Grid& g, const cutcell::MovingGeometry& M,
+                                  Real dt, Fill fill, bool limited = true) {
+    fill(g);
+    {
+        const auto gr = lsqGradients(g, M.g0, limited);
+        if (moving::extend(g, M, M.g0, &gr)) fill(g);
+    }
+    double p0 = 0, p1 = 0;
+    std::vector<Cons> dU = moving::rate(g, M, M.g0, true, limited, p0);
+    Grid gs = g;                                  // predicted state U*
+    moving::update(gs, g, M, dU, dt);
+    fill(gs);
+    {                                             // cells covered at t^{n+1}
+        const auto gr = lsqGradients(gs, M.g1, limited);
+        if (moving::extend(gs, M, M.g1, &gr)) fill(gs);
+    }
+    const std::vector<Cons> dU1 = moving::rate(gs, M, M.g1, true, limited, p1);
+    for (std::size_t k = 0; k < dU.size(); ++k)
+        dU[k] = Real(0.5) * (dU[k] + dU1[k]);
+    moving::update(g, g, M, dU, dt);
+    return 0.5 * (p0 + p1) * double(dt);
 }
 
 } // namespace mm
