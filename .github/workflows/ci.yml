@@ -37,6 +37,7 @@ jobs:
           ./build/immersed_wedge
           ./build/immersed_noslip
           ./build/cutcell_poly
+          ./build/cutcell_piston
           ./build/reactor
           ./build/casedef_test
           for c in cases/*.ini; do ./build/run --check "$c"; done

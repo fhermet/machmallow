@@ -714,6 +714,28 @@ normal velocity, slip). First brick laid:
   fluid layer, checked stable down to κ = 1e-8 at 1st and 2nd order (hand
   study, not a gate). All 15
   existing `cutcell_*` gates unchanged (PASS).
+  **Increment 2 done** (`feature/cutcell-moving-solver`, gate `cutcell_piston`,
+  CI CPU): the single-grid 1st-order moving solver. Geometry of a step
+  (`cutcell::buildMoving`): κ at tⁿ and tⁿ⁺¹ plus **time-averaged apertures**,
+  EXACT on the faces the body moves across (area of the polygon inside the
+  parallelogram the face sweeps in the body frame; Simpson on faces sliding
+  along themselves, which the GCL does not involve) — the discrete geometric
+  conservation law Δκ·V = dt·w·S_EB then holds identically, with no correction
+  term. Solver (`solver/CutCellMoving.hpp`, `stepCutCellMoving`): extensive
+  balance with the moving-wall flux (0, p*n, p*w·n) — p* from the exact wall
+  Riemann problem on the velocity relative to the wall — then the static
+  scheme's hybrid redistribution on the rate Dᶜ = (M1/(κ1·V) − U_ref)/dt;
+  uncovered cells take U_ref from their fluid neighbours, covered cells hand
+  their whole content over. Restricted to interior neighbours, so a single
+  grid is exactly conservative. Gates: a uniform flow moving with the body
+  stays uniform to **2.4e-6** (oblique motion and aligned box, 150 steps);
+  in a closed box, mass drift **7e-9** and energy gain = wall work to
+  **1.5e-8** over 300 steps; **piston** at 0.25 c0 and 1.0 c0 against the exact
+  shock + centred fan: plateau pressures within **1e-4 / 2e-4 of the jump**,
+  L1(ρ) order **0.79 / 0.83**, and the pressure ripple left by the wall
+  sweeping the cells only **0.04% / 0.02%** of the jump at nx = 800 (the
+  staircase alternative would jump a whole cell at a time). Not yet: 2nd
+  order (3), AMR (4), GPU (5), `.ini` grammar (6).
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
