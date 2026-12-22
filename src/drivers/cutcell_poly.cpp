@@ -29,6 +29,8 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <vector>
 
 using namespace mm;
 using cutcell::Polygon;
@@ -381,6 +383,60 @@ int main() {
         std::printf("AMR lattice: fine vs coarse moments max diff %.3e, "
                     "sibling ghost mismatches %ld\n", emax, mism);
         ok = ok && emax < 1e-5 && mism == 0;
+    }
+
+    // ---- moving geometry: windowed build == full build ---------------------
+    // buildMoving recomputes only the cells the bodies sweep when it is given
+    // the geometry at t^n, and copies the others. Bit for bit the same as
+    // the full build, step after step (the t^{n+1} geometry of one step is
+    // the known one of the next), with a body at rest next to the moving one.
+    {
+        const Grid g(96, 48, 0, 0, 2, 1);
+        const cutcell::Lattice lat{0, 0, double(g.dx), double(g.dy)};
+        const auto at = [](double x) {
+            return std::vector<Polygon>{
+                {{0.21 + x, 0.33}, {0.61 + x, 0.33}, {0.71 + x, 0.52},
+                 {0.21 + x, 0.52}},                              // moving
+                {{1.5, -1}, {3, -1}, {3, 0.41}, {1.5, 0.41}}};   // at rest
+        };
+        const auto same = [](const CellMoments& a, const CellMoments& b) {
+            return std::memcmp(&a, &b, sizeof(CellMoments)) == 0;
+        };
+        cutcell::Geometry known;
+        long diff = 0, steps = 0;
+        double x = 0;
+        for (; x < 0.9; ++steps) {
+            const double dx = 0.0037 + 0.001 * (steps % 3);
+            std::vector<cutcell::Body> bodies(2);
+            const auto p0 = at(x), p1 = at(x + dx);
+            for (int k = 0; k < 2; ++k) {
+                bodies[k].poly = p0[k];
+                bodies[k].end = p1[k];
+                bodies[k].dx = p1[k][0][0] - p0[k][0][0];
+                bodies[k].dy = 0;
+            }
+            const cutcell::MovingGeometry full =
+                cutcell::buildMoving(g, bodies, 0.01, lat);
+            if (!known.cell.empty()) {
+                const cutcell::MovingGeometry win =
+                    cutcell::buildMoving(g, bodies, 0.01, lat, &known);
+                for (std::size_t c = 0; c < full.g1.cell.size(); ++c)
+                    if (!same(full.g0.cell[c], win.g0.cell[c]) ||
+                        !same(full.g1.cell[c], win.g1.cell[c]) ||
+                        !same(full.avg.cell[c], win.avg.cell[c]) ||
+                        full.wx[c] != win.wx[c] || full.wy[c] != win.wy[c])
+                        ++diff;
+                if (full.g1.nFull != win.g1.nFull ||
+                    full.g1.nCut != win.g1.nCut ||
+                    full.g1.nCovered != win.g1.nCovered)
+                    ++diff;
+            }
+            known = full.g1;
+            x += dx;
+        }
+        std::printf("moving geometry, windowed vs full build over %ld steps: "
+                    "%ld differences\n", steps, diff);
+        ok = ok && diff == 0 && steps > 100;
     }
 
     std::printf("%s\n", ok ? "PASS" : "FAIL");

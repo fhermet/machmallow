@@ -37,6 +37,15 @@ namespace mm {
 
 class AmrGpuMLCut {
 public:
+    // Moving path: what the packed geometry of a unit holds. Outside the
+    // cell window [i0,i1] x [j0,j1] it is the pack of a geometry at rest
+    // (g1 = g0, no wall velocity), which stays valid as long as no body
+    // comes there; `valid` falls when the hierarchy changes.
+    struct MvWin {
+        bool valid = false;
+        int i0 = 0, i1 = -1, j0 = 0, j1 = -1; // empty: at rest everywhere
+        bool empty() const { return i0 > i1 || j0 > j1; }
+    };
     struct Patch {
         int bi, bj;    // block coords (in level l-1 cells / blockC)
         int ci0, cj0;  // block origin in level-(l-1) cells
@@ -44,6 +53,7 @@ public:
         cutcell::Geometry geo;   // cut-cell moments (CPU mirror)
         std::vector<Cons> old;   // own state at parent-substep start (subcycle)
         std::vector<Cons> nw;    // own state at the end of its step, pre-reflux
+        MvWin mvWin;             // moving path: state of the slot's pack
     };
 
     struct Level { // level l >= 1, stored at lvls_[l-1]
@@ -52,6 +62,7 @@ public:
         std::vector<Patch> patches;
         std::vector<int> freeSlots;
         std::unique_ptr<CutCell2DGpu> pool;
+        bool mvMaps = false; // GPU ghost-exchange maps up to date
     };
 
     std::function<void(GridRef&, double)> fillPhysicalGhosts;
@@ -299,6 +310,23 @@ private:
     }
 
     // ---- moving cut cells ------------------------------------------------
+public:
+    // Cost counters of the moving path since the start: level stages run,
+    // GPU synchronisations they took (1 per stage, plus one where cells are
+    // uncovered / covered), units (base grid, patches) advanced and how many
+    // of them needed no geometry at all (no body within reach).
+    struct MovingStats {
+        std::size_t stages = 0, syncs = 0, units = 0, skipped = 0;
+    };
+    MovingStats movingStats() const {
+        MovingStats s = mvStats_;
+        s.syncs = coarse_.mvSyncs();
+        for (const Level& L : lvls_)
+            if (L.pool) s.syncs += L.pool->mvSyncs();
+        return s;
+    }
+
+private:
     bool movingOn_() const { return bool(bodiesAt); }
     cutcell::Lattice lattice_() const {
         return cutcell::Lattice{double(x0_), double(y0_), double(dxc_),
@@ -322,6 +350,7 @@ private:
             Patch* p;
             cutcell::MovingGeometry M;
             std::vector<std::uint8_t> own;
+            bool skip = false; // nothing moves here, pack still valid
         };
         std::vector<Unit> us;
         std::vector<int> active;
@@ -358,8 +387,61 @@ private:
         const auto interior = [&](const GridRef& g, int i, int j) {
             return i >= NG && i < NG + g.nx && j >= NG && j < NG + g.ny;
         };
+        // Box swept by the moving bodies over the step. A unit it does not
+        // reach (ghosts + one cell of margin) keeps its geometry: g1 = g0,
+        // no wall velocity, nothing covered or uncovered. Once such a unit
+        // has been packed in that state, the pack stays valid until a body
+        // arrives or the hierarchy changes: nothing to rebuild.
+        double bx0 = 1e300, bx1 = -1e300, by0 = 1e300, by1 = -1e300;
+        for (const cutcell::Body& b : bodies) {
+            if (b.dx == 0 && b.dy == 0) continue;
+            for (const auto* poly : {&b.poly, &b.end})
+                for (const auto& v : *poly) {
+                    bx0 = std::min(bx0, v[0]); bx1 = std::max(bx1, v[0]);
+                    by0 = std::min(by0, v[1]); by1 = std::max(by1, v[1]);
+                }
+        }
+        // cells of a unit the swept box reaches (2 cells of margin: the pack
+        // of a cell reads its neighbours), ghosts included
+        const auto window = [&](const GridRef& g) {
+            MvWin w;
+            w.valid = true;
+            if (bx0 > bx1) return w;
+            const double ox = double(g.x0) - NG * double(g.dx);
+            const double oy = double(g.y0) - NG * double(g.dy);
+            w.i0 = std::max(0, int(std::floor((bx0 - ox) / double(g.dx))) - 2);
+            w.i1 = std::min(g.totx() - 1,
+                            int(std::floor((bx1 - ox) / double(g.dx))) + 2);
+            w.j0 = std::max(0, int(std::floor((by0 - oy) / double(g.dy))) - 2);
+            w.j1 = std::min(g.toty() - 1,
+                            int(std::floor((by1 - oy) / double(g.dy))) + 2);
+            return w;
+        };
         for (Unit& u : us) {
             const GridRef& g = u.g;
+            MvWin& prev = u.p ? u.p->mvWin : baseMvWin_;
+            const MvWin cur = window(g);
+            if (prev.valid && prev.empty() && cur.empty()) {
+                u.skip = true; // at rest, and packed as such
+                continue;
+            }
+            // repack where a body is or just was; everything the first time
+            MvWin pk = cur;
+            if (!prev.valid) {
+                pk.i0 = pk.j0 = 0;
+                pk.i1 = g.totx() - 1;
+                pk.j1 = g.toty() - 1;
+            } else if (!prev.empty()) {
+                if (pk.empty()) {
+                    pk = prev;
+                } else {
+                    pk.i0 = std::min(pk.i0, prev.i0);
+                    pk.i1 = std::max(pk.i1, prev.i1);
+                    pk.j0 = std::min(pk.j0, prev.j0);
+                    pk.j1 = std::max(pk.j1, prev.j1);
+                }
+            }
+            prev = cur;
             Grid tmp(g.nx, g.ny, g.x0, g.y0, g.nx * g.dx, g.ny * g.dy);
             u.M = cutcell::buildMoving(tmp, bodies, double(dt), lattice_(),
                                        u.geo);
@@ -376,7 +458,7 @@ private:
                         u.own[g.idx(i, j)] = 1;
                 }
             dev->packMoving(u.M, g.x0, g.y0, u.own.data(), u.sides,
-                            dev->mvMom(u.slot));
+                            dev->mvMom(u.slot), pk.i0, pk.i1, pk.j0, pk.j1);
         }
 
         const auto refill = [&](double tt, Real th) {
@@ -387,18 +469,40 @@ private:
                 fillLevelGhosts_(l, tt, th);
             }
         };
+        // What the CPU must do in the middle of a stage is known from the
+        // geometry alone: extension of the cells without fluid on the stage
+        // geometry, hand-over of the content of the cells the bodies cover.
+        // Where there is none, the whole stage is ONE command buffer (the
+        // ghost exchanges of the gradients and of D^c run on the GPU).
+        bool needExt[2] = {false, false}, needHand = false;
+        for (const Unit& u : us) {
+            if (u.skip) continue;
+            for (int j = NG; j < NG + u.g.ny; ++j)
+                for (int i = NG; i < NG + u.g.nx; ++i) {
+                    if (!moving::alive(u.M, i, j)) continue;
+                    if (double(u.M.g0.at(i, j).vol) <= 1e-9) needExt[0] = true;
+                    if (double(u.M.g1.at(i, j).vol) <= 1e-9)
+                        needExt[1] = needHand = true;
+                }
+        }
+        for (const Unit& u : us) {
+            ++mvStats_.units;
+            if (u.skip) ++mvStats_.skipped;
+        }
+        mvStats_.stages += o2 ? 2 : 1;
+        ensureMvMaps_(l);
+        dev->mvBatch(true);
         const auto gradients = [&](int stage) {
             if (!o2) return; // gradient buffers stay zero: 1st order
-            dev->mvGradPhase(stage, act);
-            for (Unit& u : us) {
-                if (u.p) fillPatchGradGhosts_(l, *u.p);
-                else fillBaseGradGhosts_(dev->mvGdx(-1), dev->mvGdy(-1));
-            }
+            dev->mvGradPhase(stage, act); // + ghost exchange (GPU)
         };
         const auto prepare = [&](int stage, double tt, Real th) {
             gradients(stage);
+            if (!needExt[stage]) return;
+            dev->mvFlush();
             bool any = false;
             for (Unit& u : us) {
+                if (u.skip) continue;
                 const Cons* gx = dev->mvGdx(u.slot);
                 const Cons* gy = dev->mvGdy(u.slot);
                 const auto gradAt = [&](std::size_t id) {
@@ -416,76 +520,166 @@ private:
                 gradients(stage);
             }
         };
-        // in-place update U_ref -> U_ref + dt D + extra from the rate in dU
-        const auto composite = [&]() {
-            dev->mvDcPhase(dt, act);
+        // in-place update U_ref -> U_ref + dt D + extra from the rate of the
+        // step: dUa, or 0.5 (dUa + dUb) at the end of a 2nd-order step
+        // (`second`: the state is first put back to U^n)
+        const auto composite = [&](bool second) {
+            if (second) dev->mvRestoreRefGpu(act);
+            dev->mvDcPhase(dt, second, act); // + D^c ghost exchange (GPU)
             const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
-            for (Unit& u : us) {
-                if (u.p) fillPatchDcGhosts_(l, *u.p);
-                else if (cfg_.periodicX) baseWrapX_(dev->mvDc(-1));
+            for (Unit& u : us)
                 std::memset(dev->mvExtra(u.slot), 0, n * sizeof(Cons));
+            if (needHand) { // freshly covered cells: hand M1 over (CPU)
+                dev->mvFlush();
+                for (Unit& u : us) {
+                    if (u.skip) continue;
+                    const GridRef& g = u.g;
+                    const Real V = g.dx * g.dy;
+                    const Cons* dUa = dev->mvDU(u.slot);
+                    const Cons* dUb = dev->mvDUb(u.slot);
+                    const auto own = [&](int i, int j) {
+                        return u.own[g.idx(i, j)] != 0;
+                    };
+                    for (int j = NG; j < NG + g.ny; ++j)
+                        for (int i = NG; i < NG + g.nx; ++i) {
+                            if (!moving::alive(u.M, i, j) ||
+                                double(u.M.g1.at(i, j).vol) > 1e-9)
+                                continue;
+                            const std::size_t id = g.idx(i, j);
+                            const double k0 = double(u.M.g0.at(i, j).vol);
+                            Cons M1 =
+                                dt * (second ? Real(0.5) * (dUa[id] + dUb[id])
+                                             : dUa[id]);
+                            if (k0 > 1e-9)
+                                M1 = M1 + Real(k0 * double(V)) * g.at(i, j);
+                            moving::handOver(g, u.M, i, j, M1, own,
+                                             dev->mvExtra(u.slot));
+                        }
+                }
+                for (Unit& u : us) { // extra in ghosts -> owning sibling
+                    if (!u.p) continue;
+                    const Cons* ex = dev->mvExtra(u.slot);
+                    for (int j = 0; j < ptx_; ++j)
+                        for (int i = 0; i < ptx_; ++i) {
+                            if (interior(u.g, i, j)) continue;
+                            int si, sj;
+                            const Patch* q =
+                                siblingCell_(l, *u.p, i, j, si, sj);
+                            if (!q) continue;
+                            Cons& d = dev->mvExtra(q->slot)[pidx_(si, sj)];
+                            d = d + ex[pidx_(i, j)];
+                        }
+                }
+                if (l == 0 && cfg_.periodicX) baseFoldX_(dev->mvExtra(-1));
             }
-            for (Unit& u : us) { // freshly covered cells: hand M1 over
-                const GridRef& g = u.g;
-                const Real V = g.dx * g.dy;
-                const Cons* dU = dev->mvDU(u.slot);
-                const auto own = [&](int i, int j) {
-                    return u.own[g.idx(i, j)] != 0;
-                };
-                for (int j = NG; j < NG + g.ny; ++j)
-                    for (int i = NG; i < NG + g.nx; ++i) {
-                        if (!moving::alive(u.M, i, j) ||
-                            double(u.M.g1.at(i, j).vol) > 1e-9)
-                            continue;
-                        const double k0 = double(u.M.g0.at(i, j).vol);
-                        Cons M1 = dt * dU[g.idx(i, j)];
-                        if (k0 > 1e-9)
-                            M1 = M1 + Real(k0 * double(V)) * g.at(i, j);
-                        moving::handOver(g, u.M, i, j, M1, own,
-                                         dev->mvExtra(u.slot));
-                    }
-            }
-            for (Unit& u : us) { // extra landed in ghosts -> owning sibling
-                if (!u.p) continue;
-                const Cons* ex = dev->mvExtra(u.slot);
-                for (int j = 0; j < ptx_; ++j)
-                    for (int i = 0; i < ptx_; ++i) {
-                        if (interior(u.g, i, j)) continue;
-                        int si, sj;
-                        const Patch* q = siblingCell_(l, *u.p, i, j, si, sj);
-                        if (!q) continue;
-                        Cons& d = dev->mvExtra(q->slot)[pidx_(si, sj)];
-                        d = d + ex[pidx_(i, j)];
-                    }
-            }
-            if (l == 0 && cfg_.periodicX) baseFoldX_(dev->mvExtra(-1));
             dev->mvUpdatePhase(dt, act);
+            dev->mvFlush();
         };
 
         prepare(0, t, thBase); // caller filled the ghosts
-        dev->mvRatePhase(0, false, act);
         if (o2) {
             const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
             std::vector<std::vector<Cons>> F1x(us.size()), F1y(us.size());
-            for (std::size_t k = 0; k < us.size(); ++k) {
-                const int s = us[k].slot;
-                F1x[k].assign(dev->mvFx(s), dev->mvFx(s) + n);
-                F1y[k].assign(dev->mvFy(s), dev->mvFy(s) + n);
-                dev->mvSaveRef(s); // U^n (extended, with ghosts)
+            for (const Unit& u : us)
+                dev->mvSaveRef(u.slot); // U^n (extended, with ghosts)
+            dev->mvRatePhase(0, false, act);
+            composite(false); // predictor U*
+            {
+                for (std::size_t k = 0; k < us.size(); ++k) {
+                    const int s = us[k].slot;
+                    F1x[k].assign(dev->mvFx(s), dev->mvFx(s) + n);
+                    F1y[k].assign(dev->mvFy(s), dev->mvFy(s) + n);
+                }
             }
-            composite(); // predictor U*
             refill(t1, thBase + thSpan);
             prepare(1, t1, thBase + thSpan);
-            dev->mvRatePhase(1, true, act); // dU = average of both stages
+            dev->mvRatePhase(1, true, act);
+            composite(true); // U^n + dt D(average rate)
             for (std::size_t k = 0; k < us.size(); ++k) {
                 const int s = us[k].slot;
                 avgInPlace_(dev->mvFx(s), F1x[k].data(), n);
                 avgInPlace_(dev->mvFy(s), F1y[k].data(), n);
-                dev->mvRestoreRef(s);
             }
+        } else {
+            dev->mvRatePhase(0, false, act);
+            composite(false);
         }
-        composite();
-        for (Unit& u : us) *u.geo = std::move(u.M.g1);
+        dev->mvBatch(false);
+        for (Unit& u : us)
+            if (!u.skip) *u.geo = std::move(u.M.g1);
+    }
+
+    // Ghost-exchange maps of level l for the GPU (cf. mv_copy): after the
+    // gradients, the sibling-owned ghosts (and, in a viscous run, the others
+    // from the nearest interior cell — base grid: periodic image or nearest
+    // cell); after D^c, the sibling-owned ghosts (base grid: periodic
+    // columns). Ghosts outside the maps are zeroed once and never written.
+    // Rebuilt when the hierarchy changes.
+    void ensureMvMaps_(int l) {
+        bool& ok = l ? lvls_[l - 1].mvMaps : baseMvMaps_;
+        if (ok) return;
+        ok = true;
+        std::vector<std::uint32_t> gm, dm;
+        if (l == 0) {
+            const std::size_t n = coarseN_();
+            if (cfg_.mu > 0) {
+                for (int j = 0; j < ny_ + 2 * NG; ++j)
+                    for (int i = 0; i < ctxs_; ++i) {
+                        if (i >= NG && i < NG + nx_ && j >= NG && j < NG + ny_)
+                            continue;
+                        int si = i - NG;
+                        const int sj = std::clamp(j - NG, 0, ny_ - 1);
+                        si = cfg_.periodicX ? (si % nx_ + nx_) % nx_
+                                            : std::clamp(si, 0, nx_ - 1);
+                        gm.push_back(std::uint32_t(cidx_(i, j)));
+                        gm.push_back(std::uint32_t(cidx_(NG + si, NG + sj)));
+                    }
+            } else {
+                std::memset(coarse_.mvGdx(-1), 0, n * sizeof(Cons));
+                std::memset(coarse_.mvGdy(-1), 0, n * sizeof(Cons));
+            }
+            if (cfg_.periodicX)
+                for (int j = NG; j < NG + ny_; ++j)
+                    for (int k = 0; k < NG; ++k) {
+                        dm.push_back(std::uint32_t(cidx_(k, j)));
+                        dm.push_back(std::uint32_t(cidx_(k + nx_, j)));
+                        dm.push_back(std::uint32_t(cidx_(NG + nx_ + k, j)));
+                        dm.push_back(std::uint32_t(cidx_(NG + k, j)));
+                    }
+            coarse_.mvSetMap(0, gm);
+            coarse_.mvSetMap(1, dm);
+            return;
+        }
+        Level& L = lvls_[l - 1];
+        const std::size_t n = poolN_();
+        for (const Patch& p : L.patches) {
+            Cons* gx = L.pool->mvGdx(p.slot);
+            Cons* gy = L.pool->mvGdy(p.slot);
+            Cons* dc = L.pool->mvDc(p.slot);
+            const std::uint32_t base = std::uint32_t(p.slot * n);
+            for (int j = 0; j < ptx_; ++j)
+                for (int i = 0; i < ptx_; ++i) {
+                    if (i >= NG && i < NG + nf_ && j >= NG && j < NG + nf_)
+                        continue;
+                    const std::uint32_t dst = base + std::uint32_t(pidx_(i, j));
+                    gx[pidx_(i, j)] = gy[pidx_(i, j)] = dc[pidx_(i, j)] =
+                        Cons{0, 0, 0, 0};
+                    int si, sj;
+                    if (const Patch* q = siblingCell_(l, p, i, j, si, sj)) {
+                        const std::uint32_t src =
+                            std::uint32_t(q->slot * n + pidx_(si, sj));
+                        gm.push_back(dst); gm.push_back(src);
+                        dm.push_back(dst); dm.push_back(src);
+                    } else if (cfg_.mu > 0) {
+                        gm.push_back(dst);
+                        gm.push_back(base + std::uint32_t(pidx_(
+                                 std::clamp(i, NG, NG + nf_ - 1),
+                                 std::clamp(j, NG, NG + nf_ - 1))));
+                    }
+                }
+        }
+        L.pool->mvSetMap(0, gm);
+        L.pool->mvSetMap(1, dm);
     }
 
     // Tagging band of a moving body: where the boundary is, and where it will
@@ -1229,6 +1423,11 @@ private:
     void regridFrom_(int lstart) {
         const int L = cfg_.maxLevels;
         if (lstart >= L) return;
+        // sibling layout (ownership masks) and geometries change: repack
+        for (Level& lv : lvls_)
+            for (Patch& p : lv.patches) p.mvWin = MvWin{};
+        baseMvWin_ = MvWin{};
+        for (Level& lv : lvls_) lv.mvMaps = false;
         if (baseGeo_.cell.empty()) buildBaseGeo_();
 
         std::vector<std::vector<std::uint8_t>> want(L - 1);
@@ -1290,6 +1489,9 @@ private:
     cutcell::Geometry baseGeo_;
     std::vector<Cons> baseOld_, baseNew_;
     std::vector<int> stepCounts_ = std::vector<int>(16, 0);
+    bool baseMvMaps_ = false;
+    MovingStats mvStats_;
+    MvWin baseMvWin_;          // cf. Patch::mvWin, for the base grid
     bool o2Ready_ = false; // O2 pipelines/buffers enabled
     bool mvReady_ = false; // moving pipelines/buffers enabled
     double tGeo_ = 0;      // time of the stored geometry outside a level step

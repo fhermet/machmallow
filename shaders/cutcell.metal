@@ -832,6 +832,15 @@ kernel void mv_apply(device float4* q [[buffer(0)]],
     mvApplyBody(q, M, D, extra, P, 0, int(g.x) + NG, int(g.y) + NG);
 }
 
+// Ghost exchange on the GPU: f[dst] = f[src] for a list of (dst, src) cell
+// pairs (sibling-owned ghosts, periodic images), built by the CPU when the
+// hierarchy changes. dst are ghosts, src interior cells: no overlap.
+kernel void mv_copy(device float4* f [[buffer(0)]],
+                    device const uint* map [[buffer(1)]],
+                    uint g [[thread_position_in_grid]]) {
+    f[map[2 * g]] = f[map[2 * g + 1]];
+}
+
 kernel void mv_grad_pool(device const float4* q [[buffer(0)]],
                          device const float* M [[buffer(1)]],
                          device float4* Gdx [[buffer(2)]],

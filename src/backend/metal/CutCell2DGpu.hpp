@@ -13,6 +13,7 @@
 #include "core/Grid.hpp"
 #include "geometry/CutCell.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -449,9 +450,12 @@ public:
     // moving::rate: averaged apertures closed where a neighbour never holds
     // fluid, EB vector from their closure. `own`: 1 on the interior and on the
     // ghosts a sibling owns. `physSides`: edges that are physical boundaries.
+    // [wi0, wi1] x [wj0, wj1] (cell indices, ghosts included) restricts the
+    // pack to a window: the caller guarantees `out` is up to date elsewhere.
     void packMoving(const cutcell::MovingGeometry& G, Real x0, Real y0,
-                    const std::uint8_t* own, unsigned physSides,
-                    MVMom* out) const {
+                    const std::uint8_t* own, unsigned physSides, MVMom* out,
+                    int wi0 = 0, int wi1 = 1 << 30, int wj0 = 0,
+                    int wj1 = 1 << 30) const {
         const double tiny = 1e-9;
         const auto alive = [&](int i, int j) {
             return G.g0.at(i, j).vol > Real(1e-9) ||
@@ -467,8 +471,8 @@ public:
             if (!alive(i, j) || !alive(i, j + 1)) return 0;
             return G.avg.at(i, j).apYhi;
         };
-        for (int j = 0; j < ty_; ++j)
-            for (int i = 0; i < tx_; ++i) {
+        for (int j = std::max(wj0, 0); j <= std::min(wj1, ty_ - 1); ++j)
+            for (int i = std::max(wi0, 0); i <= std::min(wi1, tx_ - 1); ++i) {
                 const std::size_t id = std::size_t(j) * tx_ + i;
                 MVMom m;
                 const CellMoments& a = G.g0.at(i, j);
@@ -551,21 +555,70 @@ public:
     void mvGradPhase(int stage, const std::vector<int>* active = nullptr) {
         const Mv& m = mvOf_(active);
         const MVParams p = mvParams_(active, 0, stage, 0);
-        MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
+        MTL::CommandBuffer* cmd = mvCmd_();
         mvEncode_(cmd, m.grad, {q(active), m.M, gx(active), gy(active)}, p,
                   nx_, ny_, active);
-        cmd->commit();
-        cmd->waitUntilCompleted();
+        mvCopy_(cmd, gx(active), 0);
+        mvCopy_(cmd, gy(active), 0);
+        mvDone_(cmd);
+    }
+
+    // ---- batching + GPU ghost exchange -----------------------------------
+    // Between mvBatch(true) and mvFlush() the phases are encoded in ONE
+    // command buffer: the caller flushes only where the CPU needs a result
+    // (each flush is a synchronisation, ~0.3 ms whatever the grid size).
+    void mvBatch(bool on) {
+        mvFlush();
+        batching_ = on;
+    }
+    void mvFlush() {
+        if (!batch_) return;
+        batch_->commit();
+        batch_->waitUntilCompleted();
+        batch_->release();
+        batch_ = nullptr;
+        ++mvSyncs_;
+    }
+    // synchronisations (commit + wait) of the moving path so far
+    std::size_t mvSyncs() const { return mvSyncs_; }
+    // (dst, src) cell pairs copied on the GPU right after the gradients
+    // (which = 0) / after D^c (which = 1); absolute indices in the buffers of
+    // this device (slot * cells-per-slot + cell for a pool).
+    void mvSetMap(int which, const std::vector<std::uint32_t>& pairs) {
+        Map& m = map_[which];
+        m.n = pairs.size() / 2;
+        if (pairs.empty()) return;
+        const std::size_t bytes = pairs.size() * sizeof(std::uint32_t);
+        if (!m.buf || m.buf->length() < bytes) {
+            if (m.buf) m.buf->release();
+            m.buf = ctx_.device()->newBuffer(bytes,
+                                             MTL::ResourceStorageModeShared);
+        }
+        std::memcpy(m.buf->contents(), pairs.data(), bytes);
+    }
+    // q <- U^n (saved by mvSaveRef), on the GPU so it can sit in a batch
+    void mvRestoreRefGpu(const std::vector<int>* active = nullptr) {
+        MTL::CommandBuffer* cmd = mvCmd_();
+        MTL::BlitCommandEncoder* enc = cmd->blitCommandEncoder();
+        const std::size_t n = std::size_t(tx_) * ty_ * sizeof(Cons);
+        if (active)
+            for (int sl : *active)
+                enc->copyFromBuffer(qnP_, sl * n, qP_, sl * n, n);
+        else
+            enc->copyFromBuffer(qn_, 0, q_, 0, n);
+        enc->endEncoding();
+        mvDone_(cmd);
     }
     // Face fluxes (-> flux registers) + extensive rate dU of the state on the
-    // stage geometry; `second` stores it as the 2nd stage's.
+    // stage geometry; `second` stores it as the 2nd stage's (dUb): the rate
+    // of the step is then 0.5 (dUa + dUb), cf. mvDcPhase(avg).
     void mvRatePhase(int stage, bool second,
                      const std::vector<int>* active = nullptr) {
         const Mv& m = mvOf_(active);
         const MVParams p = mvParams_(active, 0, stage, 0);
         MTL::Buffer* F = active ? FxP_ : Fx_;
         MTL::Buffer* H = active ? FyP_ : Fy_;
-        MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
+        MTL::CommandBuffer* cmd = mvCmd_();
         mvEncode_(cmd, m.fluxX, {q(active), m.M, gx(active), gy(active), F},
                   p, nx_ + 1, ny_, active);
         mvEncode_(cmd, m.fluxY, {q(active), m.M, gx(active), gy(active), H},
@@ -574,30 +627,22 @@ public:
                   {q(active), m.M, gx(active), gy(active), F, H,
                    second ? m.dUb : m.dUa},
                   p, nx_, ny_, active);
-        cmd->commit();
-        cmd->waitUntilCompleted();
-        if (second) { // dUa <- 0.5 (dUa + dUb): one rate for the CPU hand-over
-            const auto avg = [&](int slot) {
-                Cons* a = at_<Cons>(m.dUa, slot);
-                const Cons* b = at_<Cons>(m.dUb, slot);
-                const std::size_t n = std::size_t(tx_) * ty_;
-                for (std::size_t k = 0; k < n; ++k)
-                    a[k] = Real(0.5) * (a[k] + b[k]);
-            };
-            if (active) for (int sl : *active) avg(sl);
-            else avg(-1);
-        }
+        mvDone_(cmd);
     }
-    // D^c from the rate in dU (interior).
-    void mvDcPhase(Real dt, const std::vector<int>* active = nullptr) {
+    // D^c from the rate in dU (interior): dUa, or 0.5 (dUa + dUb) with `avg`.
+    void mvDcPhase(Real dt, bool avg,
+                   const std::vector<int>* active = nullptr) {
         const Mv& m = mvOf_(active);
-        const MVParams p = mvParams_(active, dt, 0, 0);
-        MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
+        const MVParams p = mvParams_(active, dt, 0, avg ? 1 : 0);
+        MTL::CommandBuffer* cmd = mvCmd_();
         mvEncode_(cmd, m.dc,
                   {q(active), m.M, m.dUa, m.dUb, active ? DcP_ : Dc_}, p, nx_,
                   ny_, active);
-        cmd->commit();
-        cmd->waitUntilCompleted();
+        mvCopy_(cmd, active ? DcP_ : Dc_, 1);
+        mvDone_(cmd);
+    }
+    const Cons* mvDUb(int slot = -1) {
+        return at_<Cons>(mvBuf_(slot).dUb, slot);
     }
     // Hybrid divergence + gathered redistribution, then the update
     // q <- floor(q + dt D + extra). D^c ghosts and `extra` set by the caller.
@@ -606,12 +651,11 @@ public:
         const MVParams p = mvParams_(active, dt, 0, 0);
         MTL::Buffer* Dc = active ? DcP_ : Dc_;
         MTL::Buffer* D = active ? DP_ : D_;
-        MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
+        MTL::CommandBuffer* cmd = mvCmd_();
         mvEncode_(cmd, m.hybrid, {m.M, Dc, D}, p, nx_, ny_, active);
         mvEncode_(cmd, m.apply, {q(active), m.M, D, m.extra}, p, nx_, ny_,
                   active);
-        cmd->commit();
-        cmd->waitUntilCompleted();
+        mvDone_(cmd);
     }
 
 private:
@@ -624,6 +668,36 @@ private:
                     *extra = nullptr;
     };
     Mv mv_[2];
+    struct Map { MTL::Buffer* buf = nullptr; std::size_t n = 0; };
+    Map map_[2];
+    MTL::ComputePipelineState* mvCopyPso_ = nullptr;
+    MTL::CommandBuffer* batch_ = nullptr;
+    bool batching_ = false;
+    std::size_t mvSyncs_ = 0;
+    MTL::CommandBuffer* mvCmd_() {
+        if (!batching_) return ctx_.queue()->commandBuffer();
+        if (!batch_) {
+            batch_ = ctx_.queue()->commandBuffer();
+            batch_->retain();
+        }
+        return batch_;
+    }
+    void mvDone_(MTL::CommandBuffer* cmd) {
+        if (batching_) return;
+        cmd->commit();
+        cmd->waitUntilCompleted();
+        ++mvSyncs_;
+    }
+    void mvCopy_(MTL::CommandBuffer* cmd, MTL::Buffer* f, int which) {
+        const Map& m = map_[which];
+        if (m.n == 0) return;
+        MTL::ComputeCommandEncoder* enc = cmd->computeCommandEncoder();
+        enc->setComputePipelineState(mvCopyPso_);
+        enc->setBuffer(f, 0, 0);
+        enc->setBuffer(m.buf, 0, 1);
+        enc->dispatchThreads(MTL::Size(m.n, 1, 1), MTL::Size(64, 1, 1));
+        enc->endEncoding();
+    }
     const Mv& mvOf_(const std::vector<int>* active) const {
         return mv_[active ? 1 : 0];
     }
@@ -666,6 +740,7 @@ private:
         const auto pso = [&](const char* name) {
             return ctx_.makePipeline(lib_, (std::string(name) + sfx).c_str());
         };
+        if (!mvCopyPso_) mvCopyPso_ = ctx_.makePipeline(lib_, "mv_copy");
         m.grad = pso("mv_grad");
         m.fluxX = pso("mv_flux_x");
         m.fluxY = pso("mv_flux_y");
