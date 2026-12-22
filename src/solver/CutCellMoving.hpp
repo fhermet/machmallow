@@ -26,6 +26,7 @@
 // operation left is the positivity floor.
 #pragma once
 
+#include "core/Boundary.hpp"     // SideLeft/Right/Bottom/Top
 #include "core/Grid.hpp"
 #include "geometry/CutCell.hpp"
 #include "numerics/Hllc.hpp"
@@ -75,13 +76,17 @@ inline bool alive(const cutcell::MovingGeometry& M, int i, int j) {
 // Returns true if any cell was filled (ghosts must then be refreshed).
 // With `grad` (2nd order) each neighbour contributes its LINEAR
 // reconstruction at the centre of the cell being filled, instead of its mean.
+// `which(i,j)` selects the candidate cells (the interior for a single grid;
+// an AMR patch also fills the ghosts no sibling owns).
+template <class Which>
 inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
                    const cutcell::Geometry& geo,
-                   const std::vector<PrimGrad>* grad = nullptr) {
+                   const std::vector<PrimGrad>* grad, Which which) {
     const double tiny = 1e-9;
     std::vector<std::pair<std::size_t, Cons>> fresh;
-    for (int j = NG; j < NG + g.ny; ++j)
-        for (int i = NG; i < NG + g.nx; ++i) {
+    for (int j = 0; j < g.toty(); ++j)
+        for (int i = 0; i < g.totx(); ++i) {
+            if (!which(i, j)) continue;
             if (double(geo.at(i, j).vol) > tiny || !alive(M, i, j)) continue;
             for (int r = 1; r <= 2; ++r) {
                 double sw = 0;
@@ -117,6 +122,13 @@ inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
     for (const auto& f : fresh) g.q[f.first] = f.second;
     return !fresh.empty();
 }
+inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
+                   const cutcell::Geometry& geo,
+                   const std::vector<PrimGrad>* grad = nullptr) {
+    return extend(g, M, geo, grad, [&](int i, int j) {
+        return i >= NG && i < NG + g.nx && j >= NG && j < NG + g.ny;
+    });
+}
 
 // Extensive rate of change dU (per cell, NOT divided by the volume) of the
 // state `g` — face fluxes through the time-averaged apertures + moving-wall
@@ -124,9 +136,17 @@ inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
 // predicted state): it drives the 2nd-order reconstruction (LSQ gradients
 // over its fluid cells, wall state at its EB centroid). `work` accumulates
 // the power given by the walls to the fluid. Ghosts must be filled.
+// `grad` = LSQ gradients of `g` on `geo` (nullptr: 1st order); an AMR patch
+// passes them with the ghosts filled from its siblings. `physSides`: grid
+// edges that are physical boundaries (constant reconstruction there, as in
+// cutCellDcO2). Fx/Fy (optional) record the extensive face fluxes, indexed by
+// the lower cell of each face, for the AMR flux registers.
 inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
-                              const cutcell::Geometry& geo, bool o2,
-                              bool limited, double& power) {
+                              const cutcell::Geometry& geo,
+                              const std::vector<PrimGrad>* gradIn,
+                              unsigned physSides, std::vector<Cons>* Fx,
+                              std::vector<Cons>* Fy, double& power) {
+    const bool o2 = gradIn != nullptr;
     const Real dx = g.dx, dy = g.dy, tiny = Real(1e-9);
     const Real hx = Real(0.5) * dx, hy = Real(0.5) * dy;
     // averaged apertures, closed wherever a neighbour never holds fluid
@@ -139,22 +159,24 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
         if (!alive(M, i, j) || !alive(M, i, j + 1)) return 0;
         return M.avg.at(i, j).apYhi;
     };
-    std::vector<PrimGrad> grad;
-    if (o2) grad = lsqGradients(g, geo, limited);
     const auto state = [&](int i, int j, Real ox, Real oy) {
         const Prim w = toPrim(g.at(i, j));
-        return o2 ? reconstruct(w, grad[g.idx(i, j)], ox, oy) : w;
+        return o2 ? reconstruct(w, (*gradIn)[g.idx(i, j)], ox, oy) : w;
     };
+    if (Fx) Fx->assign(g.q.size(), Cons{0, 0, 0, 0});
+    if (Fy) Fy->assign(g.q.size(), Cons{0, 0, 0, 0});
 
     std::vector<Cons> dU(g.q.size(), Cons{0, 0, 0, 0});
-    // (domain-boundary faces: constant reconstruction, as in cutCellDiv)
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG - 1; i < NG + g.nx; ++i) {
             const Real a = ax(i, j);
             if (a <= tiny) continue;
-            const Real ox = (i < NG || i + 1 >= NG + g.nx) ? Real(0) : hx;
+            const bool wall = (i < NG && (physSides & SideLeft)) ||
+                              (i + 1 >= NG + g.nx && (physSides & SideRight));
+            const Real ox = wall ? Real(0) : hx;
             const Cons f = (a * dy) * hllcFluxX(state(i, j, ox, 0),
                                                 state(i + 1, j, -ox, 0));
+            if (Fx) (*Fx)[g.idx(i, j)] = f;
             dU[g.idx(i, j)] = dU[g.idx(i, j)] - f;
             dU[g.idx(i + 1, j)] = dU[g.idx(i + 1, j)] + f;
         }
@@ -162,9 +184,12 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
         for (int j = NG - 1; j < NG + g.ny; ++j) {
             const Real a = ay(i, j);
             if (a <= tiny) continue;
-            const Real oy = (j < NG || j + 1 >= NG + g.ny) ? Real(0) : hy;
+            const bool wall = (j < NG && (physSides & SideBottom)) ||
+                              (j + 1 >= NG + g.ny && (physSides & SideTop));
+            const Real oy = wall ? Real(0) : hy;
             const Cons f = (a * dx) * hllcFluxY(state(i, j, 0, oy),
                                                 state(i, j + 1, 0, -oy));
+            if (Fy) (*Fy)[g.idx(i, j)] = f;
             dU[g.idx(i, j)] = dU[g.idx(i, j)] - f;
             dU[g.idx(i, j + 1)] = dU[g.idx(i, j + 1)] + f;
         }
@@ -195,25 +220,30 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
     return dU;
 }
 
-// From the reference state `ref` (U^n, with the uncovered cells extended) and
-// the extensive rate dU, write the t^{n+1} state into `out`:
-//   - extensive content M1 = kappa0 V U^n + dt dU ;
-//   - covered cells hand M1 over to their fluid neighbours ;
-//   - hybrid divergence + redistribution on the t^{n+1} geometry, restricted
-//     to the interior (nothing sent to ghosts: exactly conservative).
-// Covered cells keep the state they have in `out`.
-inline void update(Grid& out, const Grid& ref, const cutcell::MovingGeometry& M,
-                   const std::vector<Cons>& dU, Real dt) {
-    const Grid& g = ref;
+// The update is split in three so an AMR level can run it as a COMPOSITE
+// over its patches (exchange D^c ghosts between `conservative` and `hybrid`,
+// scatter the ghost part of D / extra into the owning sibling before `apply`).
+// `own(i,j)` tells which cells may take part in a redistribution: the
+// interior, plus — for a patch — the ghosts a sibling owns. Whatever is not
+// owned (physical or coarse-fine ghosts) is left out, so nothing leaks.
+
+// Extensive content M1 = kappa0 V U^n + dt dU of every interior cell alive
+// during the step. Cells with fluid at t^{n+1} get the conservative rate
+// D^c = (M1/(kappa1 V) - U_ref)/dt; covered cells hand M1 over to their fluid
+// neighbours through `extra` (a state increment, possibly in owned ghosts).
+template <class Own>
+inline void conservative(const Grid& g, const cutcell::MovingGeometry& M,
+                         const std::vector<Cons>& dU, Real dt, Own own,
+                         std::vector<Cons>& Dc, std::vector<Cons>& extra) {
     const Real V = g.dx * g.dy;
     const double tiny = 1e-9;
     const auto k0 = [&](int i, int j) { return double(M.g0.at(i, j).vol); };
     const auto k1 = [&](int i, int j) { return double(M.g1.at(i, j).vol); };
-    const auto interior = [&](int i, int j) {
-        return i >= NG && i < NG + g.nx && j >= NG && j < NG + g.ny;
+    const auto in = [&](int i, int j) {
+        return i >= 0 && i < g.totx() && j >= 0 && j < g.toty();
     };
-    std::vector<Cons> Dc(g.q.size(), Cons{0, 0, 0, 0});
-    std::vector<Cons> extra(g.q.size(), Cons{0, 0, 0, 0});
+    Dc.assign(g.q.size(), Cons{0, 0, 0, 0});
+    extra.assign(g.q.size(), Cons{0, 0, 0, 0});
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i) {
             if (!alive(M, i, j)) continue;
@@ -230,21 +260,31 @@ inline void update(Grid& out, const Grid& ref, const cutcell::MovingGeometry& M,
                 double sumk = 0;
                 for (int dj = -r; dj <= r; ++dj)
                     for (int di = -r; di <= r; ++di)
-                        if (interior(i + di, j + dj) &&
+                        if (in(i + di, j + dj) && own(i + di, j + dj) &&
                             k1(i + di, j + dj) > tiny)
                             sumk += k1(i + di, j + dj);
                 if (sumk <= 0) continue;
                 const Cons dq = Real(1.0 / (sumk * double(V))) * M1;
                 for (int dj = -r; dj <= r; ++dj)
                     for (int di = -r; di <= r; ++di)
-                        if (interior(i + di, j + dj) &&
+                        if (in(i + di, j + dj) && own(i + di, j + dj) &&
                             k1(i + di, j + dj) > tiny)
                             extra[g.idx(i + di, j + dj)] =
                                 extra[g.idx(i + di, j + dj)] + dq;
                 break;
             }
         }
-    std::vector<Cons> D(g.q.size(), Cons{0, 0, 0, 0});
+}
+
+// Hybrid divergence + redistribution on the t^{n+1} geometry (D^c ghosts
+// must hold the owning sibling's values). D may get entries in owned ghosts.
+template <class Own>
+inline void hybrid(const Grid& g, const cutcell::MovingGeometry& M,
+                   const std::vector<Cons>& Dc, Own own,
+                   std::vector<Cons>& D) {
+    const double tiny = 1e-9;
+    const auto k1 = [&](int i, int j) { return double(M.g1.at(i, j).vol); };
+    D.assign(g.q.size(), Cons{0, 0, 0, 0});
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i) {
             const double kc = k1(i, j);
@@ -253,7 +293,7 @@ inline void update(Grid& out, const Grid& ref, const cutcell::MovingGeometry& M,
             Cons wsum{0, 0, 0, 0};
             for (int dj = -1; dj <= 1; ++dj)
                 for (int di = -1; di <= 1; ++di) {
-                    if (!interior(i + di, j + dj)) continue;
+                    if (!own(i + di, j + dj)) continue;
                     const double kk = k1(i + di, j + dj);
                     if (kk > tiny) {
                         sumk += kk;
@@ -268,17 +308,36 @@ inline void update(Grid& out, const Grid& ref, const cutcell::MovingGeometry& M,
                     Real(kc * (1 - kc) / sumk) * (Dc[g.idx(i, j)] - Dnc);
                 for (int dj = -1; dj <= 1; ++dj)
                     for (int di = -1; di <= 1; ++di)
-                        if (interior(i + di, j + dj) &&
-                            k1(i + di, j + dj) > tiny)
+                        if (own(i + di, j + dj) && k1(i + di, j + dj) > tiny)
                             D[g.idx(i + di, j + dj)] =
                                 D[g.idx(i + di, j + dj)] + dD;
             }
         }
-    for (int j = NG; j < NG + g.ny; ++j)
-        for (int i = NG; i < NG + g.nx; ++i)
-            if (k1(i, j) > tiny)
-                out.at(i, j) = floorState(g.at(i, j) + dt * D[g.idx(i, j)] +
-                                          extra[g.idx(i, j)]);
+}
+
+// out = U_ref + dt D + extra on the cells holding fluid at t^{n+1} (covered
+// cells keep the state they have in `out`).
+inline void apply(Grid& out, const Grid& ref, const cutcell::MovingGeometry& M,
+                  const std::vector<Cons>& D, const std::vector<Cons>& extra,
+                  Real dt) {
+    for (int j = NG; j < NG + ref.ny; ++j)
+        for (int i = NG; i < NG + ref.nx; ++i)
+            if (M.g1.at(i, j).vol > Real(1e-9))
+                out.at(i, j) = floorState(ref.at(i, j) +
+                                          dt * D[ref.idx(i, j)] +
+                                          extra[ref.idx(i, j)]);
+}
+
+// Single-grid update: only the interior takes part (exactly conservative).
+inline void update(Grid& out, const Grid& ref, const cutcell::MovingGeometry& M,
+                   const std::vector<Cons>& dU, Real dt) {
+    const auto own = [&](int i, int j) {
+        return i >= NG && i < NG + ref.nx && j >= NG && j < NG + ref.ny;
+    };
+    std::vector<Cons> Dc, extra, D;
+    conservative(ref, M, dU, dt, own, Dc, extra);
+    hybrid(ref, M, Dc, own, D);
+    apply(out, ref, M, D, extra, dt);
 }
 
 } // namespace moving
@@ -293,8 +352,9 @@ inline double stepCutCellMoving(Grid& g, const cutcell::MovingGeometry& M,
     fill(g);
     if (moving::extend(g, M, M.g0)) fill(g);
     double power = 0;
+    const unsigned all = SideLeft | SideRight | SideBottom | SideTop;
     const std::vector<Cons> dU =
-        moving::rate(g, M, M.g0, /*o2=*/false, false, power);
+        moving::rate(g, M, M.g0, nullptr, all, nullptr, nullptr, power);
     moving::update(g, g, M, dU, dt);
     return power * double(dt);
 }
@@ -313,21 +373,26 @@ inline double stepCutCellMoving(Grid& g, const cutcell::MovingGeometry& M,
 template <class Fill>
 inline double stepCutCellMovingO2(Grid& g, const cutcell::MovingGeometry& M,
                                   Real dt, Fill fill, bool limited = true) {
+    const unsigned all = SideLeft | SideRight | SideBottom | SideTop;
     fill(g);
-    {
-        const auto gr = lsqGradients(g, M.g0, limited);
-        if (moving::extend(g, M, M.g0, &gr)) fill(g);
+    std::vector<PrimGrad> gr = lsqGradients(g, M.g0, limited);
+    if (moving::extend(g, M, M.g0, &gr)) {
+        fill(g);
+        gr = lsqGradients(g, M.g0, limited);
     }
     double p0 = 0, p1 = 0;
-    std::vector<Cons> dU = moving::rate(g, M, M.g0, true, limited, p0);
+    std::vector<Cons> dU =
+        moving::rate(g, M, M.g0, &gr, all, nullptr, nullptr, p0);
     Grid gs = g;                                  // predicted state U*
     moving::update(gs, g, M, dU, dt);
     fill(gs);
-    {                                             // cells covered at t^{n+1}
-        const auto gr = lsqGradients(gs, M.g1, limited);
-        if (moving::extend(gs, M, M.g1, &gr)) fill(gs);
+    gr = lsqGradients(gs, M.g1, limited);
+    if (moving::extend(gs, M, M.g1, &gr)) {       // cells covered at t^{n+1}
+        fill(gs);
+        gr = lsqGradients(gs, M.g1, limited);
     }
-    const std::vector<Cons> dU1 = moving::rate(gs, M, M.g1, true, limited, p1);
+    const std::vector<Cons> dU1 =
+        moving::rate(gs, M, M.g1, &gr, all, nullptr, nullptr, p1);
     for (std::size_t k = 0; k < dU.size(); ++k)
         dU[k] = Real(0.5) * (dU[k] + dU1[k]);
     moving::update(g, g, M, dU, dt);

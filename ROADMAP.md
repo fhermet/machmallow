@@ -756,6 +756,41 @@ normal velocity, slip). First brick laid:
   and the redistribution is 1st order, as in the static scheme. Not yet: AMR
   (4), GPU (5), `.ini` grammar (6).
 
+  **Increment 4 done** (`feature/cutcell-moving-amr`, gate `cutcell_moving_amr`,
+  CI CPU): the moving scheme inside `AmrML` (CPU reference). New hook
+  `AmrML::bodiesAt(t)` (body polygons at time t; replaces `momentFn`); every
+  level rebuilds its `MovingGeometry` over each of its own (sub)steps, all
+  levels receiving the same end polygon for a given time. The update is split
+  into `moving::conservative` / `hybrid` / `apply` with an ownership mask so a
+  level runs it as a composite: Dᶜ and gradient ghosts filled from siblings,
+  the redistributed part of D and the content of freshly covered cells
+  scattered into the sibling that owns the cell, nothing sent to coarse-fine or
+  physical ghosts. Flux registers hold the extensive fluxes (stage average at
+  2nd order), so reflux and the κ-weighted restriction are reused unchanged,
+  with the geometry at the end of the step. The EB band is tagged where the
+  boundary is now AND where it will be at the next regrid (look-ahead
+  `regridEvery·dt`), so the body never reaches a coarse-fine seam. Gates: one
+  level vs the single-grid solver **9.5e-7**; free stream on 3 subcycled
+  levels, body crossing seams, regrid every 2 steps **2.0e-6**; closed box,
+  3 levels, flow tagging (40–250 finest patches): mass drift **1.3e-8** over
+  108 steps; entropy blob, base 32 + 1 level: L1(ρ) **2.69e-4** = uniform 64
+  (2.69e-4) with 2432 cells instead of 4096 (uniform 32: 7.9e-4); shock piston,
+  base 200 + 1 level: L1(ρ) **2.74e-3** = uniform 400, plateaus at **4e-5** of
+  the jump. Not supported in this path: viscous wall (7), species, WENO, a body
+  crossing a periodic seam.
+
+  **Found on the way — open bug in the legacy subcycled paths.** With
+  `subcycle` + `reflux`, the fine ghosts of the 2nd substep are time-interpolated
+  towards a coarse state from which `refluxBackOut_` has already removed the
+  coarse flux (and to which the first fine flux was added): a UNIFORM flow is
+  not preserved (plain `AmrML`, no body: 2–4% on ρ after 3 steps; 0 without
+  subcycling or without reflux). This is the upstream "precursor" seen on the
+  train case with `tag_threshold = 0.02`. The moving path interpolates towards
+  a copy taken before the back-out (`Patch::nw`, `baseNew_`) and is clean; the
+  legacy paths are left untouched here because the CPU/GPU lock-step gates pin
+  them bit for bit — to be fixed in `Amr2`/`AmrML` and their GPU mirrors
+  together, with a uniform-flow gate, in a dedicated change.
+
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their

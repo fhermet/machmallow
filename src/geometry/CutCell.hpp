@@ -532,6 +532,11 @@ inline Polygon translated(const Polygon& p, double sx, double sy) {
 struct Body {
     Polygon poly;
     double dx = 0, dy = 0;
+    // Optional: the polygon at t^{n+1}, vertex for vertex. When several grids
+    // must agree bit for bit on the end-of-step geometry (AMR levels reaching
+    // the same time by different step sequences), pass the SAME polygon to
+    // all of them instead of letting each one translate its own.
+    Polygon end = {};
 };
 
 // Time-averaged fluid fraction of the face on the line coord[axis] = c,
@@ -571,6 +576,19 @@ struct MovingGeometry {
     std::vector<Real> wx, wy;   // wall velocity seen by each cell
 };
 
+// Static moments of a union of polygons (the same expression buildMoving uses
+// for g0 / g1, so both agree bit for bit for the same vertices).
+inline Geometry buildPolygons(const Grid& g, const std::vector<Polygon>& polys,
+                              const Lattice& base) {
+    const double dxg = double(g.dx), dyg = double(g.dy);
+    return build(g, [&](double x0, double x1, double y0, double y1) {
+        CellMoments m;
+        for (const Polygon& P : polys)
+            m = unionMoments(m, polygonMoments(P, x0, x1, y0, y1), dxg, dyg);
+        return m;
+    }, base);
+}
+
 inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies,
                                   double dt, const Lattice& base) {
     MovingGeometry M;
@@ -581,7 +599,7 @@ inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies
     for (std::size_t k = 0; k < nb; ++k) {
         const Body& b = bodies[k];
         half[k] = translated(b.poly, 0.5 * b.dx, 0.5 * b.dy);
-        end[k] = translated(b.poly, b.dx, b.dy);
+        end[k] = b.end.empty() ? translated(b.poly, b.dx, b.dy) : b.end;
         Box bb{1e300, -1e300, 1e300, -1e300};
         for (const Polygon* P : {&b.poly, static_cast<const Polygon*>(&end[k])})
             for (const auto& v : *P) {
