@@ -994,6 +994,28 @@ normal velocity, slip). First brick laid:
   interior, where only the cells near the moving edges change. Throughput
   work stopped here.
 
+  **`polygon` solid regions** (`feature/polygon-region`; gates `casedef_test`
+  CI CPU, `cutcell_moving_case` CI GPU; case `cases/ogive_cutcell.ini`). A
+  body is given by its outline, `region.N = polygon x1 y1 ... xn yn` (≥ 3
+  vertices in order, either orientation, concave allowed), instead of an
+  assembly of touching rects and triangles. Only the grammar was missing: the
+  geometry layer already cut arbitrary polygons, static and moving. Staircase
+  and cut-cell paths, static and moving (`velocity.N`). Rejected at parse
+  time: fewer than 3 vertices, odd number of coordinates, repeated vertex,
+  zero area, an edge folding back, edges crossing or touching.
+  Gates: area of a concave arrow 8.7e-9 from the exact one, CW == CCW bit for
+  bit, `inside()` consistent with the moments, same volumes as the rect +
+  triangle assembly it replaces (6e-8), malformed inputs rejected; a concave
+  polygon carried by a uniform flow on 3 subcycled levels leaves it uniform
+  (2.1e-6, the level of the existing free-stream gate).
+  **Found on the way, not fixed:** where two touching pieces end on the same
+  cell face (ramp + box of the train, at the top of their junction), the
+  static assembly (`CaseDef::cutCellMoments`, `unionMoments`) counts the
+  solid part of that face twice: aperture 0.6 instead of 0.8 in the gate's
+  cell. One cell face per such junction, static cut-cell path; the single
+  polygon is exact there. Fixing the assembly changes the results of
+  `train_tunnel_cutcell.ini`; rewriting such bodies as one polygon avoids it.
+
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their

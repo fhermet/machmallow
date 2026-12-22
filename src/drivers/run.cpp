@@ -395,7 +395,9 @@ int list() {
         "  top level  solid_method = staircase (default) | cutcell\n"
         "             (cutcell: exact embedded boundary, 2nd order + no-slip,\n"
         "              viscous-capable, AMR at any depth on cpu + hybrid,\n"
-        "              [solid] = circle|halfplane|rect|triangle regions,\n"
+        "              [solid] = circle|halfplane|rect|triangle|polygon\n"
+        "              regions (polygon x1 y1 ... xn yn: vertices in order,\n"
+        "              concave allowed, edges must not cross),\n"
         "              touching allowed, no overlap)\n"
         "  [bc]       x|y = periodic\n"
         "             left|right|bottom|top = transmissive | reflective\n"
@@ -484,7 +486,7 @@ int main(int argc, char** argv) {
         // (aperture-weighted fluxes + FRD) instead of the staircase mask, 2nd
         // order (LSQ + RK2), viscous-capable, threaded through the AMR at any
         // depth on CPU (Amr2/AmrML) and GPU (AmrGpuCut/AmrGpuMLCut). The
-        // [solid] regions (circle, half-plane, rect, triangle; they may touch
+        // [solid] regions (circle, half-plane, rect, triangle, polygon; they may touch
         // but not overlap) are combined into one exact geometry.
         const bool cutCell =
             cfg.getString("solid_method", "staircase") == "cutcell";
@@ -492,7 +494,7 @@ int main(int argc, char** argv) {
             if (!cd.cutCellSupported())
                 throw std::runtime_error(
                     "cutcell: needs [solid] regions made of circle, "
-                    "halfplane, rect or triangle only");
+                    "halfplane, rect, triangle or polygon only");
             acfg.cutCell = true;
             acfg.cutCellO2 = true;
         }
@@ -505,8 +507,8 @@ int main(int argc, char** argv) {
                     "solid velocity.N needs solid_method = cutcell");
             if (!cd.movingSupported())
                 throw std::runtime_error(
-                    "moving solids: every [solid] region must be a rect or "
-                    "a triangle");
+                    "moving solids: every [solid] region must be a rect, a "
+                    "triangle or a polygon");
             if (acfg.species || acfg.weno)
                 throw std::runtime_error(
                     "moving solids: single gas, scheme = muscl only");

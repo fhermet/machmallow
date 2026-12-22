@@ -34,6 +34,7 @@
 #include "geometry/CutCell.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -231,7 +232,8 @@ public:
     bool hasSolids() const { return !solids_.empty(); }
 
     // Cut-cell path: every [solid] region must have exact moments — circle,
-    // half-plane, rect and triangle (the last two as polygons). Returns false
+    // half-plane, rect, triangle and polygon (the last three as polygons).
+    // Returns false
     // otherwise (no solid, or a band / sinex region) — cut cells unavailable.
     bool cutCellSupported() const {
         if (solids_.empty()) return false;
@@ -239,7 +241,8 @@ public:
             if (r.shape != Region::Shape::Circle &&
                 r.shape != Region::Shape::HalfPlane &&
                 r.shape != Region::Shape::Rect &&
-                r.shape != Region::Shape::Triangle)
+                r.shape != Region::Shape::Triangle &&
+                r.shape != Region::Shape::Polygon)
                 return false;
         return true;
     }
@@ -251,12 +254,13 @@ public:
         return false;
     }
     // The moving path handles polygons only: every region (moving or not)
-    // must be a rect or a triangle.
+    // must be a rect, a triangle or a polygon.
     bool movingSupported() const {
         if (solids_.empty()) return false;
         for (const Region& r : solids_)
             if (r.shape != Region::Shape::Rect &&
-                r.shape != Region::Shape::Triangle)
+                r.shape != Region::Shape::Triangle &&
+                r.shape != Region::Shape::Polygon)
                 return false;
         return true;
     }
@@ -285,12 +289,7 @@ public:
         for (const Region& r : solids_) {
             const double s = travel(t, double(r.ramp));
             const double ox = double(r.vel[0]) * s, oy = double(r.vel[1]) * s;
-            cutcell::Polygon P;
-            if (r.shape == Region::Shape::Rect)
-                P = {{r.p[0], r.p[2]}, {r.p[1], r.p[2]}, {r.p[1], r.p[3]},
-                     {r.p[0], r.p[3]}};
-            else
-                P = {{r.p[0], r.p[1]}, {r.p[2], r.p[3]}, {r.p[4], r.p[5]}};
+            cutcell::Polygon P = r.polygon();
             for (auto& v : P) { v[0] += ox; v[1] += oy; }
             out.push_back(std::move(P));
         }
@@ -314,17 +313,9 @@ public:
                                               y0, y1);
                 break;
             case Region::Shape::Rect:
-                b = cutcell::polygonMoments({{r.p[0], r.p[2]},
-                                             {r.p[1], r.p[2]},
-                                             {r.p[1], r.p[3]},
-                                             {r.p[0], r.p[3]}},
-                                            x0, x1, y0, y1);
-                break;
             case Region::Shape::Triangle:
-                b = cutcell::polygonMoments({{r.p[0], r.p[1]},
-                                             {r.p[2], r.p[3]},
-                                             {r.p[4], r.p[5]}},
-                                            x0, x1, y0, y1);
+            case Region::Shape::Polygon:
+                b = cutcell::polygonMoments(r.polygon(), x0, x1, y0, y1);
                 break;
             default: break;
             }
@@ -438,17 +429,40 @@ private:
 
     struct Region {
         enum class Shape {
-            HalfPlane, BandX, BandY, Rect, Circle, SineX, Triangle
+            HalfPlane, BandX, BandY, Rect, Circle, SineX, Triangle, Polygon
         } shape;
         Real p[6] = {0, 0, 0, 0, 0, 0};
+        cutcell::Polygon poly;    // Shape::Polygon: its vertices, in order
         Real speed = 0, norm = 1; // half-plane front motion
         Real vel[2] = {0, 0};     // [solid] prescribed translation velocity
         Real ramp = 0;            // [solid] smooth-start duration (0 = none)
         Prim st{};
         Real Y = 0; // mass fraction of gas 2 (two-gas cases)
 
+        // The region as a polygon (rect, triangle, polygon only).
+        cutcell::Polygon polygon() const {
+            if (shape == Shape::Rect)
+                return {{p[0], p[2]}, {p[1], p[2]}, {p[1], p[3]}, {p[0], p[3]}};
+            if (shape == Shape::Triangle)
+                return {{p[0], p[1]}, {p[2], p[3]}, {p[4], p[5]}};
+            return poly;
+        }
+
         bool inside(Real x, Real y, double t) const {
             switch (shape) {
+            case Shape::Polygon: { // crossing number (any orientation)
+                bool in = false;
+                const std::size_t n = poly.size();
+                for (std::size_t i = 0, j = n - 1; i < n; j = i++) {
+                    const double xi = poly[i][0], yi = poly[i][1];
+                    const double xj = poly[j][0], yj = poly[j][1];
+                    if ((yi > double(y)) != (yj > double(y)) &&
+                        double(x) <
+                            xi + (xj - xi) * (double(y) - yi) / (yj - yi))
+                        in = !in;
+                }
+                return in;
+            }
             case Shape::HalfPlane:
                 return p[0] * x + p[1] * y <
                        p[2] + speed * norm * Real(t);
@@ -669,7 +683,8 @@ private:
 
     // Solid region: the IC shape grammar without a state or motion —
     // "rect x0 x1 y0 y1 | circle cx cy r | halfplane a b c | band x|y lo hi
-    //  | sinex x0 amp lambda". Reuses Region::inside (speed stays 0).
+    //  | sinex x0 amp lambda | triangle x1 y1 x2 y2 x3 y3 | polygon x1 y1 ...
+    //  xn yn". Reuses Region::inside (speed stays 0).
     Region parseSolidRegion_(const std::string& spec) const {
         const auto toks = tokens_(spec);
         const std::size_t n = toks.size();
@@ -712,11 +727,82 @@ private:
             need(7, "triangle");
             r.shape = Region::Shape::Triangle;
             for (int k = 0; k < 6; ++k) r.p[k] = num_(toks[1 + k]);
+        } else if (toks[0] == "polygon") {
+            // polygon x1 y1 x2 y2 ... xn yn: the vertices in order around
+            // the body (either way), not closed; it may be concave but its
+            // edges must not cross.
+            if (n < 7 || n % 2 == 0)
+                throw std::runtime_error(
+                    "malformed solid polygon region (expected: polygon x1 "
+                    "y1 x2 y2 x3 y3 ..., at least 3 vertices): " + spec);
+            r.shape = Region::Shape::Polygon;
+            for (std::size_t k = 1; k + 1 < n; k += 2)
+                r.poly.push_back({double(num_(toks[k])),
+                                  double(num_(toks[k + 1]))});
+            checkPolygon_(r.poly, spec);
         } else {
             throw std::runtime_error("unknown solid region shape: " +
                                      toks[0]);
         }
         return r;
+    }
+
+    // A polygon the cut cells can take: no repeated vertex, a non-zero area,
+    // no two edges crossing or touching (other than neighbours at their
+    // common vertex).
+    static void checkPolygon_(const cutcell::Polygon& P,
+                              const std::string& spec) {
+        const std::size_t n = P.size();
+        const auto bad = [&](const char* why) {
+            throw std::runtime_error(std::string("solid polygon: ") + why +
+                                     ": " + spec);
+        };
+        double area = 0, size = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& a = P[i];
+            const auto& b = P[(i + 1) % n];
+            if (a[0] == b[0] && a[1] == b[1]) bad("repeated vertex");
+            area += a[0] * b[1] - b[0] * a[1];
+            size = std::max(size, std::hypot(b[0] - a[0], b[1] - a[1]));
+        }
+        if (std::fabs(area) <= 1e-12 * size * size) bad("zero area");
+        const auto orient = [](const std::array<double, 2>& a,
+                               const std::array<double, 2>& b,
+                               const std::array<double, 2>& c) {
+            const double v =
+                (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            return v > 0 ? 1 : v < 0 ? -1 : 0;
+        };
+        const auto onSeg = [](const std::array<double, 2>& a,
+                              const std::array<double, 2>& b,
+                              const std::array<double, 2>& c) {
+            return c[0] >= std::min(a[0], b[0]) &&
+                   c[0] <= std::max(a[0], b[0]) &&
+                   c[1] >= std::min(a[1], b[1]) && c[1] <= std::max(a[1], b[1]);
+        };
+        for (std::size_t i = 0; i < n; ++i)
+            for (std::size_t j = i + 1; j < n; ++j) {
+                const bool neighbours = j == i + 1 || (i == 0 && j == n - 1);
+                const auto &a = P[i], &b = P[(i + 1) % n];
+                const auto &c = P[j], &d = P[(j + 1) % n];
+                const int o1 = orient(a, b, c), o2 = orient(a, b, d);
+                const int o3 = orient(c, d, a), o4 = orient(c, d, b);
+                if (neighbours) { // share one vertex: must not fold back
+                    const auto& far1 = j == i + 1 ? a : b;
+                    const auto& far2 = j == i + 1 ? d : c;
+                    const auto& mid = j == i + 1 ? b : a;
+                    if (orient(far1, mid, far2) == 0 &&
+                        (far1[0] - mid[0]) * (far2[0] - mid[0]) +
+                                (far1[1] - mid[1]) * (far2[1] - mid[1]) > 0)
+                        bad("an edge folds back on the previous one");
+                    continue;
+                }
+                const bool cross =
+                    (o1 != o2 && o3 != o4) ||
+                    (o1 == 0 && onSeg(a, b, c)) || (o2 == 0 && onSeg(a, b, d)) ||
+                    (o3 == 0 && onSeg(c, d, a)) || (o4 == 0 && onSeg(c, d, b));
+                if (cross) bad("edges cross or touch");
+            }
     }
 
     static Perturb parsePerturb_(const std::string& spec) {
