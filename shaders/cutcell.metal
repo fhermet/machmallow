@@ -841,6 +841,30 @@ kernel void mv_copy(device float4* f [[buffer(0)]],
     f[map[2 * g]] = f[map[2 * g + 1]];
 }
 
+// State ghosts on the GPU (between the two stages of a step).
+// mv_put: f[idx[g]] = val[g] — the coarse-fine ghosts, prolonged by the CPU
+// before the step (they only depend on the parent level).
+kernel void mv_put(device float4* f [[buffer(0)]],
+                   device const uint* idx [[buffer(1)]],
+                   device const float4* val [[buffer(2)]],
+                   uint g [[thread_position_in_grid]]) {
+    f[idx[g]] = val[g];
+}
+// mv_copy_s: f[dst] = +-f[src] per component (bit c of `sgn` flips component
+// c) — the physical boundary conditions that copy cells (transmissive,
+// reflective, periodic), as triples (dst, src, sgn).
+kernel void mv_copy_s(device float4* f [[buffer(0)]],
+                      device const uint* map [[buffer(1)]],
+                      uint g [[thread_position_in_grid]]) {
+    float4 v = f[map[3 * g + 1]];
+    const uint s = map[3 * g + 2];
+    if (s & 1u) v.x = -v.x;
+    if (s & 2u) v.y = -v.y;
+    if (s & 4u) v.z = -v.z;
+    if (s & 8u) v.w = -v.w;
+    f[map[3 * g]] = v;
+}
+
 kernel void mv_grad_pool(device const float4* q [[buffer(0)]],
                          device const float* M [[buffer(1)]],
                          device float4* Gdx [[buffer(2)]],

@@ -46,6 +46,11 @@ public:
         int i0 = 0, i1 = -1, j0 = 0, j1 = -1; // empty: at rest everywhere
         bool empty() const { return i0 > i1 || j0 > j1; }
     };
+    // A state ghost whose value the CPU prepares before the step (it does not
+    // depend on the stage-1 result): prolonged from the parent level, or set
+    // by a physical condition that ignores the grid content (inflow,
+    // analytic). `patch` indexes the level's patches (base grid: unused).
+    struct MvStageCell { int patch, i, j; bool phys; };
     struct Patch {
         int bi, bj;    // block coords (in level l-1 cells / blockC)
         int ci0, cj0;  // block origin in level-(l-1) cells
@@ -63,11 +68,22 @@ public:
         std::vector<int> freeSlots;
         std::unique_ptr<CutCell2DGpu> pool;
         bool mvMaps = false; // GPU ghost-exchange maps up to date
+        bool mvGhostGpu = false; // state ghosts filled on the GPU
+        std::vector<MvStageCell> mvStageCells; // cf. stageGhosts_
     };
 
     std::function<void(GridRef&, double)> fillPhysicalGhosts;
     std::function<void(GridRef&, double, unsigned)> fillPatchPhysical;
     std::function<CellMoments(double, double, double, double)> momentFn;
+    // Promise of the caller about the two callbacks above: each ghost cell
+    // they write is either the copy of a cell of the same grid, up to the
+    // sign of each component, WHATEVER THE STATE (transmissive, reflective,
+    // no-slip, periodic), or a value that does not depend on the grid
+    // content (inflow, analytic). The moving path then fills the ghosts
+    // between its two stages on the GPU, from maps derived by probing the
+    // callbacks. Leave false for anything else (back pressure, reservoir,
+    // hydrostatic wall: they branch on the state, a probe cannot tell).
+    bool ghostsCopyOrData = false;
 
     // Moving cut cells (prescribed rigid translation): the body polygons at
     // time t, same order and vertex for vertex. Replaces momentFn; GPU mirror
@@ -315,9 +331,16 @@ public:
     // GPU synchronisations they took (1 per stage, plus one where cells are
     // uncovered / covered), units (base grid, patches) advanced and how many
     // of them needed no geometry at all (no body within reach).
+    // gpuFills / cpuFills: ghost fills between the two stages of a 2nd-order
+    // level step, done on the GPU / left to the CPU (a physical condition
+    // the GPU cannot reproduce, or mvCpuGhosts).
     struct MovingStats {
         std::size_t stages = 0, syncs = 0, units = 0, skipped = 0;
+        std::size_t gpuFills = 0, cpuFills = 0;
     };
+    // Force the CPU fill of the state ghosts between the stages (reference
+    // for the gate: the GPU fill must give the same bits).
+    bool mvCpuGhosts = false;
     MovingStats movingStats() const {
         MovingStats s = mvStats_;
         s.syncs = coarse_.mvSyncs();
@@ -490,7 +513,15 @@ private:
             if (u.skip) ++mvStats_.skipped;
         }
         mvStats_.stages += o2 ? 2 : 1;
-        ensureMvMaps_(l);
+        ensureMvMaps_(l, t);
+        // 2nd order: the ghosts of the predictor are filled on the GPU, so
+        // both stages go in one command buffer (CPU fallback: a physical
+        // condition that is neither a copy nor independent of the content)
+        const bool gpuGhosts =
+            o2 && !mvCpuGhosts &&
+            (l ? lvls_[l - 1].mvGhostGpu : baseMvGhostGpu_);
+        if (gpuGhosts) stageGhosts_(l, t1, thBase + thSpan);
+        if (o2) ++(gpuGhosts ? mvStats_.gpuFills : mvStats_.cpuFills);
         dev->mvBatch(true);
         const auto gradients = [&](int stage) {
             if (!o2) return; // gradient buffers stay zero: 1st order
@@ -526,11 +557,12 @@ private:
         const auto composite = [&](bool second) {
             if (second) dev->mvRestoreRefGpu(act);
             dev->mvDcPhase(dt, second, act); // + D^c ghost exchange (GPU)
-            const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
-            for (Unit& u : us)
-                std::memset(dev->mvExtra(u.slot), 0, n * sizeof(Cons));
             if (needHand) { // freshly covered cells: hand M1 over (CPU)
-                dev->mvFlush();
+                dev->mvFlush(); // (also: the update before read `extra`)
+                const std::size_t n =
+                    std::size_t(us[0].g.totx()) * us[0].g.toty();
+                for (Unit& u : us)
+                    std::memset(dev->mvExtra(u.slot), 0, n * sizeof(Cons));
                 for (Unit& u : us) {
                     if (u.skip) continue;
                     const GridRef& g = u.g;
@@ -573,36 +605,39 @@ private:
                 if (l == 0 && cfg_.periodicX) baseFoldX_(dev->mvExtra(-1));
             }
             dev->mvUpdatePhase(dt, act);
-            dev->mvFlush();
         };
+        if (!needHand) { // `extra` stays zero for the whole step
+            const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
+            for (Unit& u : us)
+                std::memset(dev->mvExtra(u.slot), 0, n * sizeof(Cons));
+        }
 
         prepare(0, t, thBase); // caller filled the ghosts
         if (o2) {
             const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
-            std::vector<std::vector<Cons>> F1x(us.size()), F1y(us.size());
             for (const Unit& u : us)
                 dev->mvSaveRef(u.slot); // U^n (extended, with ghosts)
             dev->mvRatePhase(0, false, act);
             composite(false); // predictor U*
-            {
-                for (std::size_t k = 0; k < us.size(); ++k) {
-                    const int s = us[k].slot;
-                    F1x[k].assign(dev->mvFx(s), dev->mvFx(s) + n);
-                    F1y[k].assign(dev->mvFy(s), dev->mvFy(s) + n);
-                }
+            dev->mvSaveFluxGpu(act); // stage-1 fluxes, for the registers
+            if (gpuGhosts) {
+                dev->mvGhostPhase(act);
+            } else {
+                dev->mvFlush();
+                refill(t1, thBase + thSpan);
             }
-            refill(t1, thBase + thSpan);
             prepare(1, t1, thBase + thSpan);
             dev->mvRatePhase(1, true, act);
             composite(true); // U^n + dt D(average rate)
-            for (std::size_t k = 0; k < us.size(); ++k) {
-                const int s = us[k].slot;
-                avgInPlace_(dev->mvFx(s), F1x[k].data(), n);
-                avgInPlace_(dev->mvFy(s), F1y[k].data(), n);
+            dev->mvFlush();
+            for (const Unit& u : us) {
+                avgInPlace_(dev->mvFx(u.slot), dev->mvF1x(u.slot), n);
+                avgInPlace_(dev->mvFy(u.slot), dev->mvF1y(u.slot), n);
             }
         } else {
             dev->mvRatePhase(0, false, act);
             composite(false);
+            dev->mvFlush();
         }
         dev->mvBatch(false);
         for (Unit& u : us)
@@ -615,13 +650,49 @@ private:
     // cell); after D^c, the sibling-owned ghosts (base grid: periodic
     // columns). Ghosts outside the maps are zeroed once and never written.
     // Rebuilt when the hierarchy changes.
-    void ensureMvMaps_(int l) {
+    //
+    // State ghosts (between the two stages of a 2nd-order step), in the order
+    // of the CPU fill: sibling-owned ghosts (copy), coarse-fine ghosts
+    // (prolonged from the parent: prepared by stageGhosts_ before the step),
+    // then the physical conditions. Those are opaque callbacks: they are
+    // PROBED (probeGhosts_) and sorted into copies of a cell, with signs
+    // (transmissive, reflective, no-slip, periodic), values that ignore the
+    // grid content (inflow, analytic: prepared by stageGhosts_ too), and the
+    // rest (back pressure, reservoir, hydrostatic wall) — with any of those
+    // the level keeps the CPU fill. Probing alone cannot prove a condition is
+    // a copy for every state: the caller vouches for it (ghostsCopyOrData).
+    void ensureMvMaps_(int l, double t) {
         bool& ok = l ? lvls_[l - 1].mvMaps : baseMvMaps_;
         if (ok) return;
         ok = true;
-        std::vector<std::uint32_t> gm, dm;
+        std::vector<std::uint32_t> gm, dm, sm, pm, im;
+        std::vector<std::uint8_t> kind;
+        std::vector<std::uint32_t> src, sgn;
         if (l == 0) {
             const std::size_t n = coarseN_();
+            baseMvStageCells_.clear();
+            baseMvGhostGpu_ =
+                ghostsCopyOrData &&
+                probeGhosts_(
+                    coarseRef(),
+                    [&](GridRef& g) { fillPhysicalGhosts(g, t); }, kind, src,
+                    sgn);
+            if (baseMvGhostGpu_)
+                for (int j = 0; j < ny_ + 2 * NG; ++j)
+                    for (int i = 0; i < ctxs_; ++i) {
+                        const std::size_t c = cidx_(i, j);
+                        if (kind[c] == 1) {
+                            pm.push_back(std::uint32_t(c));
+                            pm.push_back(src[c]);
+                            pm.push_back(sgn[c]);
+                        } else if (kind[c] == 2) {
+                            im.push_back(std::uint32_t(c));
+                            baseMvStageCells_.push_back({0, i, j, true});
+                        }
+                    }
+            coarse_.mvSetMap(2, sm);
+            coarse_.mvSetMap(3, pm);
+            coarse_.mvSetMap(4, im);
             if (cfg_.mu > 0) {
                 for (int j = 0; j < ny_ + 2 * NG; ++j)
                     for (int i = 0; i < ctxs_; ++i) {
@@ -652,7 +723,17 @@ private:
         }
         Level& L = lvls_[l - 1];
         const std::size_t n = poolN_();
-        for (const Patch& p : L.patches) {
+        L.mvStageCells.clear();
+        L.mvGhostGpu = ghostsCopyOrData;
+        for (std::size_t pi = 0; pi < L.patches.size(); ++pi) {
+            const Patch& p = L.patches[pi];
+            const unsigned sides =
+                fillPatchPhysical ? domainSides_(l, p) : 0u;
+            if (sides && L.mvGhostGpu)
+                L.mvGhostGpu = probeGhosts_(
+                    patchRef(l, p),
+                    [&](GridRef& g) { fillPatchPhysical(g, t, sides); }, kind,
+                    src, sgn);
             Cons* gx = L.pool->mvGdx(p.slot);
             Cons* gy = L.pool->mvGdy(p.slot);
             Cons* dc = L.pool->mvDc(p.slot);
@@ -665,7 +746,22 @@ private:
                     gx[pidx_(i, j)] = gy[pidx_(i, j)] = dc[pidx_(i, j)] =
                         Cons{0, 0, 0, 0};
                     int si, sj;
-                    if (const Patch* q = siblingCell_(l, p, i, j, si, sj)) {
+                    const Patch* q = siblingCell_(l, p, i, j, si, sj);
+                    const std::uint8_t kd =
+                        sides && L.mvGhostGpu ? kind[pidx_(i, j)] : 0;
+                    if (kd == 1) { // physical condition: copy with signs
+                        pm.push_back(dst);
+                        pm.push_back(base + src[pidx_(i, j)]);
+                        pm.push_back(sgn[pidx_(i, j)]);
+                    } else if (kd == 2 || !q) { // prepared by the CPU
+                        im.push_back(dst);
+                        L.mvStageCells.push_back({int(pi), i, j, kd == 2});
+                    } else {
+                        sm.push_back(dst);
+                        sm.push_back(
+                            std::uint32_t(q->slot * n + pidx_(si, sj)));
+                    }
+                    if (q) {
                         const std::uint32_t src =
                             std::uint32_t(q->slot * n + pidx_(si, sj));
                         gm.push_back(dst); gm.push_back(src);
@@ -680,6 +776,106 @@ private:
         }
         L.pool->mvSetMap(0, gm);
         L.pool->mvSetMap(1, dm);
+        if (!L.mvGhostGpu) { sm.clear(); pm.clear(); im.clear(); }
+        L.pool->mvSetMap(2, sm);
+        L.pool->mvSetMap(3, pm);
+        L.pool->mvSetMap(4, im);
+    }
+
+    // What does a ghost-filling callback do to each cell of grid `g`? Run on
+    // two grids of distinct tags: kind 0 = untouched, 1 = copy of cell `src`
+    // with component signs `sgn` (bit c flips component c; chains of copies
+    // resolve to the cell that is not written), 2 = a value independent of
+    // the grid content. False if a cell is anything else.
+    template <class Bc>
+    bool probeGhosts_(GridRef g, Bc&& bc, std::vector<std::uint8_t>& kind,
+                      std::vector<std::uint32_t>& src,
+                      std::vector<std::uint32_t>& sgn) const {
+        const std::size_t n = std::size_t(g.totx()) * g.toty();
+        if (4 * (n + 1) + 3 >= (std::size_t(1) << 24)) return false; // fp32
+        const auto tagA = [](std::size_t c, int) { return Real(c + 1); };
+        const auto tagB = [](std::size_t c, int k) {
+            return Real(4 * (c + 1) + std::size_t(k));
+        };
+        std::vector<Cons> A(n), B(n);
+        for (std::size_t c = 0; c < n; ++c) {
+            A[c] = Cons{tagA(c, 0), tagA(c, 1), tagA(c, 2), tagA(c, 3)};
+            B[c] = Cons{tagB(c, 0), tagB(c, 1), tagB(c, 2), tagB(c, 3)};
+        }
+        g.q = A.data(); bc(g);
+        g.q = B.data(); bc(g);
+        kind.assign(n, 0); src.assign(n, 0); sgn.assign(n, 0);
+        for (std::size_t c = 0; c < n; ++c) {
+            const Real a[4] = {A[c].rho, A[c].mx, A[c].my, A[c].E};
+            const Real b[4] = {B[c].rho, B[c].mx, B[c].my, B[c].E};
+            bool same = true, equal = true;
+            for (int k = 0; k < 4; ++k) {
+                same = same && a[k] == tagA(c, k) && b[k] == tagB(c, k);
+                equal = equal && std::memcmp(&a[k], &b[k], sizeof(Real)) == 0;
+            }
+            if (same) continue;
+            const double id = std::fabs(double(a[0])) - 1;
+            bool copy = id >= 0 && id < double(n) && id == std::floor(id);
+            std::uint32_t sg = 0;
+            for (int k = 0; copy && k < 4; ++k) {
+                const std::size_t s = std::size_t(id);
+                copy = std::fabs(a[k]) == tagA(s, k) &&
+                       std::fabs(b[k]) == tagB(s, k) &&
+                       std::signbit(a[k]) == std::signbit(b[k]);
+                if (std::signbit(a[k])) sg |= 1u << k;
+            }
+            if (copy) {
+                kind[c] = 1; src[c] = std::uint32_t(id); sgn[c] = sg;
+            } else if (equal) {
+                kind[c] = 2;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Values of the ghosts the GPU cannot derive from the stage-1 state, for
+    // the fill between the two stages (time t1, parent interpolated at
+    // `theta`): written in the order of the level's map 4.
+    void stageGhosts_(int l, double t1, Real theta) {
+        if (l == 0) {
+            if (baseMvStageCells_.empty()) return;
+            GridRef s = coarseRef();
+            mvScratch_.assign(coarseN_(), Cons{1, 0, 0, Real(2.5)});
+            s.q = mvScratch_.data();
+            fillPhysicalGhosts(s, t1);
+            Cons* out = coarse_.mvStage();
+            for (std::size_t k = 0; k < baseMvStageCells_.size(); ++k)
+                out[k] = s.at(baseMvStageCells_[k].i, baseMvStageCells_[k].j);
+            return;
+        }
+        Level& L = lvls_[l - 1];
+        Cons* out = L.pool->mvStage();
+        int scratchOf = -1;
+        for (std::size_t k = 0; k < L.mvStageCells.size(); ++k) {
+            const MvStageCell& c = L.mvStageCells[k];
+            const Patch& p = L.patches[std::size_t(c.patch)];
+            if (c.phys) {
+                GridRef s = patchRef(l, p);
+                if (scratchOf != c.patch) {
+                    mvScratch_.assign(poolN_(), Cons{1, 0, 0, Real(2.5)});
+                    s.q = mvScratch_.data();
+                    fillPatchPhysical(s, t1, domainSides_(l, p));
+                    scratchOf = c.patch;
+                }
+                out[k] = mvScratch_[pidx_(c.i, c.j)];
+                continue;
+            }
+            const Patch* home =
+                l >= 2 ? ownerAt_(l - 1, p.ci0, p.cj0) : nullptr;
+            const int gfi = 2 * p.ci0 + (c.i - NG);
+            const int gfj = 2 * p.cj0 + (c.j - NG);
+            const int cg = (gfi >= 0) ? gfi / 2 : (gfi - 1) / 2;
+            const int cgj = (gfj >= 0) ? gfj / 2 : (gfj - 1) / 2;
+            out[k] = prolong_(l, home, cg, cgj, gfi - 2 * cg, gfj - 2 * cgj,
+                              theta);
+        }
     }
 
     // Tagging band of a moving body: where the boundary is, and where it will
@@ -1489,7 +1685,9 @@ private:
     cutcell::Geometry baseGeo_;
     std::vector<Cons> baseOld_, baseNew_;
     std::vector<int> stepCounts_ = std::vector<int>(16, 0);
-    bool baseMvMaps_ = false;
+    bool baseMvMaps_ = false, baseMvGhostGpu_ = false;
+    std::vector<MvStageCell> baseMvStageCells_;
+    std::vector<Cons> mvScratch_;
     MovingStats mvStats_;
     MvWin baseMvWin_;          // cf. Patch::mvWin, for the base grid
     bool o2Ready_ = false; // O2 pipelines/buffers enabled

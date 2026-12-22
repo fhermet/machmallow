@@ -584,9 +584,21 @@ public:
     // (dst, src) cell pairs copied on the GPU right after the gradients
     // (which = 0) / after D^c (which = 1); absolute indices in the buffers of
     // this device (slot * cells-per-slot + cell for a pool).
+    // which = 2: state ghosts owned by a sibling; which = 3: TRIPLES (dst,
+    // src, sign bits) of the copy-type physical boundary conditions; which =
+    // 4: plain list of the coarse-fine ghost cells, whose values the caller
+    // writes in mvStage() before each step. 2-4 are used by mvGhostPhase.
     void mvSetMap(int which, const std::vector<std::uint32_t>& pairs) {
         Map& m = map_[which];
-        m.n = pairs.size() / 2;
+        m.n = pairs.size() / (which == 3 ? 3 : which == 4 ? 1 : 2);
+        if (which == 4 && m.n > 0) {
+            const std::size_t vb = m.n * sizeof(Cons);
+            if (!stage_ || stage_->length() < vb) {
+                if (stage_) stage_->release();
+                stage_ = ctx_.device()->newBuffer(
+                    vb, MTL::ResourceStorageModeShared);
+            }
+        }
         if (pairs.empty()) return;
         const std::size_t bytes = pairs.size() * sizeof(std::uint32_t);
         if (!m.buf || m.buf->length() < bytes) {
@@ -596,6 +608,59 @@ public:
         }
         std::memcpy(m.buf->contents(), pairs.data(), bytes);
     }
+    Cons* mvStage() {
+        return stage_ ? static_cast<Cons*>(stage_->contents()) : nullptr;
+    }
+    // State ghosts between two stages, in the order of the CPU fill:
+    // sibling copies, coarse-fine values (mvStage), physical conditions.
+    void mvGhostPhase(const std::vector<int>* active = nullptr) {
+        MTL::CommandBuffer* cmd = mvCmd_();
+        MTL::Buffer* f = q(active);
+        mvCopy_(cmd, f, 2);
+        if (map_[4].n > 0) {
+            MTL::ComputeCommandEncoder* enc = cmd->computeCommandEncoder();
+            enc->setComputePipelineState(mvPutPso_);
+            enc->setBuffer(f, 0, 0);
+            enc->setBuffer(map_[4].buf, 0, 1);
+            enc->setBuffer(stage_, 0, 2);
+            enc->dispatchThreads(MTL::Size(map_[4].n, 1, 1),
+                                 MTL::Size(64, 1, 1));
+            enc->endEncoding();
+        }
+        if (map_[3].n > 0) {
+            MTL::ComputeCommandEncoder* enc = cmd->computeCommandEncoder();
+            enc->setComputePipelineState(mvCopySPso_);
+            enc->setBuffer(f, 0, 0);
+            enc->setBuffer(map_[3].buf, 0, 1);
+            enc->dispatchThreads(MTL::Size(map_[3].n, 1, 1),
+                                 MTL::Size(64, 1, 1));
+            enc->endEncoding();
+        }
+        mvDone_(cmd);
+    }
+    // Flux registers -> their stage-1 copy (read back with mvF1x / mvF1y),
+    // on the GPU so the next stage can follow in the same batch.
+    void mvSaveFluxGpu(const std::vector<int>* active = nullptr) {
+        MTL::CommandBuffer* cmd = mvCmd_();
+        MTL::BlitCommandEncoder* enc = cmd->blitCommandEncoder();
+        const std::size_t n = std::size_t(tx_) * ty_ * sizeof(Cons);
+        const int k = active ? 1 : 0;
+        MTL::Buffer* F = active ? FxP_ : Fx_;
+        MTL::Buffer* H = active ? FyP_ : Fy_;
+        if (active)
+            for (int sl : *active) {
+                enc->copyFromBuffer(F, sl * n, f1x_[k], sl * n, n);
+                enc->copyFromBuffer(H, sl * n, f1y_[k], sl * n, n);
+            }
+        else {
+            enc->copyFromBuffer(F, 0, f1x_[k], 0, n);
+            enc->copyFromBuffer(H, 0, f1y_[k], 0, n);
+        }
+        enc->endEncoding();
+        mvDone_(cmd);
+    }
+    const Cons* mvF1x(int slot = -1) { return at_<Cons>(f1x_[slot < 0 ? 0 : 1], slot); }
+    const Cons* mvF1y(int slot = -1) { return at_<Cons>(f1y_[slot < 0 ? 0 : 1], slot); }
     // q <- U^n (saved by mvSaveRef), on the GPU so it can sit in a batch
     void mvRestoreRefGpu(const std::vector<int>* active = nullptr) {
         MTL::CommandBuffer* cmd = mvCmd_();
@@ -669,7 +734,10 @@ private:
     };
     Mv mv_[2];
     struct Map { MTL::Buffer* buf = nullptr; std::size_t n = 0; };
-    Map map_[2];
+    Map map_[5];
+    MTL::Buffer* stage_ = nullptr;
+    MTL::Buffer *f1x_[2] = {nullptr, nullptr}, *f1y_[2] = {nullptr, nullptr};
+    MTL::ComputePipelineState *mvPutPso_ = nullptr, *mvCopySPso_ = nullptr;
     MTL::ComputePipelineState* mvCopyPso_ = nullptr;
     MTL::CommandBuffer* batch_ = nullptr;
     bool batching_ = false;
@@ -740,7 +808,11 @@ private:
         const auto pso = [&](const char* name) {
             return ctx_.makePipeline(lib_, (std::string(name) + sfx).c_str());
         };
-        if (!mvCopyPso_) mvCopyPso_ = ctx_.makePipeline(lib_, "mv_copy");
+        if (!mvCopyPso_) {
+            mvCopyPso_ = ctx_.makePipeline(lib_, "mv_copy");
+            mvPutPso_ = ctx_.makePipeline(lib_, "mv_put");
+            mvCopySPso_ = ctx_.makePipeline(lib_, "mv_copy_s");
+        }
         m.grad = pso("mv_grad");
         m.fluxX = pso("mv_flux_x");
         m.fluxY = pso("mv_flux_y");
@@ -758,6 +830,8 @@ private:
         m.dUa = mk(n * sizeof(Cons));
         m.dUb = mk(n * sizeof(Cons));
         m.extra = mk(n * sizeof(Cons));
+        f1x_[k] = mk(n * sizeof(Cons));
+        f1y_[k] = mk(n * sizeof(Cons));
         // gradients (zero = 1st order) and the t^n copy
         MTL::Buffer*& Gx = k ? GdxP_ : Gdx_;
         MTL::Buffer*& Gy = k ? GdyP_ : Gdy_;

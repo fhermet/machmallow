@@ -604,6 +604,7 @@ int main(int argc, char** argv) {
                 AmrGpuMLCut amr(ctx, cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly,
                                 acfg);
                 wireGpu(amr);
+                amr.ghostsCopyOrData = cd.ghostsCopyOrData();
                 if (moving) amr.bodiesAt = bodiesAt;
                 else amr.momentFn = momentFn;
                 rc = runCase(amr, cd, cfg);

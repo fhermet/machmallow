@@ -146,6 +146,7 @@ bool freeStream(MetalContext& ctx) {
     AmrGpuMLCut gpu(ctx, N, N, 0, 0, 1, 1, config(levels, true, Real(1e30)));
     wire(cpu);
     wire(gpu);
+    gpu.ghostsCopyOrData = true; // ghosts between stages on the GPU
     const Real dt = Real(0.4) * Real(1.0 / N) / Real(1.0 + std::hypot(wx, wy));
     double t = 0, err = 0;
     std::size_t nFine = 0;
@@ -199,6 +200,7 @@ bool closedBox(MetalContext& ctx) {
     AmrGpuMLCut gpu(ctx, N, N, 0, 0, 1, 1, config(levels, true, Real(0.02)));
     wire(cpu);
     wire(gpu);
+    gpu.ghostsCopyOrData = true; // ghosts between stages on the GPU
     const double m0 = fluidMass(gpu, levels);
     double t = 0, drift = 0, dmax = 0;
     int steps = 0;
@@ -283,6 +285,7 @@ bool blob(MetalContext& ctx, bool o2) {
     AmrGpuMLCut gpu(ctx, N, N, 0, 0, 1, 1, config(levels, o2, Real(0.02)));
     wire(cpu);
     wire(gpu);
+    gpu.ghostsCopyOrData = true; // ghosts between stages on the GPU
     double t = 0;
     while (t < B.tEnd - 1e-12) {
         Real dt = Real(2) * Real(0.4) * Real(0.5 / N) /
@@ -341,6 +344,7 @@ bool piston(MetalContext& ctx) {
     AmrGpuMLCut gpu(ctx, nx, ny, 0, 0, Real(L), Real(ny * h), cfg);
     wire(cpu);
     wire(gpu);
+    gpu.ghostsCopyOrData = true; // ghosts between stages on the GPU
     double t = 0;
     while (t < T - 1e-12) {
         Real dt = std::min(cpu.maxStableDtAll(Real(0.4)),
@@ -420,6 +424,7 @@ bool rayleigh(MetalContext& ctx) {
     AmrGpuMLCut gpu(ctx, N / 4, N, 0, 0, Real(0.25), 1, cfg);
     wire(cpu);
     wire(gpu);
+    gpu.ghostsCopyOrData = true; // ghosts between stages on the GPU
     const Real dtC = cpu.maxStableDtAll(Real(0.4));
     const Real dtG = gpu.maxStableDtAll(Real(0.4));
     const int n = int(std::ceil((t1 - t0) / double(dtC)));
