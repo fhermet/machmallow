@@ -973,11 +973,26 @@ normal velocity, slip). First brick laid:
   (0 cell differs out of 7232 after 50 steps); with a back-pressure side the
   fill stays on the CPU; tunnel case: synchronisations per stage < 0.8, no
   CPU fill. `train_tunnel_entry.ini`: 14.6 s → **13.0 s** (12.2 → 13.7
-  Mcell-steps/s), double resolution 15.7 → 17.7: a modest gain, because the
-  time behind a synchronisation is now mostly the GPU running ~20 small
-  dispatches per stage, not the round trip. Where the rest goes (sampling):
-  46 % waiting for the GPU, 24 % geometry of the cells along the bodies,
-  10 % CPU copies (U^n saved per unit, geometry hand-over).
+  Mcell-steps/s), double resolution 15.7 → 17.7: a modest gain. Where the rest
+  goes (sampling): 46 % waiting for the GPU, 24 % geometry of the cells
+  along the bodies, 10 % CPU copies.
+
+  **What the GPU wait is made of** (measured afterwards from the command
+  buffers' GPU timestamps; nothing changed in the code). It is NOT the number
+  of small dispatches, as first written here. Per synchronisation, base grid
+  (83k cells): 1.56 ms, of which 1.04 ms of GPU execution and 0.52 ms of
+  latency (start + wake-up); patches: 0.38 ms, of which 0.13 ms of execution.
+  The base grid is real compute: 14 passes per step at ~74 µs each (fluxes
+  186 µs per stage, gradients 130, update 133, divergence 69), against a
+  fixed cost of ~10 µs per pass (seen on the patches). Over the run: ~3.3 s
+  of GPU execution and ~2.6 s of latency out of 13 s. Tried and dropped: one
+  compute encoder for all the passes of a batch (no gain), busy-waiting
+  instead of `waitUntilCompleted` (slower, 15.9 s). Merging passes would
+  save ~4 % and could change the bits (fp contraction across merged
+  kernels). The largest item left is the CPU geometry (~24 %): every cell of
+  the bodies' bounding box is rebuilt each step, including the fully covered
+  interior, where only the cells near the moving edges change. Throughput
+  work stopped here.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
