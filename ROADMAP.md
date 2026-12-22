@@ -921,6 +921,34 @@ normal velocity, slip). First brick laid:
   what separated the two). Thresholds tightened accordingly. Whole CI + every
   `cutcell_*` gate: 50/50 PASS.
 
+  **Throughput of the moving path** (`perf/cutcell-moving-throughput`; gates
+  `cutcell_poly` CI CPU, `cutcell_moving_case` CI GPU). Profile of
+  `train_tunnel_entry.ini` (960×80, 2 levels, 5.4 Mcell-steps/s): 55 % in GPU
+  synchronisations (4 command buffers per level stage, ~0.3 ms each whatever
+  the grid size), 30 % in the CPU geometry of the step. Three changes, results
+  bit for bit unchanged (output files compared):
+  - **One command buffer per level stage.** The ghost exchanges of the
+    gradients and of D^c run on the GPU (kernel `mv_copy` on index maps built
+    when the hierarchy changes), U^n is restored by a blit, and the stage is
+    flushed only where the CPU has work: extension of uncovered cells,
+    hand-over of covered ones — known beforehand from the geometry, ~6 % of
+    the stages. 4 synchronisations per stage → **1.14**.
+  - **No geometry where nothing moves.** A unit (base grid, patch) the swept
+    box of the bodies does not reach keeps its packed geometry: no build, no
+    pack (34 % of the units on the tunnel case). Elsewhere `buildMoving`
+    recomputes only the window the bodies sweep and copies the rest from the
+    known t^n geometry, and the pack is rewritten only where a body is or
+    just was.
+  - **No allocation per cell** in the polygon clipping (per-thread scratch).
+  `train_tunnel_entry.ini`, 2151 steps: 33.1 s → **14.6 s** (5.4 → 12.2
+  Mcell-steps/s); at double resolution 9.4 → 15.7. Gates: windowed build ==
+  full build bit for bit over 192 steps; on the tunnel case, GPU
+  synchronisations per level stage < 1.5 and share of units advanced without
+  geometry > 20 % (counters, deterministic — not timings). What is left: one
+  synchronisation per level stage (~0.5 ms: the ghost fill between stages is
+  on the CPU, as in the static path) and the geometry of the cells along the
+  bodies; `AmrML` (CPU reference) only gets the windowed build.
+
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their

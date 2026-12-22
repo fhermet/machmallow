@@ -210,7 +210,10 @@ using Polygon = std::vector<std::array<double, 2>>;
 // exact for a simple, possibly concave, subject polygon).
 inline double polygonBoxArea(const Polygon& poly, double x0, double x1,
                              double y0, double y1) {
-    Polygon in = poly, out;
+    // per-thread scratch: these run once per cell and per body, an
+    // allocation each time would dominate the moving-geometry build
+    static thread_local Polygon in, out;
+    in = poly;
     // axis: 0 = x, 1 = y ; keep s*(coord - bound) >= 0
     const auto clip = [&](int axis, double bound, double s) {
         out.clear();
@@ -246,8 +249,10 @@ inline double edgeFluidPolygon(const Polygon& poly, int axis, double c,
                                double t0, double t1) {
     const int o = 1 - axis;
     const double eps = 1e-12 * (std::fabs(c) + (t1 - t0));
-    std::vector<double> cross;
-    std::vector<std::array<double, 2>> iv;      // solid intervals along the face
+    static thread_local std::vector<double> cross;
+    static thread_local std::vector<std::array<double, 2>> iv; // solid
+    cross.clear();                              // intervals along the face
+    iv.clear();
     const std::size_t n = poly.size();
     for (std::size_t i = 0; i < n; ++i) {
         const auto P = poly[i], Q = poly[(i + 1) % n];
@@ -333,7 +338,8 @@ inline PolyCut polygonCut(const Polygon& polyIn, double x0, double x1,
     // (closed face, exact wall). Farther away it leaves a genuine thin fluid
     // layer, which the flux redistribution handles. Cells sharing a face get
     // the same face coordinate from build(), hence the same decision.
-    Polygon poly = polyIn;
+    static thread_local Polygon poly;
+    poly = polyIn;
     for (auto& P : poly) {
         if (std::fabs(P[0] - x0) <= ex) P[0] = x0;
         else if (std::fabs(P[0] - x1) <= ex) P[0] = x1;
@@ -601,7 +607,8 @@ inline double polygonQuadArea(const Polygon& poly,
         orient += P[0] * Q[1] - Q[0] * P[1];
     }
     const double sgn = orient >= 0 ? 1.0 : -1.0;
-    Polygon in = poly, out;
+    static thread_local Polygon in, out;
+    in = poly;
     for (int e = 0; e < 4 && !in.empty(); ++e) {
         const auto A = q[std::size_t(e)], B = q[std::size_t((e + 1) % 4)];
         const double ex = B[0] - A[0], ey = B[1] - A[1];
@@ -764,6 +771,54 @@ inline Geometry buildRows(const Grid& g, F fn, const Lattice& base) {
     return G;
 }
 
+// buildRows restricted to the cells that the box `w` reaches (one cell of
+// margin): the others are copied from `from`, a geometry of the same grid.
+// For a step where the boundaries only move inside `w`. Small windows run
+// serially (a parallel dispatch costs more than a patch's worth of cells).
+template <class F>
+inline Geometry buildRowsWindow(const Grid& g, F fn, const Lattice& base,
+                                const Geometry& from, const PolyBox& w) {
+    Geometry G = from;
+    const double rx = std::round(base.dx / double(g.dx));
+    const double ry = std::round(base.dy / double(g.dy));
+    const double dxl = base.dx / rx, dyl = base.dy / ry;
+    const double I0 = std::round((double(g.x0) - base.x0) / dxl);
+    const double J0 = std::round((double(g.y0) - base.y0) / dyl);
+    const auto xf = [&](int i) { return base.x0 + (I0 + double(i - NG)) * dxl; };
+    const auto yf = [&](int j) { return base.y0 + (J0 + double(j - NG)) * dyl; };
+    if (!(w.x0 <= w.x1 && w.y0 <= w.y1)) return G; // nothing moves
+    const int i0 = std::max(0, int(std::floor((w.x0 - xf(0)) / dxl)) - 1);
+    const int i1 = std::min(G.totx - 1, int(std::floor((w.x1 - xf(0)) / dxl)) + 1);
+    const int j0 = std::max(0, int(std::floor((w.y0 - yf(0)) / dyl)) - 1);
+    const int j1 = std::min(G.toty - 1, int(std::floor((w.y1 - yf(0)) / dyl)) + 1);
+    if (i0 > i1 || j0 > j1) return G;
+    const auto kind = [](const CellMoments& m) {
+        return m.vol > Real(1) - Real(1e-6) ? 0 : m.vol < Real(1e-6) ? 1 : 2;
+    };
+    std::vector<std::array<long, 3>> count(std::size_t(j1 - j0 + 1), {0, 0, 0});
+    const auto row = [&](std::size_t r) {
+        const int j = j0 + int(r);
+        for (int i = i0; i <= i1; ++i) {
+            const std::size_t id = std::size_t(j) * std::size_t(G.totx) + std::size_t(i);
+            CellMoments m = fn(id, xf(i), xf(i + 1), yf(j), yf(j + 1));
+            closeEB(m, g.dx, g.dy);
+            --count[r][kind(G.cell[id])];
+            ++count[r][kind(m)];
+            G.cell[id] = m;
+        }
+    };
+    const std::size_t rows = std::size_t(j1 - j0 + 1);
+    if (rows * std::size_t(i1 - i0 + 1) >= 4096)
+        parallelFor(rows, [&](std::size_t r) { row(r); });
+    else for (std::size_t r = 0; r < rows; ++r) row(r);
+    for (const auto& c : count) {
+        G.nFull += c[0];
+        G.nCovered += c[1];
+        G.nCut += c[2];
+    }
+    return G;
+}
+
 // Static moments of a union of polygons (the same expression buildMoving uses
 // for g0 / g1, so both agree bit for bit for the same vertices).
 inline Geometry buildPolygons(const Grid& g, const std::vector<Polygon>& polys,
@@ -823,8 +878,21 @@ inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies
             if (!s.apart(x0, x1, y0, y1)) return false;
         return true;
     };
-    if (g0known && g0known->totx == g.totx() && g0known->toty == g.toty() &&
-        g0known->cell.size() == g.q.size())
+    const bool known = g0known && g0known->totx == g.totx() &&
+                       g0known->toty == g.toty() &&
+                       g0known->cell.size() == g.q.size();
+    PolyBox win = PolyBox::empty(); // box of everything that moves
+    for (const PolyBox& s : swept) {
+        win.x0 = std::min(win.x0, s.x0); win.x1 = std::max(win.x1, s.x1);
+        win.y0 = std::min(win.y0, s.y0); win.y1 = std::max(win.y1, s.y1);
+    }
+    // rows of g1 / avg: the whole grid, or only the window when g0 is the
+    // known geometry of this grid (cells outside keep its moments)
+    const auto rowsOf = [&](auto fn) {
+        return known ? buildRowsWindow(g, fn, base, M.g0, win)
+                     : buildRows(g, fn, base);
+    };
+    if (known)
         M.g0 = *g0known;
     else
         M.g0 = buildRows(g, [&](std::size_t, double x0, double x1, double y0,
@@ -834,17 +902,17 @@ inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies
                 [&](std::size_t k) -> const Polygon& { return bodies[k].poly; },
                 box0, x0, x1, y0, y1);
         }, base);
-    M.g1 = buildRows(g, [&](std::size_t id, double x0, double x1, double y0,
-                            double y1) {
+    M.g1 = rowsOf([&](std::size_t id, double x0, double x1, double y0,
+                      double y1) {
         if (still(x0, x1, y0, y1)) return M.g0.cell[id];
         return polygonsMomentsBoxed(
             nb, [&](std::size_t k) -> const Polygon& { return end[k]; }, box1,
             x0, x1, y0, y1);
-    }, base);
+    });
     M.wx.assign(g.q.size(), Real(0));
     M.wy.assign(g.q.size(), Real(0));
-    M.avg = buildRows(g, [&](std::size_t id, double x0, double x1, double y0,
-                             double y1) {
+    M.avg = rowsOf([&](std::size_t id, double x0, double x1, double y0,
+                       double y1) {
         // nothing moves here: the averaged apertures are the static ones
         if (still(x0, x1, y0, y1)) return M.g0.cell[id];
         CellMoments m;                       // closed fractions add up
@@ -875,7 +943,7 @@ inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies
             M.wy[id] = Real(wys / wsum);
         }
         return m;
-    }, base);
+    });
     return M;
 }
 

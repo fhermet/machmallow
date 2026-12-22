@@ -58,6 +58,7 @@ void forComposite(const AmrGpuMLCut& amr, int levels, int bc, F f) {
 // called when t reaches each of `stops` (ascending, the last one = t_end).
 struct Run {
     int levels = 2, bc = 8, steps = 0;
+    AmrGpuMLCut::MovingStats cost; // cost counters of the moving path
 };
 Run runCase(MetalContext& ctx, const Config& cfg, const CaseDef& cd,
             const std::vector<double>& stops,
@@ -101,6 +102,7 @@ Run runCase(MetalContext& ctx, const Config& cfg, const CaseDef& cd,
         }
         probe(amr, r, t);
     }
+    r.cost = amr.movingStats();
     return r;
 }
 
@@ -348,7 +350,17 @@ bool tunnel(MetalContext& ctx, const std::string& dir) {
         cd.nx, cd.ny, r.steps, beta, U / c0, portal, noseT, tQuiet, xQuiet,
         quiet, T, m1, m2, eMass, eBern, (p1 - p0) / p0, u1 / c0,
         (pWave - p0) / p0, eWave, (p2 - p0) / p0, dpIdeal / p0);
-    return quiet < 1e-6 && eMass < 2e-4 && eBern < 5e-3 && eWave < 2e-3;
+    // Cost of the moving path, on counters (deterministic, unlike a timing):
+    // one GPU synchronisation per level stage, plus one where cells are
+    // uncovered or covered; and no geometry at all for the units (base grid,
+    // patches) out of reach of the train.
+    const double syncs = double(r.cost.syncs) / double(r.cost.stages);
+    const double skip = double(r.cost.skipped) / double(r.cost.units);
+    std::printf("  cost: %.2f GPU synchronisations per level stage (%zu "
+                "stages), %.0f %% of the units advanced without rebuilding "
+                "their geometry\n", syncs, r.cost.stages, 100 * skip);
+    return quiet < 1e-6 && eMass < 2e-4 && eBern < 5e-3 && eWave < 2e-3 &&
+           syncs < 1.5 && skip > 0.2;
 }
 
 } // namespace
