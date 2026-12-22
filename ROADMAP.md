@@ -779,17 +779,25 @@ normal velocity, slip). First brick laid:
   the jump. Not supported in this path: viscous wall (7), species, WENO, a body
   crossing a periodic seam.
 
-  **Found on the way — open bug in the legacy subcycled paths.** With
-  `subcycle` + `reflux`, the fine ghosts of the 2nd substep are time-interpolated
-  towards a coarse state from which `refluxBackOut_` has already removed the
-  coarse flux (and to which the first fine flux was added): a UNIFORM flow is
-  not preserved (plain `AmrML`, no body: 2–4% on ρ after 3 steps; 0 without
-  subcycling or without reflux). This is the upstream "precursor" seen on the
-  train case with `tag_threshold = 0.02`. The moving path interpolates towards
-  a copy taken before the back-out (`Patch::nw`, `baseNew_`) and is clean; the
-  legacy paths are left untouched here because the CPU/GPU lock-step gates pin
-  them bit for bit — to be fixed in `Amr2`/`AmrML` and their GPU mirrors
-  together, with a uniform-flow gate, in a dedicated change.
+  **Found on the way, fixed (`fix/amr-subcycle-ghost-interp`, gates
+  `amr_uniform` CI CPU + `amr_uniform_gpu` CI GPU).** With `subcycle` +
+  `reflux`, the fine ghosts of the 2nd substep (and of the later RK stages)
+  were time-interpolated towards the LIVE coarse state, from which the reflux
+  back-out had already removed the coarse flux (and to which the first fine
+  flux had been added): the ghosts were off by O(dt·F/dx) along every
+  coarse-fine seam and a uniform flow was not preserved. This was the upstream
+  "precursor" seen on the train case with `tag_threshold = 0.02`. All six AMR
+  classes (`Amr2`, `AmrML`, `AmrGpu`, `AmrGpuCut`, `AmrGpuML`, `AmrGpuMLCut`)
+  now interpolate between the parent state at the start of its step and a copy
+  taken at its end BEFORE any reflux (two-gas scalars included); CPU-side
+  only, no Metal kernel touched. Gate: a density blob carried by a uniform
+  flow at uniform pressure on periodic subcycled hierarchies, max deviation of
+  (u, v, p) — before **2.2e-2 to 3.9e-2** on every class, after **4e-7 to
+  1.5e-5** (`Amr2`, `AmrML` MUSCL / WENO5 / two-gas, `AmrGpu`, `AmrGpuML`
+  MUSCL / WENO5; CPU/GPU lock-step gap ≤ 7e-6). Whole CI (CPU + GPU) and every
+  `cutcell_*` gate unchanged: 47/47 PASS. `cases/train_tunnel.ini` rerun with
+  `tag_threshold = 0.02`: upstream pressure exactly 1.0000 at t = 3, ~190
+  patches (no runaway).
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 

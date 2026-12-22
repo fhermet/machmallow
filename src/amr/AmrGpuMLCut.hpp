@@ -42,6 +42,7 @@ public:
         int slot;      // index into the level's pool
         cutcell::Geometry geo;   // cut-cell moments (CPU mirror)
         std::vector<Cons> old;   // own state at parent-substep start (subcycle)
+        std::vector<Cons> nw;    // own state at the end of its step, pre-reflux
     };
 
     struct Level { // level l >= 1, stored at lvls_[l-1]
@@ -404,8 +405,16 @@ private:
     }
 
     // ---- ghost fill / prolongation ---------------------------------------
-    Cons blend_(const Cons& cur, const Cons* oldArr, std::size_t idx,
-                Real theta) const {
+    // `nwArr`: the parent state at the END of its step, saved BEFORE the
+    // reflux back-out (the live state has lost its coarse flux along the
+    // seams by then; cf. AmrML::blend_).
+    Cons blend_(const Cons& cur, const Cons* oldArr, const Cons* nwArr,
+                std::size_t idx, Real theta) const {
+        if (nwArr != nullptr && oldArr != nullptr && theta >= 0) {
+            if (theta <= 0) return oldArr[idx];
+            if (theta >= 1) return nwArr[idx];
+            return (1 - theta) * oldArr[idx] + theta * nwArr[idx];
+        }
         if (theta < 0 || theta >= 1 || oldArr == nullptr) return cur;
         if (theta <= 0) return oldArr[idx];
         return (1 - theta) * oldArr[idx] + theta * cur;
@@ -420,7 +429,8 @@ private:
             const GridRef b = coarseRef();
             const std::size_t id = b.idx(NG + cg, NG + cgj);
             return blend_(b.at(NG + cg, NG + cgj),
-                          baseOld_.empty() ? nullptr : baseOld_.data(), id,
+                          baseOld_.empty() ? nullptr : baseOld_.data(),
+                          baseNew_.empty() ? nullptr : baseNew_.data(), id,
                           theta);
         }
         const Patch* Q = (cg >= 0 && cg < nxp && cgj >= 0 && cgj < nyp)
@@ -431,7 +441,8 @@ private:
         const std::size_t id = g.idx(NG + cg - 2 * Q->ci0,
                                      NG + cgj - 2 * Q->cj0);
         return blend_(g.at(NG + cg - 2 * Q->ci0, NG + cgj - 2 * Q->cj0),
-                      Q->old.empty() ? nullptr : Q->old.data(), id, theta);
+                      Q->old.empty() ? nullptr : Q->old.data(),
+                      Q->nw.empty() ? nullptr : Q->nw.data(), id, theta);
     }
 
     Cons prolong_(int l, const Patch* home, int cg, int cgj, int ox, int oy,
@@ -500,6 +511,19 @@ private:
         }
     }
 
+    void saveNew_(int l) { // end-of-step copy, before reflux (cf. blend_)
+        if (l == 0) {
+            const GridRef b = coarseRef();
+            baseNew_.assign(b.q, b.q + std::size_t(b.totx()) * b.toty());
+            return;
+        }
+        Level& L = lvls_[l - 1];
+        for (Patch& p : L.patches) {
+            const Cons* q = L.pool->poolData(p.slot);
+            p.nw.assign(q, q + std::size_t(ptx_) * ptx_);
+        }
+    }
+
     void advanceTree_(int l, Real dt, double t, Real thBase, Real thSpan) {
         const bool hasKids =
             (l + 1 < cfg_.maxLevels) && !lvls_[l].patches.empty();
@@ -508,6 +532,7 @@ private:
             advanceCutLevelO2_(l, dt, t + dt, thBase + thSpan);
         else
             advanceCutLevel_(l, dt);
+        if (hasKids) saveNew_(l);
         if (hasKids) {
             const int lc = l + 1;
             if (cfg_.reflux) refluxBackOut_(lc, dt);
@@ -957,7 +982,7 @@ private:
     int nf_, ptx_ = 0, ctxs_ = 0;
     std::vector<Level> lvls_;
     cutcell::Geometry baseGeo_;
-    std::vector<Cons> baseOld_;
+    std::vector<Cons> baseOld_, baseNew_;
     std::vector<int> stepCounts_ = std::vector<int>(16, 0);
     bool o2Ready_ = false; // O2 pipelines/buffers enabled
 };

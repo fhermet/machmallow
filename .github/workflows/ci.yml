@@ -26,6 +26,7 @@ jobs:
           ./build/sod2d
           ./build/sod_amr
           ./build/ml_amr
+          ./build/amr_uniform
           ./build/analytic_suite
           ./build/species_suite
           ./build/weno_suite
@@ -65,6 +66,7 @@ jobs:
           ./build/dmr_gpu 60
           ./build/dmr_amr 32 gpu
           ./build/mlgpu_amr 32
+          ./build/amr_uniform_gpu
           ./build/immersed_gpu
           ./build/detonation
           ./build/hs_suite

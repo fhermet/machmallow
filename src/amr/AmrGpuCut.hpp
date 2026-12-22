@@ -355,6 +355,7 @@ private:
         fillAllPatchGhosts_(t, Real(-1)); // substep-1 ghosts at t^n
 
         coarse_.step(dtC);
+        coarseNew_.assign(c.q, c.q + std::size_t(c.totx()) * c.toty()); // before reflux
         if (cfg_.reflux)
             for (const Patch& p : patches) cutRefluxBackout_(p, dtC);
 
@@ -553,6 +554,7 @@ private:
         std::vector<Cons> Fcy(coarse_.fyData(), coarse_.fyData() + coarseN_());
         avgFlux_(Fcx.data(), Fc1x.data(), coarseN_());
         avgFlux_(Fcy.data(), Fc1y.data(), coarseN_());
+        coarseNew_.assign(c.q, c.q + std::size_t(c.totx()) * c.toty()); // before reflux
         if (cfg_.reflux)
             for (const Patch& p : patches)
                 cutRefluxBackout_(p, dtC, Fcx.data(), Fcy.data());
@@ -626,10 +628,10 @@ private:
     // t^n copy and the current state (subcycled ghosts).
     Cons coarseAt_(int I, int J, Real theta) const {
         const GridRef c = coarseRef();
-        const Cons& cur = c.at(I, J);
-        if (theta < 0) return cur;
-        const Cons& old = coarseOld_[c.idx(I, J)];
-        return (1 - theta) * old + theta * cur;
+        if (theta < 0) return c.at(I, J);
+        // t^{n+1} side: copy taken BEFORE reflux (cf. Amr2::coarseAt_)
+        const std::size_t id = c.idx(I, J);
+        return (1 - theta) * coarseOld_[id] + theta * coarseNew_[id];
     }
 
     Cons prolong_(int ci, int cj, int ox, int oy,
@@ -851,6 +853,7 @@ private:
     std::vector<int> blockOf_;
     std::vector<int> freeSlots_;
     std::vector<Cons> coarseOld_; // coarse t^n copy (subcycled ghosts)
+    std::vector<Cons> coarseNew_; // coarse t^{n+1} copy, before reflux
     cutcell::Geometry coarseGeo_; // CPU mirror of coarse EB moments
     int stepCount_ = 0;
     bool o2Ready_ = false; // O2 pipelines/buffers enabled

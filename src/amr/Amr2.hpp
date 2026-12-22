@@ -389,6 +389,7 @@ private:
 
         step2D(coarse, dtC, scratchC_, cfg_.mu, cfg_.gx, cfg_.gy,
                coarseSolid_());
+        coarseNew_ = coarse.q; // t^{n+1}, before reflux touches it
         for (Patch& p : patches) {
             if (cfg_.reflux) refluxCoarse_(p, dtC);
             step2D(p.grid, dtF, scratchF_, cfg_.mu, cfg_.gx, cfg_.gy,
@@ -453,6 +454,7 @@ private:
 
         cutCellStepFluxed(coarse, coarseGeo_, dtC, [](Grid&) {}, cutFxC_,
                           cutFyC_);
+        coarseNew_ = coarse.q; // t^{n+1}, before reflux touches it
         if (cfg_.reflux)
             for (Patch& p : patches) cutRefluxBackout_(p, dtC);
 
@@ -638,6 +640,7 @@ private:
         coarseOld_ = coarse.q; // t^n for the theta-blend prolongation
         fillPhysicalGhosts(coarse, t);
         cutBaseRK2_(dtC, t);   // base -> t^{n+1}, net flux in cutFxC_/cutFyC_
+        coarseNew_ = coarse.q; // t^{n+1}, before reflux touches it
         if (cfg_.reflux)
             for (Patch& p : patches) cutRefluxBackout_(p, dtC);
 
@@ -852,12 +855,14 @@ private:
     }
 
     // Coarse value at (I, J): current state, or the theta-blend between
-    // the saved t^n copy and the current state (subcycled ghosts).
+    // the saved t^n copy and the t^{n+1} copy (subcycled ghosts). The latter
+    // is taken BEFORE reflux: the live coarse state has by then lost its
+    // coarse flux along the seams, and interpolating towards it would break
+    // the preservation of a uniform flow.
     Cons coarseAt_(int I, int J, Real theta) const {
-        const Cons& cur = coarse.at(I, J);
-        if (theta < 0) return cur;
-        const Cons& old = coarseOld_[coarse.idx(I, J)];
-        return (1 - theta) * old + theta * cur;
+        if (theta < 0) return coarse.at(I, J);
+        const std::size_t id = coarse.idx(I, J);
+        return (1 - theta) * coarseOld_[id] + theta * coarseNew_[id];
     }
 
     // Conservative limited-linear interpolation of fine cell (offset
@@ -1065,6 +1070,7 @@ private:
     std::vector<int> blockOf_; // block -> patch index, -1 if unrefined
     Scratch2D scratchC_, scratchF_;
     std::vector<Cons> coarseOld_; // coarse t^n copy (subcycled ghosts)
+    std::vector<Cons> coarseNew_; // coarse t^{n+1} copy, before reflux
     std::vector<std::uint8_t> coarseSolidMask_; // 1 = solid (empty = none)
     cutcell::Geometry coarseGeo_; // cut-cell moments (empty unless cfg.cutCell)
     std::vector<Cons> cutFxC_, cutFyC_;          // base extensive fluxes

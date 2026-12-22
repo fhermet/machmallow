@@ -36,6 +36,8 @@ public:
         int slot;
         std::vector<Cons> old; // own state at parent-substep start
         std::vector<Euler2DGpu::PhiG> sold; // scalar (phi, Gamma) old
+        std::vector<Cons> nw;  // own state at the end of its step, pre-reflux
+        std::vector<Euler2DGpu::PhiG> snw;
     };
     using PhiG = Euler2DGpu::PhiG;
 
@@ -695,8 +697,16 @@ private:
     }
 
     // ---- prolongation -------------------------------------------------------
-    Cons blend_(const Cons& cur, const Cons* oldArr, std::size_t idx,
-                Real theta) const {
+    // `nwArr`: the parent state at the END of its step, saved BEFORE the
+    // reflux back-out (the live state has lost its coarse flux along the
+    // seams by then; cf. AmrML::blend_).
+    Cons blend_(const Cons& cur, const Cons* oldArr, const Cons* nwArr,
+                std::size_t idx, Real theta) const {
+        if (nwArr != nullptr && oldArr != nullptr && theta >= 0) {
+            if (theta <= 0) return oldArr[idx];
+            if (theta >= 1) return nwArr[idx];
+            return (1 - theta) * oldArr[idx] + theta * nwArr[idx];
+        }
         if (theta < 0 || theta >= 1 || oldArr == nullptr) return cur;
         if (theta <= 0) return oldArr[idx];
         return (1 - theta) * oldArr[idx] + theta * cur;
@@ -712,6 +722,7 @@ private:
             const std::size_t id = b.idx(NG + cg, NG + cgj);
             return blend_(b.q[id],
                           baseOld_.empty() ? nullptr : baseOld_.data(),
+                          baseNew_.empty() ? nullptr : baseNew_.data(),
                           id, theta);
         }
         const Patch* Q = (cg >= 0 && cg < nxp && cgj >= 0 && cgj < nyp)
@@ -722,8 +733,8 @@ private:
         const std::size_t id =
             qg.idx(NG + cg - 2 * Q->ci0, NG + cgj - 2 * Q->cj0);
         return blend_(qg.q[id],
-                      Q->old.empty() ? nullptr : Q->old.data(), id,
-                      theta);
+                      Q->old.empty() ? nullptr : Q->old.data(),
+                      Q->nw.empty() ? nullptr : Q->nw.data(), id, theta);
     }
 
     Cons prolong_(int l, const Patch* home, int cg, int cgj, int ox,
@@ -748,8 +759,15 @@ private:
         return q0 + sx * dqx + sy * dqy;
     }
 
-    PhiG sblend_(const PhiG& cur, const PhiG* oldArr, std::size_t idx,
-                 Real theta) const {
+    PhiG sblend_(const PhiG& cur, const PhiG* oldArr, const PhiG* nwArr,
+                 std::size_t idx, Real theta) const {
+        if (nwArr != nullptr && oldArr != nullptr && theta >= 0) {
+            if (theta <= 0) return oldArr[idx];
+            if (theta >= 1) return nwArr[idx];
+            const Real t = theta;
+            return {float((1 - t) * oldArr[idx].phi + t * nwArr[idx].phi),
+                    float((1 - t) * oldArr[idx].G + t * nwArr[idx].G)};
+        }
         if (theta < 0 || theta >= 1 || oldArr == nullptr) return cur;
         if (theta <= 0) return oldArr[idx];
         const Real t = theta;
@@ -767,6 +785,7 @@ private:
             const std::size_t id = b.idx(NG + cg, NG + cgj);
             return sblend_(baseS()[id],
                            baseOldS_.empty() ? nullptr : baseOldS_.data(),
+                           baseNewS_.empty() ? nullptr : baseNewS_.data(),
                            id, theta);
         }
         const Patch* Q = (cg >= 0 && cg < nxp && cgj >= 0 && cgj < nyp)
@@ -776,8 +795,8 @@ private:
         const std::size_t id = patchRef(l - 1, *Q).idx(
             NG + cg - 2 * Q->ci0, NG + cgj - 2 * Q->cj0);
         return sblend_(sOf(*Q)[id],
-                       Q->sold.empty() ? nullptr : Q->sold.data(), id,
-                       theta);
+                       Q->sold.empty() ? nullptr : Q->sold.data(),
+                       Q->snw.empty() ? nullptr : Q->snw.data(), id, theta);
     }
 
     PhiG sprolong_(int l, const Patch* home, int cg, int cgj, int ox,
@@ -955,6 +974,27 @@ private:
         }
     }
 
+    void saveNew_(int l) { // end-of-step copy, before reflux (cf. blend_)
+        if (l == 0) {
+            const GridRef b = coarseRef();
+            baseNew_.assign(b.q, b.q + std::size_t(b.totx()) * b.toty());
+            if (cfg_.species) {
+                const PhiG* bs = baseS();
+                baseNewS_.assign(bs,
+                                 bs + std::size_t(b.totx()) * b.toty());
+            }
+            return;
+        }
+        for (Patch& p : lvls_[l - 1].patches) {
+            const GridRef g = patchRef(l, p);
+            p.nw.assign(g.q, g.q + std::size_t(stride_));
+            if (cfg_.species) {
+                const PhiG* ps = sOf(p);
+                p.snw.assign(ps, ps + std::size_t(stride_));
+            }
+        }
+    }
+
     // WENO5/RK3: three synchronous stages per level; the CPU refills
     // the level ghosts at every stage abscissa, so each stage is one
     // command-buffer round trip (vs one for the whole MUSCL step).
@@ -1026,6 +1066,7 @@ private:
         else
             stepLevel_(l, dt);
         if (cfg_.react) reactLevel_(l, dt / 2);
+        if (hasKids) saveNew_(l);
         if (hasKids) {
             const int lc = l + 1;
             if (cfg_.reflux) refluxBackOut_(lc, dt);
@@ -1430,8 +1471,8 @@ private:
     std::size_t bytesPerSlot_ = 0; // slot-pool footprint per patch
     std::vector<Level> lvls_;
     std::vector<int> freeSlots_;
-    std::vector<Cons> baseOld_;
-    std::vector<PhiG> baseOldS_;
+    std::vector<Cons> baseOld_, baseNew_;
+    std::vector<PhiG> baseOldS_, baseNewS_;
     GasPair gas_;
     std::vector<int> stepCounts_ = std::vector<int>(16, 0);
 

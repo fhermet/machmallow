@@ -53,7 +53,7 @@ public:
                                   // (RK-weighted sums in WENO mode)
         std::vector<Cons> old;    // own state at parent-substep start
         std::vector<Cons> nw;     // own state at the end of its step, before
-                                  // any reflux touches it (moving cut path)
+                                  // any reflux touches it (ghost interpolation)
         std::vector<Cons> rk0;    // RK step start state (WENO mode)
         std::vector<std::uint8_t> solid; // immersed mask (empty = none)
         cutcell::Geometry geo; // cut-cell moments (empty unless cfg.cutCell)
@@ -62,6 +62,7 @@ public:
         MovingScratch mv;              // moving cut cells (scratch)
         // two-gas fields (allocated only when cfg.species)
         std::vector<Real> phi, Gmf, oldPhi, oldGm, Fpx, Fpy;
+        std::vector<Real> nwPhi, nwGm; // end-of-step copies (see nw)
         std::vector<Real> rkPhi0, rkGm0; // RK start (WENO two-gas)
     };
 
@@ -868,12 +869,13 @@ private:
     // ---- patch construction / prolongation -------------------------------
     // theta < 0: current state (regrid-time prolongation); theta = 0:
     // substep-start copy; in between: time blend.
-    // `nwArr` (moving cut path): the level's state at the end of its own
-    // step, saved BEFORE the reflux back-out. The legacy paths interpolate
-    // towards `cur`, which by then has lost its coarse flux along the
-    // coarse-fine seams (and gained the first fine one): with subcycling the
-    // fine ghosts of the later substeps are then off by O(dt F / dx), and a
-    // uniform flow is not preserved. Kept as is there (CPU/GPU lock-step).
+    // Fine ghosts are interpolated in time between the parent state at the
+    // start of its step (`oldArr`) and at its END (`nwArr`), the latter saved
+    // BEFORE the reflux back-out. Interpolating towards the live state would
+    // be wrong: by then it has lost its coarse flux along the coarse-fine
+    // seams (and gained the first fine one), so the ghosts of the later
+    // substeps / stages would be off by O(dt F / dx) and a uniform flow would
+    // not survive subcycling.
     Cons blend_(const Cons& cur, const Cons* oldArr, const Cons* nwArr,
                 std::size_t idx, Real theta) const {
         if (nwArr != nullptr && oldArr != nullptr && theta >= 0) {
@@ -986,7 +988,12 @@ private:
         if (cfg_.periodicY) cgj = (cgj % nyp + nyp) % nyp;
         const auto pick = [&](const std::vector<Real>& cur,
                               const std::vector<Real>& old,
-                              std::size_t id) {
+                              const std::vector<Real>& nw, std::size_t id) {
+            if (theta >= 0 && !old.empty() && !nw.empty()) { // cf. blend_
+                if (theta <= 0) return old[id];
+                if (theta >= 1) return nw[id];
+                return (1 - theta) * old[id] + theta * nw[id];
+            }
             if (theta < 0 || theta >= 1 || old.empty()) return cur[id];
             if (theta <= 0) return old[id];
             return (1 - theta) * old[id] + theta * cur[id];
@@ -994,7 +1001,8 @@ private:
         if (l == 1) {
             const std::size_t id = base.idx(NG + cg, NG + cgj);
             return pick(isPhi ? basePhi_ : baseGm_,
-                        isPhi ? baseOldPhi_ : baseOldGm_, id);
+                        isPhi ? baseOldPhi_ : baseOldGm_,
+                        isPhi ? baseNewPhi_ : baseNewGm_, id);
         }
         const Patch* Q = (cg >= 0 && cg < nxp && cgj >= 0 && cgj < nyp)
                              ? ownerAt_(l - 1, cg, cgj)
@@ -1003,7 +1011,8 @@ private:
         const std::size_t id =
             Q->grid.idx(NG + cg - 2 * Q->ci0, NG + cgj - 2 * Q->cj0);
         return pick(isPhi ? Q->phi : Q->Gmf,
-                    isPhi ? Q->oldPhi : Q->oldGm, id);
+                    isPhi ? Q->oldPhi : Q->oldGm,
+                    isPhi ? Q->nwPhi : Q->nwGm, id);
     }
 
     Real scalarProlong_(int l, const Patch* home, bool isPhi, int cg,
@@ -1150,6 +1159,24 @@ private:
             if (cfg_.species) {
                 p.oldPhi = p.phi;
                 p.oldGm = p.Gmf;
+            }
+        }
+    }
+
+    void saveNew_(int l) {
+        if (l == 0) {
+            baseNew_ = base.q;
+            if (cfg_.species) {
+                baseNewPhi_ = basePhi_;
+                baseNewGm_ = baseGm_;
+            }
+            return;
+        }
+        for (Patch& p : lvls_[l - 1].patches) {
+            p.nw = p.grid.q;
+            if (cfg_.species) {
+                p.nwPhi = p.phi;
+                p.nwGm = p.Gmf;
             }
         }
     }
@@ -1357,11 +1384,7 @@ private:
         else
             stepLevel_(l, dt);
         if (cfg_.react) reactLevel_(l, dt / 2);
-        if (hasKids && movingOn_()) { // interpolation target, reflux-free
-            if (l == 0) baseNew_ = base.q;
-            else
-                for (Patch& p : lvls_[l - 1].patches) p.nw = p.grid.q;
-        }
+        if (hasKids) saveNew_(l); // interpolation target, reflux-free
         if (hasKids) {
             const int lc = l + 1;
             if (cfg_.reflux) refluxBackOut_(lc, dt);
@@ -1875,6 +1898,7 @@ private:
     double horizon_ = 0; // time to the next regrid (tagging look-ahead)
     std::vector<std::uint8_t> coarseSolidMask_; // base mask (empty = none)
     std::vector<Real> basePhi_, baseGm_, baseOldPhi_, baseOldGm_;
+    std::vector<Real> baseNewPhi_, baseNewGm_;
     GasPair gas_;
     std::vector<int> stepCounts_ = std::vector<int>(16, 0);
 };

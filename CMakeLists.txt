@@ -187,6 +187,11 @@ target_include_directories(ml_amr PRIVATE src)
 # Hybrid multi-level AMR validation + 3-level DMR showcase.
 add_executable(mlgpu_amr src/drivers/mlgpu_amr.cpp)
 target_link_libraries(mlgpu_amr PRIVATE mm_metal)
+add_executable(amr_uniform src/drivers/amr_uniform.cpp)
+target_include_directories(amr_uniform PRIVATE src)
+add_executable(amr_uniform_gpu src/drivers/amr_uniform.cpp)
+target_compile_definitions(amr_uniform_gpu PRIVATE MM_UNIFORM_GPU)
+target_link_libraries(amr_uniform_gpu PRIVATE mm_metal)
 
 # Quantitative Haas & Sturtevant gate (two-gas helium bubble, GPU).
 add_executable(hs_suite src/drivers/hs_suite.cpp)
