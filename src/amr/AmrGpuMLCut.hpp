@@ -240,7 +240,8 @@ private:
         return cutcell::build(tmp, [&](double a, double b, double c0,
                                        double d) {
             return momentFn(a, b, c0, d);
-        });
+        }, cutcell::Lattice{double(x0_), double(y0_), double(dxc_),
+                            double(dyc_)});
     }
     void buildBaseGeo_() {
         baseGeo_ = buildGeo_(nx_, ny_, x0_, y0_, nx_ * dxc_, ny_ * dyc_);

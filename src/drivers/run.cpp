@@ -348,7 +348,8 @@ int list() {
         "  top level  solid_method = staircase (default) | cutcell\n"
         "             (cutcell: exact embedded boundary, 2nd order + no-slip,\n"
         "              viscous-capable, AMR at any depth on cpu + hybrid,\n"
-        "              one circle/half-plane [solid])\n"
+        "              [solid] = circle|halfplane|rect|triangle regions,\n"
+        "              touching allowed, no overlap)\n"
         "  [bc]       x|y = periodic\n"
         "             left|right|bottom|top = transmissive | reflective\n"
         "                 | analytic | inflow X\n"
@@ -435,27 +436,22 @@ int main(int argc, char** argv) {
         // Cut-cell embedded boundary (solid_method = cutcell): exact geometry
         // (aperture-weighted fluxes + FRD) instead of the staircase mask, 2nd
         // order (LSQ + RK2), viscous-capable, threaded through the AMR at any
-        // depth on CPU (Amr2/AmrML) and GPU (AmrGpuCut/AmrGpuMLCut). Needs
-        // exactly one analytic circle / half-plane [solid].
+        // depth on CPU (Amr2/AmrML) and GPU (AmrGpuCut/AmrGpuMLCut). The
+        // [solid] regions (circle, half-plane, rect, triangle; they may touch
+        // but not overlap) are combined into one exact geometry.
         const bool cutCell =
             cfg.getString("solid_method", "staircase") == "cutcell";
-        int cutShape = 0;
-        Real cutP[3] = {0, 0, 0};
         if (cutCell) {
-            if (!cd.cutCellSolid(cutShape, cutP))
+            if (!cd.cutCellSupported())
                 throw std::runtime_error(
-                    "cutcell: needs exactly one circle or half-plane [solid]");
+                    "cutcell: needs [solid] regions made of circle, "
+                    "halfplane, rect or triangle only");
             acfg.cutCell = true;
             acfg.cutCellO2 = true;
         }
-        const auto momentFn = [cutShape, cutP](double x0, double x1, double y0,
-                                               double y1) {
-            return cutShape == 0 ? cutcell::circleMoments(cutP[0], cutP[1],
-                                                          cutP[2], x0, x1, y0,
-                                                          y1)
-                                 : cutcell::halfplaneMoments(cutP[0], cutP[1],
-                                                             cutP[2], x0, x1,
-                                                             y0, y1);
+        const auto momentFn = [&cd](double x0, double x1, double y0,
+                                    double y1) {
+            return cd.cutCellMoments(x0, x1, y0, y1);
         };
 
         std::printf("case %s | backend %s | scheme %s | grid %dx%d | domain "

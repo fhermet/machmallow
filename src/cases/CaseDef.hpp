@@ -31,6 +31,7 @@
 #include "physics/TwoGas.hpp"
 #include "core/Config.hpp"
 #include "core/Grid.hpp"
+#include "geometry/CutCell.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -208,18 +209,53 @@ public:
     // Immersed solids: any declared [solid] region present?
     bool hasSolids() const { return !solids_.empty(); }
 
-    // Cut-cell path: describe the single analytic solid if it is a supported
-    // shape. shape 0 = circle (p = cx,cy,r), 1 = half-plane (p = a,b,c, solid
-    // where a*x+b*y<c). Returns false otherwise (0 or >1 solids, or an
-    // unsupported shape) — the caller falls back to the staircase mask.
-    bool cutCellSolid(int& shape, Real p[3]) const {
-        if (solids_.size() != 1) return false;
-        const Region& r = solids_[0];
-        if (r.shape == Region::Shape::Circle) shape = 0;
-        else if (r.shape == Region::Shape::HalfPlane) shape = 1;
-        else return false;
-        p[0] = r.p[0]; p[1] = r.p[1]; p[2] = r.p[2];
+    // Cut-cell path: every [solid] region must have exact moments — circle,
+    // half-plane, rect and triangle (the last two as polygons). Returns false
+    // otherwise (no solid, or a band / sinex region) — cut cells unavailable.
+    bool cutCellSupported() const {
+        if (solids_.empty()) return false;
+        for (const Region& r : solids_)
+            if (r.shape != Region::Shape::Circle &&
+                r.shape != Region::Shape::HalfPlane &&
+                r.shape != Region::Shape::Rect &&
+                r.shape != Region::Shape::Triangle)
+                return false;
         return true;
+    }
+    // Exact cut-cell moments of the cell [x0,x1]x[y0,y1] against the UNION of
+    // the [solid] regions (which may touch but must not overlap).
+    CellMoments cutCellMoments(double x0, double x1, double y0,
+                               double y1) const {
+        CellMoments m;
+        for (const Region& r : solids_) {
+            CellMoments b;
+            switch (r.shape) {
+            case Region::Shape::Circle:
+                b = cutcell::circleMoments(r.p[0], r.p[1], r.p[2], x0, x1, y0,
+                                           y1);
+                break;
+            case Region::Shape::HalfPlane:
+                b = cutcell::halfplaneMoments(r.p[0], r.p[1], r.p[2], x0, x1,
+                                              y0, y1);
+                break;
+            case Region::Shape::Rect:
+                b = cutcell::polygonMoments({{r.p[0], r.p[2]},
+                                             {r.p[1], r.p[2]},
+                                             {r.p[1], r.p[3]},
+                                             {r.p[0], r.p[3]}},
+                                            x0, x1, y0, y1);
+                break;
+            case Region::Shape::Triangle:
+                b = cutcell::polygonMoments({{r.p[0], r.p[1]},
+                                             {r.p[2], r.p[3]},
+                                             {r.p[4], r.p[5]}},
+                                            x0, x1, y0, y1);
+                break;
+            default: break;
+            }
+            m = cutcell::unionMoments(m, b, x1 - x0, y1 - y0);
+        }
+        return m;
     }
     // 1 if (x, y) falls inside a solid region, else 0 (static: no t).
     std::uint8_t solidAt(Real x, Real y) const {

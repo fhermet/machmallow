@@ -674,6 +674,46 @@ normal velocity, slip). First brick laid:
   `out/cutcell_cp_{cut,staircase}.csv`; `out/cutcell_cp.png` overlays both vs the
   modified-Newtonian reference. This is the quantitative counterpart to the
   "clean surface" the cut cells were built for.
+- [~] **moving cut cells** (prescribed rigid motion; target: a train entering a
+  tunnel). Scope: imposed translation (possibly time-dependent), rotation kept
+  possible in the interfaces, no fluid-coupled motion. Approach: extend the
+  existing hybrid flux redistribution to a time-varying κ — conservative
+  balance on κ·V·U with the moving-wall flux (wall pressure + work p·w·n),
+  swept volume taken as the exact Δκ (free-stream preservation), covered /
+  uncovered cells handled by the same redistribution. Increments, each with
+  its gate: (1) polygon geometry + union of bodies; (2) single-grid CPU, 1st
+  order, gate on the exact piston solution + conservation; (3) 2nd order;
+  (4) `AmrML` (geometry per substep, EB band following the body, reflux with
+  varying κ); (5) Metal port in lock-step, `AmrGpuMLCut`; (6) `.ini` grammar +
+  tunnel-entry case; (7) viscous moving wall.
+  **Increment 1 done** (`feature/cutcell-moving-geometry`, gate `cutcell_poly`,
+  CI CPU): `cutcell::polygonMoments` — exact moments of a simple (possibly
+  concave) polygon: Sutherland-Hodgman volume, face apertures by line/polygon
+  intersection, EB centroid by clipping the boundary to the cell — and
+  `cutcell::unionMoments` (touching, non-overlapping bodies). Gate: fluid area
+  exact to **≤3e-9** at every resolution for an oblique, a concave and an
+  aligned polygon; polygon vs analytic half-plane moments **identical**;
+  ramp+box+ramp union = single trapezoid to **6e-8**; area conserved to
+  **2e-10** over a 200-position sub-cell translation sweep; fluid at rest
+  stays at rest (**8e-7**). `solid_method = cutcell` now accepts any set of
+  `circle`/`halfplane`/`rect`/`triangle` regions (was: exactly one circle or
+  half-plane); `cases/train_tunnel_cutcell.ini` (static train, train frame)
+  matches the quasi-1D nose/tail wave amplitudes to **4e-4** of p0 on
+  `AmrGpuCut`. Two robustness fixes that polygons made necessary (a curved
+  boundary hid them): **(a) one face, one coordinate** — `cutcell::build` now
+  derives every face from a base `Lattice` (origin + GLOBAL index × spacing, in
+  double) instead of each cell's fp32 centre ± h, so two cells sharing a face —
+  same grid, sibling patches or two AMR levels — agree bit for bit on its
+  aperture (before: an aligned edge could be seen closed by one cell and open
+  by its neighbour → unbalanced wall force, blow-up in 20 steps); the four AMR
+  classes pass their base lattice. **(b) aligned edges** — a polygon edge on a
+  cell face closes the face and the adjacent full cell is nudged one ulp below
+  κ = 1 so the solver applies the wall flux (exact wall, exact perimeter);
+  vertices within an absolute 1e-9 of the body size of a face line are snapped
+  onto it (level-independent decision), farther away they leave a genuine thin
+  fluid layer, checked stable down to κ = 1e-8 at 1st and 2nd order (hand
+  study, not a gate). All 15
+  existing `cutcell_*` gates unchanged (PASS).
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 

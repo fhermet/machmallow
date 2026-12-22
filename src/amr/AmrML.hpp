@@ -360,7 +360,8 @@ private:
         return cutcell::build(g, [&](double x0, double x1, double y0,
                                      double y1) {
             return momentFn(x0, x1, y0, y1);
-        });
+        }, cutcell::Lattice{double(base.x0), double(base.y0), double(base.dx),
+                            double(base.dy)});
     }
 
     // Geometry of the (l-1)-level parent grid that owns cell (cg,cgj); pairs
