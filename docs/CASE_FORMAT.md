@@ -205,8 +205,8 @@ The wall does work on the gas (moving-wall flux), cells are covered and
 uncovered conservatively, and the refined band follows the body. Limits of the
 moving path: `rect` and `triangle` regions only (every region of the case,
 moving or not), single gas, `scheme = muscl`. With `mu > 0` the moving wall is
-no-slip (the gas sticks to it and receives the work of the wall shear), with
-the same first-order wall shear as the static cut cells. It runs on the
+no-slip (the gas sticks to it and receives the work of the wall shear),
+second-order like the static cut cells. It runs on the
 multi-level classes (`cpu` and `hybrid`), and the time step is also limited so
 that a wall crosses at most half a cell per step. Cells inside a body are
 written with the ambient state at rest (first domain corner). Cases:

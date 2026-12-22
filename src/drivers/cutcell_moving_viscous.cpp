@@ -15,6 +15,8 @@
 //      source of momentum and of energy, so dE = w_wall * dPx exactly — also
 //      in a frame boosted along the wall, where that work is 7 times larger;
 //   6. two AMR levels on the advancing wall.
+// 2nd order in every case: the wall shear takes the velocity at a probe
+// point inside the fluid (solver/CutCell2D.hpp, wallProbeDistance).
 
 #include "amr/AmrML.hpp"
 #include "core/Boundary.hpp"
@@ -230,15 +232,16 @@ int main() {
                           {"sliding + retreating", ret}};
     std::printf("Rayleigh layer on a no-slip wall at W = %.2f c0, nu = %.0e, "
                 "t = %.2f -> %.2f; L1 error on u / W:\n", W, NU, T0, T1);
-    double eAdv64 = 0;
+    double eAdv32 = 0, eAdv64 = 0;
     for (const Case& c : cases) {
         const double e32 = run(c.R, 32, 1).l1, e64 = run(c.R, 64, 1).l1;
         const double e128 = run(c.R, 128, 1).l1;
         const double o1 = std::log2(e32 / e64), o2 = std::log2(e64 / e128);
         std::printf("  %-22s N = 32: %.3e | 64: %.3e (order %.2f) | 128: "
                     "%.3e (order %.2f)\n", c.name, e32, e64, o1, e128, o2);
-        ok = ok && e128 < 2.5e-3 && o2 > 0.7;
-        if (c.R.vn > 0) eAdv64 = e64;
+        // 2nd order, wall moving or not (probe-point wall shear)
+        ok = ok && e128 < 2.5e-4 && o2 > 1.7;
+        if (c.R.vn > 0) { eAdv32 = e32; eAdv64 = e64; }
     }
 
     // 4. wall at rest: moving path == static path
@@ -257,7 +260,26 @@ int main() {
                     "static no-slip scheme, max |dU| = %.3e (L1 %.3e / "
                     "%.3e)\n", d, a.l1, b.l1);
         // (not bit for bit: the two paths order their sums differently)
-        ok = ok && d < 1e-4 && std::fabs(a.l1 - b.l1) < 1e-2 * b.l1;
+        ok = ok && d < 1e-5 && std::fabs(a.l1 - b.l1) < 1e-2 * b.l1;
+        // the flow is invariant along the wall and must stay so: largest
+        // variation of the x-momentum along a row (periodic base-grid
+        // ghosts, limiter insensitive to rounding)
+        const int nx = 64 / 4;
+        double var[2] = {0, 0};
+        for (int k = 0; k < 2; ++k) {
+            const std::vector<Cons>& q = k ? b.base : a.base;
+            for (std::size_t r = 0; r + nx <= q.size(); r += nx) {
+                Real lo = q[r].mx, hi = lo;
+                for (int i = 1; i < nx; ++i) {
+                    lo = std::min(lo, q[r + i].mx);
+                    hi = std::max(hi, q[r + i].mx);
+                }
+                var[k] = std::max(var[k], double(hi - lo) / (RHO * W));
+            }
+        }
+        std::printf("  variation along the wall, in units of W: moving path "
+                    "%.2e, static path %.2e\n", var[0], var[1]);
+        ok = ok && var[0] < 1e-5 && var[1] < 1e-5;
     }
 
     // 5. dE = w_wall dPx in a closed channel, lab frame and boosted frame
@@ -278,10 +300,12 @@ int main() {
     // 6. AMR: base 32 + 1 level against uniform 64
     {
         const Result r = run(adv, 32, 2);
-        std::printf("advancing wall, base 32 + 1 level: L1 %.3e (uniform 64: "
-                    "%.3e), %zu cells vs %d\n", r.l1, eAdv64, r.cells,
-                    64 * 16);
-        ok = ok && r.l1 < 1.5 * eAdv64 && r.cells < 64 * 16;
+        std::printf("advancing wall, base 32 + 1 level: L1 %.3e (uniform 32: "
+                    "%.3e, 64: %.3e), %zu cells vs %d\n", r.l1, eAdv32,
+                    eAdv64, r.cells, 64 * 16);
+        // only the cells along the wall are refined, the rest of the layer
+        // stays on the base grid: between the two uniform errors
+        ok = ok && r.l1 < 0.65 * eAdv32 && r.cells < 64 * 16;
     }
     std::printf(ok ? "PASS\n" : "FAIL\n");
     return ok ? 0 : 1;

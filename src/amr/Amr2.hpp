@@ -514,14 +514,43 @@ private:
 
     bool cutO2On_() const { return cutCellOn_() && cfg_.cutCellO2; }
 
-    // Base-grid 2nd-order divergence (single grid: ghost Dc stays 0, the FRD
-    // sheds nothing across the domain boundary). Records base fluxes.
+    // Base-grid 2nd-order divergence. Records base fluxes. Gradient ghosts:
+    // periodic image, otherwise the nearest interior cell (the viscous face
+    // fluxes average the gradients of both cells of a face). Periodic in x:
+    // the D^c ghost columns hold their periodic image and what the
+    // redistribution sheds into them goes to that image; otherwise ghost D^c
+    // stays 0 and nothing is shed across the domain boundary.
     std::vector<Cons> cutBaseDivergenceO2_() {
-        const auto grad = lsqGradients(coarse, coarseGeo_);
-        const std::vector<Cons> Dc =
+        const int nx = coarse.nx, ny = coarse.ny;
+        auto grad = lsqGradients(coarse, coarseGeo_);
+        for (int j = 0; j < coarse.toty(); ++j)
+            for (int i = 0; i < coarse.totx(); ++i) {
+                if (i >= NG && i < NG + nx && j >= NG && j < NG + ny) continue;
+                int si = i - NG;
+                const int sj = std::clamp(j - NG, 0, ny - 1);
+                si = cfg_.periodicX ? (si % nx + nx) % nx
+                                    : std::clamp(si, 0, nx - 1);
+                grad[coarse.idx(i, j)] = grad[coarse.idx(NG + si, NG + sj)];
+            }
+        std::vector<Cons> Dc =
             cutCellDcO2(coarse, coarseGeo_, grad, cutFxC_, cutFyC_,
                         SideLeft | SideRight | SideBottom | SideTop, cfg_.mu);
-        return cutCellHybridD(coarse, coarseGeo_, Dc);
+        if (!cfg_.periodicX) return cutCellHybridD(coarse, coarseGeo_, Dc);
+        for (int j = NG; j < NG + ny; ++j)
+            for (int k = 0; k < NG; ++k) {
+                Dc[coarse.idx(k, j)] = Dc[coarse.idx(k + nx, j)];
+                Dc[coarse.idx(NG + nx + k, j)] = Dc[coarse.idx(NG + k, j)];
+            }
+        std::vector<Cons> D = cutCellHybridD(coarse, coarseGeo_, Dc);
+        for (int j = NG; j < NG + ny; ++j)
+            for (int k = 0; k < NG; ++k) {
+                Cons& lo = D[coarse.idx(k, j)];
+                Cons& hi = D[coarse.idx(NG + nx + k, j)];
+                D[coarse.idx(k + nx, j)] = D[coarse.idx(k + nx, j)] + lo;
+                D[coarse.idx(NG + k, j)] = D[coarse.idx(NG + k, j)] + hi;
+                lo = hi = Cons{0, 0, 0, 0};
+            }
+        return D;
     }
 
     // SSP-RK2 combine of one grid: U <- floor(0.5 Uold + 0.5 (U + dt D)).
@@ -703,6 +732,10 @@ private:
                 if (pi >= 0)
                     pGrad_[k][p.grid.idx(i, j)] =
                         pGrad_[pi][patches[pi].grid.idx(si, sj)];
+                else if (cfg_.mu > 0) // viscous tangential derivatives
+                    pGrad_[k][p.grid.idx(i, j)] = pGrad_[k][p.grid.idx(
+                        std::clamp(i, NG, NG + nf - 1),
+                        std::clamp(j, NG, NG + nf - 1))];
             }
     }
 

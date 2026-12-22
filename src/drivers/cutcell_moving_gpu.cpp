@@ -378,7 +378,7 @@ bool piston(MetalContext& ctx) {
                 "jump) front %.3e, back %.3e | CPU/GPU gap %.3e\n", eF, eB, d);
     // gap: a shock captured over 2-3 cells amplifies rounding differences
     // (measured 7e-4; the static lock-step gates allow 1e-2)
-    return eF < 2e-3 && eB < 2e-3 && d < 5e-3;
+    return eF < 2e-3 && eB < 2e-3 && d < 1e-4;
 }
 
 // ---- 5. viscous: Rayleigh layer on a moving no-slip wall ------------------------
@@ -453,10 +453,8 @@ bool rayleigh(MetalContext& ctx) {
                 "levels: L1(u)/W CPU %.4e, GPU %.4e | CPU/GPU gap %.3e over "
                 "the first 3 steps, %.3e at the end | stable dt CPU %.4e, "
                 "GPU %.4e\n", eC, eG, dEarly, d, double(dtC), double(dtG));
-    // lock-step while rounding has not been amplified: the no-slip wall row
-    // then develops a noise along the wall (static scheme too, see ROADMAP)
-    // which separates the two runs
-    return dEarly < 1e-5 && std::fabs(eG - eC) < 0.05 * eC && d < 2e-3 &&
+    // lock-step over the whole run
+    return dEarly < 1e-5 && std::fabs(eG - eC) < 0.01 * eC && d < 1e-5 &&
            same && std::fabs(double(dtG - dtC)) < 1e-3 * double(dtC);
 }
 

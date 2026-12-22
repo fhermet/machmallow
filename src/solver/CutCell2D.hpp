@@ -41,6 +41,19 @@ inline Prim reconstruct(const Prim& w, const PrimGrad& g, Real ox, Real oy) {
                 w.p + g.dx.p * ox + g.dy.p * oy};
 }
 
+// No-slip wall shear: mu (u_P - u_wall)_t / d, with the velocity taken at a
+// PROBE point P at distance d from the wall along its normal, inside the
+// fluid, reconstructed from the cell. (ox, oy): EB centroid - cell centre;
+// (nx, ny): unit wall normal pointing into the fluid. d is the distance of the
+// cell centre to the wall when that is at least half a cell (the probe is then
+// its foot, no extrapolation), half a cell otherwise: the probe then lies
+// between this centre and the next one along the normal, the gradient
+// interpolates. Taking the velocity AT the wall (d -> 0 in the reconstruction
+// but not in the quotient) shifts the wall by up to half a cell: 1st order.
+inline Real wallProbeDistance(Real ox, Real oy, Real nx, Real ny, Real dx) {
+    return std::max(-(ox * nx + oy * ny), Real(0.5) * dx);
+}
+
 // least-squares gradients (fluid 3x3 neighbourhood), Barth-Jespersen limited.
 // `limited=false` returns the raw LSQ gradients (for smooth order verification;
 // the limiter clips smooth extrema down to ~1st order, the usual TVD 4/3 cap).
@@ -95,7 +108,22 @@ inline std::vector<PrimGrad> lsqGradients(const Grid& g,
                 for (int c = 0; c < 4; ++c) {
                     double gx = (Syy * bx[c] - Sxy * by[c]) / det;
                     double gy = (Sxx * by[c] - Sxy * bx[c]) / det;
-                    // Barth-Jespersen limiter over the 3x3 neighbour offsets
+                    // Barth-Jespersen limiter over the 3x3 neighbour offsets,
+                    // with a tolerance of a few tens of ulp: an exact bound
+                    // makes the limiter flip between 0 and 1 on rounding
+                    // wherever a field is invariant along one direction (cell
+                    // at its local extremum, lateral slope at the last bit),
+                    // which then shows up as noise. Density and pressure:
+                    // relative to the smaller bound, so the reconstruction
+                    // stays positive next to a vacuum; velocities: relative
+                    // to the signal speed.
+                    const double tol =
+                        (c == 1 || c == 2)
+                            ? 2e-6 * (std::fabs(double(wc.u)) +
+                                      std::fabs(double(wc.v)) +
+                                      double(soundSpeed(wc)))
+                            : 2e-6 * std::min(double(whip[c]),
+                                              double(wlop[c]));
                     double phi = 1.0;
                     for (int dj = -1; dj <= 1 && limited; ++dj)
                         for (int di = -1; di <= 1; ++di) {
@@ -108,12 +136,12 @@ inline std::vector<PrimGrad> lsqGradients(const Grid& g,
                                 double(g.yc(j + dj)) - double(g.yc(j));
                             const double d = gx * ox + gy * oy;
                             double lim = 1.0;
-                            if (d > 1e-30)
+                            if (d > tol)
                                 lim = std::min(1.0, (double(whip[c]) -
-                                                     double(wcp[c])) / d);
-                            else if (d < -1e-30)
+                                                     double(wcp[c]) + tol) / d);
+                            else if (d < -tol)
                                 lim = std::min(1.0, (double(wlop[c]) -
-                                                     double(wcp[c])) / d);
+                                                     double(wcp[c]) - tol) / d);
                             phi = std::min(phi, lim);
                         }
                     gdx[c] = Real(phi * gx);
@@ -214,14 +242,15 @@ inline std::vector<Cons> cutCellDiv(const Grid& g,
                                        ox, oy);
             Cons feb = ebWallFlux(w, -m.eb.nx, -m.eb.ny);
             if (mu > 0) {
-                // no-slip: tangential shear over the normal distance to the
-                // wall (u_wall = 0). Adiabatic -> no heat / energy flux.
-                const Real dn = std::max(std::fabs(ox * m.eb.nx + oy * m.eb.ny),
-                                         Real(0.25) * dx);
-                const Real un = w.u * m.eb.nx + w.v * m.eb.ny;
-                const Real utx = w.u - un * m.eb.nx, uty = w.v - un * m.eb.ny;
-                feb.mx += mu * utx / dn;         // outward momentum flux
-                feb.my += mu * uty / dn;
+                // no-slip (u_wall = 0), adiabatic -> no heat / energy flux
+                const Real dn = wallProbeDistance(ox, oy, m.eb.nx, m.eb.ny, dx);
+                const Prim wp = reconstruct(toPrim(g.at(i, j)),
+                                            grad[g.idx(i, j)],
+                                            ox + dn * m.eb.nx,
+                                            oy + dn * m.eb.ny);
+                const Real un = wp.u * m.eb.nx + wp.v * m.eb.ny;
+                feb.mx += mu * (wp.u - un * m.eb.nx) / dn; // outward flux
+                feb.my += mu * (wp.v - un * m.eb.ny) / dn;
             }
             dU[g.idx(i, j)] = dU[g.idx(i, j)] - m.eb.area * feb;
         }
@@ -418,11 +447,14 @@ inline std::vector<Cons> cutCellDcO2(const Grid& g,
                                        ox, oy);
             Cons feb = ebWallFlux(w, -m.eb.nx, -m.eb.ny);
             if (mu > 0) { // no-slip EB traction (adiabatic)
-                const Real dn = std::max(std::fabs(ox * m.eb.nx + oy * m.eb.ny),
-                                         Real(0.25) * dx);
-                const Real un = w.u * m.eb.nx + w.v * m.eb.ny;
-                feb.mx += mu * (w.u - un * m.eb.nx) / dn;
-                feb.my += mu * (w.v - un * m.eb.ny) / dn;
+                const Real dn = wallProbeDistance(ox, oy, m.eb.nx, m.eb.ny, dx);
+                const Prim wp = reconstruct(toPrim(g.at(i, j)),
+                                            grad[g.idx(i, j)],
+                                            ox + dn * m.eb.nx,
+                                            oy + dn * m.eb.ny);
+                const Real un = wp.u * m.eb.nx + wp.v * m.eb.ny;
+                feb.mx += mu * (wp.u - un * m.eb.nx) / dn;
+                feb.my += mu * (wp.v - un * m.eb.ny) / dn;
             }
             dU[g.idx(i, j)] = dU[g.idx(i, j)] - m.eb.area * feb;
         }
