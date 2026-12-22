@@ -414,7 +414,8 @@ private:
         return cutcell::build(g, [&](double x0, double x1, double y0,
                                      double y1) {
             return momentFn(x0, x1, y0, y1);
-        });
+        }, cutcell::Lattice{double(coarse.x0), double(coarse.y0), double(coarse.dx),
+                            double(coarse.dy)});
     }
 
     // One single-rate cut-cell step. Ghosts are filled from the t^n state, the

@@ -148,9 +148,38 @@ standard `[amr]` rules (`levels`, `tag_threshold`, `subcycle`…). See
 
 > **Current limits** (v1.6): `backend = cpu` **or `hybrid`** (GPU, verified
 > CPU/GPU lock-step — arbitrary AMR depth and viscous no-slip on both),
-> `scheme = muscl` single-gas. TODO: cut-cells (to smooth the staircase). See
-> the [roadmap](../ROADMAP.md). Reference case: `cases/shock_wall.ini` (gates
-> `immersed_case`, `immersed_amr`, `immersed_gpu`).
+> `scheme = muscl` single-gas. See the [roadmap](../ROADMAP.md). Reference
+> case: `cases/shock_wall.ini` (gates `immersed_case`, `immersed_amr`,
+> `immersed_gpu`).
+
+### Exact boundary: `solid_method = cutcell`
+
+```ini
+solid_method = cutcell   # top level; default: staircase
+```
+
+The body is no longer a staircase of removed cells but an **exact embedded
+boundary**: each cell knows its fluid volume fraction, its face apertures and
+its wall segment (2nd order, viscous-capable, AMR at any depth on `cpu` and
+`hybrid`; the boundary band is refined automatically).
+
+The `[solid]` regions must be `circle`, `halfplane`, `rect` or `triangle`
+(not `band` / `sinex`). Several regions are combined into **one** geometry:
+they may **touch** (a ramp against a box makes a trapezoid) but must **not
+overlap**, and two distinct bodies should stay at least one cell apart. A body
+standing on a domain wall should continue beyond it, so the ghost cells under
+it are solid too:
+
+```ini
+[solid]
+region.1 = triangle 12 0 13 0 13 0.2   # nose ramp
+region.2 = rect 13 20 -1 0.2           # body, continued below the floor y = 0
+region.3 = rect 12 13 -1 0             # block under the ramp
+```
+
+Edges lying on cell faces (a box aligned with the grid) are exact walls. See
+`cases/cylinder_cutcell.ini` and `cases/train_tunnel_cutcell.ini` (gate
+`cutcell_poly`).
 
 ---
 
