@@ -10,6 +10,11 @@
 //      tunnel before the sound of the train does; across the moving nose, in
 //      the train frame, the flow conserves mass and total enthalpy between
 //      the section ahead and the annulus; the wave ahead is a simple wave.
+//      Cost counters: GPU synchronisations per level stage, units advanced
+//      without geometry;
+//   4. the state ghosts between the two stages filled on the GPU give the
+//      same bits as the CPU fill (every kind of side the GPU handles), and a
+//      side it cannot handle keeps the CPU fill.
 
 #include "amr/AmrGpuMLCut.hpp"
 #include "backend/metal/MetalContext.hpp"
@@ -20,6 +25,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -63,7 +69,8 @@ struct Run {
 Run runCase(MetalContext& ctx, const Config& cfg, const CaseDef& cd,
             const std::vector<double>& stops,
             const std::function<void(const AmrGpuMLCut&, const Run&, double)>&
-                probe) {
+                probe,
+            bool cpuGhosts = false) {
     AmrConfig a;
     a.blockC = cfg.getInt("amr.block", 8);
     a.maxLevels = cfg.getInt("amr.levels", 2);
@@ -76,6 +83,8 @@ Run runCase(MetalContext& ctx, const Config& cfg, const CaseDef& cd,
     a.cutCell = true;
     a.cutCellO2 = true;
     AmrGpuMLCut amr(ctx, cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, a);
+    amr.mvCpuGhosts = cpuGhosts;
+    amr.ghostsCopyOrData = cd.ghostsCopyOrData();
     amr.bodiesAt = [&cd](double t) { return cd.bodiesAt(t); };
     amr.fillPhysicalGhosts = [&cd](GridRef& g, double t) {
         cd.fillGhosts(g, t);
@@ -354,13 +363,70 @@ bool tunnel(MetalContext& ctx, const std::string& dir) {
     // one GPU synchronisation per level stage, plus one where cells are
     // uncovered or covered; and no geometry at all for the units (base grid,
     // patches) out of reach of the train.
+    // (the ghosts between the two stages are filled on the GPU: a level step
+    // is one synchronisation for its two stages)
     const double syncs = double(r.cost.syncs) / double(r.cost.stages);
     const double skip = double(r.cost.skipped) / double(r.cost.units);
     std::printf("  cost: %.2f GPU synchronisations per level stage (%zu "
                 "stages), %.0f %% of the units advanced without rebuilding "
                 "their geometry\n", syncs, r.cost.stages, 100 * skip);
     return quiet < 1e-6 && eMass < 2e-4 && eBern < 5e-3 && eWave < 2e-3 &&
-           syncs < 1.5 && skip > 0.2;
+           syncs < 0.8 && skip > 0.2 && r.cost.cpuFills == 0;
+}
+
+// ---- 4. ghost fill between the stages: GPU == CPU -------------------------------
+// The state ghosts of the predictor are filled on the GPU from maps derived
+// by probing the boundary conditions. Same bits as the CPU fill, with every
+// kind of condition the GPU handles (copies with signs: transmissive,
+// reflective, no-slip; content-independent: inflow) on the base grid and on
+// subcycled patches; and with a condition it cannot handle (back pressure:
+// the case says so, cf. CaseDef::ghostsCopyOrData) the fill stays on the CPU.
+bool ghosts(MetalContext& ctx) {
+    const auto text = [](const char* right) {
+        return std::string(
+                   "solid_method = cutcell\n[domain]\nx0 = 0\nx1 = 2\ny0 = 0\ny1 = 1\n"
+                   "[grid]\nnx = 32\nny = 16\n"
+                   "[state.a]\nrho = 1\nu = 0\nv = 0\np = 1\n"
+                   "[state.in]\nrho = 1.2\nu = 0.3\nv = 0\np = 1.3\n"
+                   "[ic]\ndefault = a\n"
+                   "[bc]\nleft = inflow in\nbottom = reflective\n"
+                   "top = noslip\nright = ") +
+               right +
+               "\n[solid]\n"
+               "region.1 = rect 0.31 0.57 -1 0.23\n"
+               "region.2 = triangle 0.57 0 0.57 0.23 0.68 0\n"
+               "velocity.1 = 0.4 0\nvelocity.2 = 0.4 0\n"
+               "[amr]\nlevels = 3\nblock = 8\nsubcycle = true\n"
+               "tag_threshold = 0.01\nregrid_every = 2\n";
+    };
+    const auto run = [&](const char* right, bool cpu, std::vector<Cons>& out) {
+        const Config cfg = fromText(text(right));
+        const CaseDef cd = CaseDef::parse(cfg);
+        return runCase(ctx, cfg, cd, {0.6},
+            [&](const AmrGpuMLCut& amr, const Run& r, double) {
+                forComposite(amr, r.levels, r.bc,
+                    [&](const GridRef& g, const cutcell::Geometry&, int i,
+                        int j) { out.push_back(g.at(i, j)); });
+            }, cpu);
+    };
+    std::vector<Cons> a, b, c;
+    const Run rg = run("transmissive", false, a);
+    const Run rc = run("transmissive", true, b);
+    const Run rb = run("backpressure 0 1 1 1", false, c);
+    std::size_t diff = a.size() == b.size() ? 0 : 1;
+    for (std::size_t k = 0; !diff && k < a.size(); ++k)
+        if (std::memcmp(&a[k], &b[k], sizeof(Cons)) != 0) ++diff;
+    std::printf(
+        "ghost fill between the stages, 3 subcycled levels, inflow / "
+        "reflective / no-slip / transmissive sides (%d steps, %zu cells): "
+        "GPU vs CPU fill, cells that differ: %zu | fills GPU/CPU: %zu/%zu, "
+        "forced CPU %zu/%zu, with a back-pressure side %zu/%zu\n",
+        rg.steps, a.size(), diff, rg.cost.gpuFills, rg.cost.cpuFills,
+        rc.cost.gpuFills, rc.cost.cpuFills, rb.cost.gpuFills,
+        rb.cost.cpuFills);
+    return diff == 0 && !a.empty() && rg.cost.gpuFills > 0 &&
+           rg.cost.cpuFills == 0 && rc.cost.gpuFills == 0 &&
+           rb.cost.cpuFills > 0 && rg.cost.syncs < rc.cost.syncs;
 }
 
 } // namespace
@@ -372,6 +438,7 @@ int main(int argc, char** argv) {
     ok = grammar() && ok;
     ok = piston(ctx, dir) && ok;
     ok = tunnel(ctx, dir) && ok;
+    ok = ghosts(ctx) && ok;
     std::printf(ok ? "PASS\n" : "FAIL\n");
     return ok ? 0 : 1;
 }

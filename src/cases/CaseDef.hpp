@@ -356,6 +356,31 @@ public:
         if (mask & SideTop) side_(g, t, 3);
     }
 
+    // True if every ghost cell written by fillGhosts / fillGhostSides is the
+    // copy of a cell up to component signs, whatever the state, or a value
+    // independent of the grid content (cf. AmrGpuMLCut::ghostsCopyOrData).
+    bool ghostsCopyOrData() const {
+        for (int d = 0; d < 4; ++d) {
+            if (d < 2 ? periodicX : periodicY) continue;
+            for (int k = 0; k < (sides_[d].split ? 2 : 1); ++k) {
+                const Spec& sp = k ? sides_[d].b : sides_[d].a;
+                switch (sp.type) {
+                case Bc::Transmissive:
+                case Bc::NoSlip:
+                case Bc::Analytic:
+                case Bc::Inflow:
+                    break;
+                case Bc::Reflective: // hydrostatic extrapolation under gravity
+                    if ((d < 2 ? gx : gy) != 0) return false;
+                    break;
+                default: // back pressure, reservoir: depend on the state
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     // For the preflight printer: name, primitive state, shock speed
     // (0 unless RH-derived), plus the fastest signal speed of the case.
     struct StateInfo {

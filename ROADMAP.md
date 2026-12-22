@@ -944,10 +944,40 @@ normal velocity, slip). First brick laid:
   Mcell-steps/s); at double resolution 9.4 → 15.7. Gates: windowed build ==
   full build bit for bit over 192 steps; on the tunnel case, GPU
   synchronisations per level stage < 1.5 and share of units advanced without
-  geometry > 20 % (counters, deterministic — not timings). What is left: one
-  synchronisation per level stage (~0.5 ms: the ghost fill between stages is
-  on the CPU, as in the static path) and the geometry of the cells along the
-  bodies; `AmrML` (CPU reference) only gets the windowed build.
+  geometry > 20 % (counters, deterministic — not timings). `AmrML` (CPU
+  reference) only gets the windowed build.
+
+  **State ghosts between the two stages on the GPU**
+  (`perf/cutcell-moving-gpu-ghosts`; gate `cutcell_moving_case` CI GPU). The
+  predictor's ghosts were filled by the CPU, which cut every 2nd-order level
+  step into two command buffers. They are now filled by three GPU passes, in
+  the order of the CPU fill: sibling-owned ghosts (kernel `mv_copy`),
+  coarse-fine ghosts (`mv_put`: they only depend on the parent level, so the
+  CPU prolongs them BEFORE the step), physical conditions (`mv_copy_s`, copy
+  with component signs). The physical conditions are opaque callbacks: the
+  maps are derived by probing them on grids of tags, which sorts each ghost
+  into copy of a cell (transmissive, reflective, no-slip, periodic; chains
+  resolved to the source cell) or value independent of the content (inflow,
+  analytic: evaluated by the CPU before the step). A probe cannot prove a
+  condition is a copy for every state (a back pressure is one when
+  supersonic — the first version of the gate caught exactly that), so the
+  caller vouches for it: `AmrGpuMLCut::ghostsCopyOrData`, set by `run` from
+  `CaseDef::ghostsCopyOrData()` (false with back pressure, reservoir, or a
+  reflective wall under gravity: the CPU fill is kept). The stage-1 flux
+  registers are saved by a blit. A level step is then ONE synchronisation
+  for its two stages, unless cells are uncovered or covered: 1.14
+  synchronisations per stage → **0.64**. Results bit for bit unchanged
+  (output files of the tunnel case compared).
+  Gates (`cutcell_moving_case`): GPU fill == CPU fill bit for bit on 3
+  subcycled levels with inflow / reflective / no-slip / transmissive sides
+  (0 cell differs out of 7232 after 50 steps); with a back-pressure side the
+  fill stays on the CPU; tunnel case: synchronisations per stage < 0.8, no
+  CPU fill. `train_tunnel_entry.ini`: 14.6 s → **13.0 s** (12.2 → 13.7
+  Mcell-steps/s), double resolution 15.7 → 17.7: a modest gain, because the
+  time behind a synchronisation is now mostly the GPU running ~20 small
+  dispatches per stage, not the round trip. Where the rest goes (sampling):
+  46 % waiting for the GPU, 24 % geometry of the cells along the bodies,
+  10 % CPU copies (U^n saved per unit, geometry hand-over).
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
