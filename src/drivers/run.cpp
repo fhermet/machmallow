@@ -507,9 +507,9 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(
                     "moving solids: every [solid] region must be a rect or "
                     "a triangle");
-            if (acfg.mu > 0 || acfg.species || acfg.weno)
+            if (acfg.species || acfg.weno)
                 throw std::runtime_error(
-                    "moving solids: Euler, single gas, scheme = muscl only");
+                    "moving solids: single gas, scheme = muscl only");
         }
         const auto bodiesAt = [&cd](double t) { return cd.bodiesAt(t); };
         const auto momentFn = [&cd](double x0, double x1, double y0,

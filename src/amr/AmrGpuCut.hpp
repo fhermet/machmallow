@@ -127,16 +127,27 @@ public:
     // from the shared buffers. Fine cells are half-size; subcycling lets them
     // take two dt/2 substeps, so their bound is doubled.
     Real maxStableDtAll(Real cfl) const {
+        // convective limit + explicit diffusion limit (as maxStableDt)
+        const Real mu = cfg_.mu;
         const auto waveDt = [&](const GridRef& g) {
-            Real sx = 0, sy = 0;
+            Real sx = 0, sy = 0, nuMax = 0;
             for (int j = NG; j < NG + g.ny; ++j)
                 for (int i = NG; i < NG + g.nx; ++i) {
                     const Prim w = toPrim(g.at(i, j));
                     const Real c = soundSpeed(w);
                     sx = std::max(sx, std::fabs(w.u) + c);
                     sy = std::max(sy, std::fabs(w.v) + c);
+                    if (mu > 0) nuMax = std::max(nuMax, mu / w.rho);
                 }
-            return cfl * std::min(g.dx / sx, g.dy / sy);
+            Real dt = cfl * std::min(g.dx / sx, g.dy / sy);
+            if (mu > 0) {
+                const Real nuEff =
+                    nuMax * std::max(Real(4.0 / 3.0), GAMMA / PRANDTL);
+                dt = std::min(dt, cfl * Real(0.5) /
+                                      (nuEff * (1 / (g.dx * g.dx) +
+                                                1 / (g.dy * g.dy))));
+            }
+            return dt;
         };
         Real dt = waveDt(coarseRef());
         for (const Patch& p : patches) {

@@ -142,16 +142,27 @@ public:
     }
 
     Real maxStableDtAll(Real cfl) const {
+        // convective limit + explicit diffusion limit (as maxStableDt)
+        const Real mu = cfg_.mu;
         const auto waveDt = [&](const GridRef& g) {
-            Real sx = 0, sy = 0;
+            Real sx = 0, sy = 0, nuMax = 0;
             for (int j = NG; j < NG + g.ny; ++j)
                 for (int i = NG; i < NG + g.nx; ++i) {
                     const Prim w = toPrim(g.at(i, j));
                     const Real c = soundSpeed(w);
                     sx = std::max(sx, std::fabs(w.u) + c);
                     sy = std::max(sy, std::fabs(w.v) + c);
+                    if (mu > 0) nuMax = std::max(nuMax, mu / w.rho);
                 }
-            return cfl * std::min(g.dx / sx, g.dy / sy);
+            Real dt = cfl * std::min(g.dx / sx, g.dy / sy);
+            if (mu > 0) {
+                const Real nuEff =
+                    nuMax * std::max(Real(4.0 / 3.0), GAMMA / PRANDTL);
+                dt = std::min(dt, cfl * Real(0.5) /
+                                      (nuEff * (1 / (g.dx * g.dx) +
+                                                1 / (g.dy * g.dy))));
+            }
+            return dt;
         };
         Real dt = waveDt(coarseRef());
         for (std::size_t k = 0; k < lvls_.size(); ++k)
@@ -262,6 +273,11 @@ private:
             if (!mvReady_) {
                 coarse_.enableMoving();
                 for (Level& L : lvls_) L.pool->enableMovingPool();
+                if (cfg_.mu > 0 && cfg_.cutCellO2) { // as moving::rate
+                    const Real kT = heatConductivity(cfg_.mu);
+                    coarse_.setViscosity(cfg_.mu, kT);
+                    for (Level& L : lvls_) L.pool->setViscosity(cfg_.mu, kT);
+                }
                 mvReady_ = true;
             }
             return;

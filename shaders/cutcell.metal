@@ -591,7 +591,7 @@ struct MVP {
     int stride;   // cells per pool slot (0 for plain kernels)
     int stage;    // 0: state on g0, 1: predicted state on g1
     int avg;      // mv_dc: 1 -> use 0.5 (dUa + dUb)
-    int pad0, pad1;
+    float mu, kT; // dynamic viscosity + heat conductivity (0 = inviscid)
 };
 
 // Moving-wall flux: no mass, wall pressure from the Riemann problem on the
@@ -614,7 +614,21 @@ inline void mvFluxXBody(device const float4* q, device const MVMom* M,
     const float4 wL = recon(toPrim(q[id]), Gdx[id], Gdy[id], ox, 0.0f);
     const float4 wR = recon(toPrim(q[id + 1]), Gdx[id + 1], Gdy[id + 1], -ox,
                             0.0f);
-    Fx[id] = (a * P.dy) * hllcFluxX(wL, wR);
+    float4 f = (a * P.dy) * hllcFluxX(wL, wR);
+    if (P.mu > 0.0f) { // Stokes + Fourier (as ccFluxXo2Body)
+        const float4 a0 = toPrim(q[id]), a1 = toPrim(q[id + 1]);
+        const float ux = (a1.y - a0.y) / P.dx;
+        const float vx = (a1.z - a0.z) / P.dx;
+        const float uy = 0.5f * (Gdy[id].y + Gdy[id + 1].y);
+        const float vy = 0.5f * (Gdy[id].z + Gdy[id + 1].z);
+        const float txx = P.mu * (4.0f / 3.0f * ux - 2.0f / 3.0f * vy);
+        const float txy = P.mu * (uy + vx);
+        const float ub = 0.5f * (a0.y + a1.y), vb = 0.5f * (a0.z + a1.z);
+        const float Tx = (a1.w / a1.x - a0.w / a0.x) / P.dx;
+        f -= (a * P.dy) *
+             float4(0.0f, txx, txy, ub * txx + vb * txy + P.kT * Tx);
+    }
+    Fx[id] = f;
 }
 inline void mvFluxYBody(device const float4* q, device const MVMom* M,
                         device const float4* Gdx, device const float4* Gdy,
@@ -627,7 +641,21 @@ inline void mvFluxYBody(device const float4* q, device const MVMom* M,
     const float4 wB = recon(toPrim(q[id]), Gdx[id], Gdy[id], 0.0f, oy);
     const float4 wT = recon(toPrim(q[id + P.tx]), Gdx[id + P.tx],
                             Gdy[id + P.tx], 0.0f, -oy);
-    Fy[id] = (a * P.dx) * hllcFluxY(wB, wT);
+    float4 f = (a * P.dx) * hllcFluxY(wB, wT);
+    if (P.mu > 0.0f) {
+        const float4 a0 = toPrim(q[id]), a1 = toPrim(q[id + P.tx]);
+        const float uy = (a1.y - a0.y) / P.dy;
+        const float vy = (a1.z - a0.z) / P.dy;
+        const float ux = 0.5f * (Gdx[id].y + Gdx[id + P.tx].y);
+        const float vx = 0.5f * (Gdx[id].z + Gdx[id + P.tx].z);
+        const float txy = P.mu * (uy + vx);
+        const float tyy = P.mu * (4.0f / 3.0f * vy - 2.0f / 3.0f * ux);
+        const float ub = 0.5f * (a0.y + a1.y), vb = 0.5f * (a0.z + a1.z);
+        const float Ty = (a1.w / a1.x - a0.w / a0.x) / P.dy;
+        f -= (a * P.dx) *
+             float4(0.0f, txy, tyy, ub * txy + vb * tyy + P.kT * Ty);
+    }
+    Fy[id] = f;
 }
 // Extensive rate dU (not divided by the volume): face balance + moving wall.
 inline void mvDuBody(device const float4* q, device const MVMom* M,
@@ -645,7 +673,20 @@ inline void mvDuBody(device const float4* q, device const MVMom* M,
         if (cut)
             w = recon(w, Gdx[id], Gdy[id], P.stage == 0 ? m.cx0 : m.cx1,
                       P.stage == 0 ? m.cy0 : m.cy1);
-        d -= m.ebA * ebMovingWallFlux(w, m.nox, m.noy, m.wx, m.wy);
+        float4 fw = ebMovingWallFlux(w, m.nox, m.noy, m.wx, m.wy);
+        if (P.mu > 0.0f) { // no-slip traction RELATIVE to the wall + its work
+            const float cx = P.stage == 0 ? m.cx0 : m.cx1;
+            const float cy = P.stage == 0 ? m.cy0 : m.cy1;
+            const float dn = cut ? max(fabs(cx * m.nox + cy * m.noy),
+                                       0.25f * P.dx)
+                                 : 0.5f * P.dx;
+            const float ru = w.y - m.wx, rv = w.z - m.wy;
+            const float rn = ru * m.nox + rv * m.noy;
+            const float tx = P.mu * (ru - rn * m.nox) / dn;
+            const float ty = P.mu * (rv - rn * m.noy) / dn;
+            fw += float4(0.0f, tx, ty, tx * m.wx + ty * m.wy);
+        }
+        d -= m.ebA * fw;
     }
     dU[id] = d;
 }

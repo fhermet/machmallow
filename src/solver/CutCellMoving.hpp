@@ -150,14 +150,22 @@ inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
 // edges that are physical boundaries (constant reconstruction there, as in
 // cutCellDcO2). Fx/Fy (optional) record the extensive face fluxes, indexed by
 // the lower cell of each face, for the AMR flux registers.
+// `mu` > 0 (needs the gradients): Navier-Stokes. Face fluxes get the Stokes +
+// Fourier terms of cutCellDcO2 through the averaged apertures, and the wall
+// is NO-SLIP and adiabatic: it drags the gas with the traction
+// mu (u - w)_t / d_n and gives it the work of that traction, tau . w.
 inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
                               const cutcell::Geometry& geo,
                               const std::vector<PrimGrad>* gradIn,
                               unsigned physSides, std::vector<Cons>* Fx,
-                              std::vector<Cons>* Fy, double& power) {
+                              std::vector<Cons>* Fy, double& power,
+                              Real mu = 0) {
     const bool o2 = gradIn != nullptr;
+    const bool visc = mu > 0 && o2;
     const Real dx = g.dx, dy = g.dy, tiny = Real(1e-9);
     const Real hx = Real(0.5) * dx, hy = Real(0.5) * dy;
+    const Real kT = visc ? heatConductivity(mu) : Real(0);
+    const Real c23 = Real(2.0 / 3.0), c43 = Real(4.0 / 3.0);
     // averaged apertures, closed wherever a neighbour never holds fluid
     // during the step (keeps the closure consistent with the fluxes)
     const auto ax = [&](int i, int j) -> Real {      // face (i | i+1)
@@ -183,8 +191,24 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
             const bool wall = (i < NG && (physSides & SideLeft)) ||
                               (i + 1 >= NG + g.nx && (physSides & SideRight));
             const Real ox = wall ? Real(0) : hx;
-            const Cons f = (a * dy) * hllcFluxX(state(i, j, ox, 0),
-                                                state(i + 1, j, -ox, 0));
+            Cons f = (a * dy) * hllcFluxX(state(i, j, ox, 0),
+                                          state(i + 1, j, -ox, 0));
+            if (visc) { // Stokes + Fourier (as cutCellDcO2)
+                const Prim a0 = toPrim(g.at(i, j)), a1 = toPrim(g.at(i + 1, j));
+                const PrimGrad& ga = (*gradIn)[g.idx(i, j)];
+                const PrimGrad& gb = (*gradIn)[g.idx(i + 1, j)];
+                const Real ux = (a1.u - a0.u) / dx, vx = (a1.v - a0.v) / dx;
+                const Real uy = Real(0.5) * (ga.dy.u + gb.dy.u);
+                const Real vy = Real(0.5) * (ga.dy.v + gb.dy.v);
+                const Real txx = mu * (c43 * ux - c23 * vy);
+                const Real txy = mu * (uy + vx);
+                const Real ub = Real(0.5) * (a0.u + a1.u);
+                const Real vb = Real(0.5) * (a0.v + a1.v);
+                const Real Tx = (a1.p / a1.rho - a0.p / a0.rho) / dx;
+                f.mx -= (a * dy) * txx;
+                f.my -= (a * dy) * txy;
+                f.E -= (a * dy) * (ub * txx + vb * txy + kT * Tx);
+            }
             if (Fx) (*Fx)[g.idx(i, j)] = f;
             dU[g.idx(i, j)] = dU[g.idx(i, j)] - f;
             dU[g.idx(i + 1, j)] = dU[g.idx(i + 1, j)] + f;
@@ -196,8 +220,24 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
             const bool wall = (j < NG && (physSides & SideBottom)) ||
                               (j + 1 >= NG + g.ny && (physSides & SideTop));
             const Real oy = wall ? Real(0) : hy;
-            const Cons f = (a * dx) * hllcFluxY(state(i, j, 0, oy),
-                                                state(i, j + 1, 0, -oy));
+            Cons f = (a * dx) * hllcFluxY(state(i, j, 0, oy),
+                                          state(i, j + 1, 0, -oy));
+            if (visc) {
+                const Prim a0 = toPrim(g.at(i, j)), a1 = toPrim(g.at(i, j + 1));
+                const PrimGrad& ga = (*gradIn)[g.idx(i, j)];
+                const PrimGrad& gb = (*gradIn)[g.idx(i, j + 1)];
+                const Real uy = (a1.u - a0.u) / dy, vy = (a1.v - a0.v) / dy;
+                const Real ux = Real(0.5) * (ga.dx.u + gb.dx.u);
+                const Real vx = Real(0.5) * (ga.dx.v + gb.dx.v);
+                const Real txy = mu * (uy + vx);
+                const Real tyy = mu * (c43 * vy - c23 * ux);
+                const Real ub = Real(0.5) * (a0.u + a1.u);
+                const Real vb = Real(0.5) * (a0.v + a1.v);
+                const Real Ty = (a1.p / a1.rho - a0.p / a0.rho) / dy;
+                f.mx -= (a * dx) * txy;
+                f.my -= (a * dx) * tyy;
+                f.E -= (a * dx) * (ub * txy + vb * tyy + kT * Ty);
+            }
             if (Fy) (*Fy)[g.idx(i, j)] = f;
             dU[g.idx(i, j)] = dU[g.idx(i, j)] - f;
             dU[g.idx(i, j + 1)] = dU[g.idx(i, j + 1)] + f;
@@ -220,9 +260,23 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
             const Prim w = cut ? state(i, j, m.eb.cx - g.xc(i),
                                        m.eb.cy - g.yc(j))
                                : toPrim(g.at(i, j));
-            const Cons f = Real(A) * ebMovingWallFlux(w, nox, noy,
-                                                      M.wx[g.idx(i, j)],
-                                                      M.wy[g.idx(i, j)]);
+            const Real wx = M.wx[g.idx(i, j)], wy = M.wy[g.idx(i, j)];
+            Cons fw = ebMovingWallFlux(w, nox, noy, wx, wy);
+            if (visc) { // no-slip traction on the gas RELATIVE to the wall
+                const Real dn =
+                    cut ? std::max(std::fabs((m.eb.cx - g.xc(i)) * nox +
+                                             (m.eb.cy - g.yc(j)) * noy),
+                                   Real(0.25) * dx)
+                        : Real(0.5) * dx;
+                const Real ru = w.u - wx, rv = w.v - wy;
+                const Real rn = ru * nox + rv * noy;
+                const Real tx = mu * (ru - rn * nox) / dn;
+                const Real ty = mu * (rv - rn * noy) / dn;
+                fw.mx += tx;                    // outward momentum flux
+                fw.my += ty;
+                fw.E += tx * wx + ty * wy;      // work of the traction
+            }
+            const Cons f = Real(A) * fw;
             dU[g.idx(i, j)] = dU[g.idx(i, j)] - f;
             power -= double(f.E);
         }

@@ -9,7 +9,9 @@
 //      with flow tagging: composite mass conservation;
 //   3. entropy blob + body moving with the flow (exact solution), 2 levels,
 //      1st and 2nd order;
-//   4. shock piston on 2 levels: plateaus against the exact solution.
+//   4. shock piston on 2 levels: plateaus against the exact solution;
+//   5. viscous (increment 7): Rayleigh layer on a no-slip wall sliding and
+//      advancing into the gas, 2 levels (cf. cutcell_moving_viscous).
 
 #include "amr/AmrGpuMLCut.hpp"
 #include "amr/AmrML.hpp"
@@ -379,6 +381,85 @@ bool piston(MetalContext& ctx) {
     return eF < 2e-3 && eB < 2e-3 && d < 5e-3;
 }
 
+// ---- 5. viscous: Rayleigh layer on a moving no-slip wall ------------------------
+bool rayleigh(MetalContext& ctx) {
+    const double rho = 1.4, nu = 5e-3, W = 0.05, vn = 0.1, t0 = 0.25, t1 = 1.0;
+    const double yw0 = 0.2037;
+    const int N = 32, levels = 2;
+    const auto exact = [&](double y, double t) {
+        const double eta =
+            std::max(y - yw0 - vn * (t - t0), 0.0) / (2 * std::sqrt(nu * t));
+        return Prim{Real(rho), Real(W * std::erfc(eta)), Real(vn), Real(1)};
+    };
+    const auto fillY = [&](auto& g, double t) {
+        for (int j = 0; j < g.toty(); ++j) {
+            if (j >= NG && j < NG + g.ny) continue;
+            for (int i = 0; i < g.totx(); ++i)
+                g.at(i, j) = toCons(exact(double(g.yc(j)), t));
+        }
+    };
+    AmrConfig cfg = config(levels, true, Real(1e30));
+    cfg.periodicX = true;
+    cfg.mu = Real(rho * nu);
+    const auto wire = [&](auto& amr) {
+        amr.bodiesAt = [&](double s) {       // rigid slab, wider than the box
+            const double x = W * s, yw = yw0 + vn * s;
+            return std::vector<Polygon>{
+                {{-5 + x, yw - 1}, {5 + x, yw - 1}, {5 + x, yw}, {-5 + x, yw}}};
+        };
+        amr.fillPhysicalGhosts = [&](auto& g, double s) {
+            fillPeriodicX(g);
+            fillY(g, t0 + s);
+        };
+        amr.fillPatchPhysical = [&](auto& g, double s, unsigned sd) {
+            if (sd & (SideBottom | SideTop)) fillY(g, t0 + s);
+        };
+        amr.init([&](Real, Real y) { return toCons(exact(double(y), t0)); });
+    };
+    AmrML cpu(N / 4, N, 0, 0, Real(0.25), 1, cfg);
+    AmrGpuMLCut gpu(ctx, N / 4, N, 0, 0, Real(0.25), 1, cfg);
+    wire(cpu);
+    wire(gpu);
+    const Real dtC = cpu.maxStableDtAll(Real(0.4));
+    const Real dtG = gpu.maxStableDtAll(Real(0.4));
+    const int n = int(std::ceil((t1 - t0) / double(dtC)));
+    const Real dt = Real((t1 - t0) / n);
+    double s = 0, dEarly = 0;
+    bool same = true;
+    for (int k = 0; k < n; ++k) {
+        cpu.step(dt, s);
+        gpu.step(dt, s);
+        s += double(dt);
+        if (k < 3) dEarly = std::max(dEarly, gap(cpu, gpu, levels, same));
+    }
+    const auto l1 = [&](const auto& amr) {
+        double e = 0, area = 0;
+        forComposite(amr, levels,
+                     [&](const GridRef& g, const cutcell::Geometry& geo, int i,
+                         int j) {
+                         const double k = double(geo.at(i, j).vol) *
+                                          double(g.dx) * double(g.dy);
+                         if (k <= 0) return;
+                         e += k * std::fabs(double(toPrim(g.at(i, j)).u) -
+                                            double(exact(double(g.yc(j)),
+                                                         t0 + s).u)) / W;
+                         area += k;
+                     });
+        return e / area;
+    };
+    const double d = gap(cpu, gpu, levels, same);
+    const double eC = l1(cpu), eG = l1(gpu);
+    std::printf("viscous: Rayleigh layer on a wall sliding + advancing, 2 "
+                "levels: L1(u)/W CPU %.4e, GPU %.4e | CPU/GPU gap %.3e over "
+                "the first 3 steps, %.3e at the end | stable dt CPU %.4e, "
+                "GPU %.4e\n", eC, eG, dEarly, d, double(dtC), double(dtG));
+    // lock-step while rounding has not been amplified: the no-slip wall row
+    // then develops a noise along the wall (static scheme too, see ROADMAP)
+    // which separates the two runs
+    return dEarly < 1e-5 && std::fabs(eG - eC) < 0.05 * eC && d < 2e-3 &&
+           same && std::fabs(double(dtG - dtC)) < 1e-3 * double(dtC);
+}
+
 } // namespace
 
 int main() {
@@ -389,6 +470,7 @@ int main() {
     ok = blob(ctx, false) && ok;
     ok = blob(ctx, true) && ok;
     ok = piston(ctx) && ok;
+    ok = rayleigh(ctx) && ok;
     std::printf(ok ? "PASS\n" : "FAIL\n");
     return ok ? 0 : 1;
 }

@@ -648,7 +648,7 @@ private:
                 double pw = 0;
                 std::vector<Cons> d = moving::rate(
                     *u.g, u.s->M, end ? u.s->M.g1 : u.s->M.g0,
-                    o2 ? u.grad : nullptr, u.sides, u.Fx, u.Fy, pw);
+                    o2 ? u.grad : nullptr, u.sides, u.Fx, u.Fy, pw, cfg_.mu);
                 if (!second) {
                     u.s->dU = std::move(d);
                 } else {

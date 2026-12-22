@@ -41,6 +41,7 @@ jobs:
           ./build/cutcell_piston
           ./build/cutcell_moving_o2
           ./build/cutcell_moving_amr
+          ./build/cutcell_moving_viscous
           ./build/reactor
           ./build/casedef_test
           for c in cases/*.ini; do ./build/run --check "$c"; done

@@ -865,6 +865,36 @@ normal velocity, slip). First brick laid:
   proportional to the number of cells at every substep (packing, masks) and
   the GPU round trips — far from the 150 Mcell-steps/s of the static path.
 
+  **Increment 7 done** (`feature/cutcell-moving-viscous`, gate
+  `cutcell_moving_viscous`, CI CPU; viscous lock-step added to
+  `cutcell_moving_gpu`): viscous flow around a moving body. `moving::rate`
+  takes `mu`: Stokes + Fourier face fluxes through the averaged apertures, and
+  a NO-SLIP adiabatic wall — traction mu (u − w)_t / d_n on the gas, relative
+  to the wall velocity, plus the work of that traction, τ·w. Same kernels on
+  Metal (`mv_flux_x/y`, `mv_du`; `mu`, `kT` in `MVP`). `run.cpp` accepts
+  `mu > 0` with `velocity.N`. Gate, on Rayleigh's problem (wall sliding at
+  0.05 c0, exact erfc profile, wall off the grid lines): free stream with
+  μ > 0 **1.0e-6**; L1(u)/W at N = 32 / 64 / 128: sliding 7.0e-3 / 3.9e-3 /
+  **1.9e-3**, sliding + advancing 7.0e-3 / 3.4e-3 / **2.0e-3**, sliding +
+  retreating 6.1e-3 / 3.3e-3 / **1.8e-3** — the motion (cells covered and
+  uncovered inside the boundary layer) costs nothing, and the order (~1) is
+  that of the static wall shear; wall at rest: the moving path gives the
+  static scheme back (2e-5, rounding); closed channel: dE = w·dPx to
+  **1.5e-7** of the total energy at wall speeds 0.05 and 0.35 c0 (the work
+  term); base 32 + 1 level: 3.8e-3 with 272 cells vs 1024. GPU: lock-step
+  **2.4e-7** over the first 3 steps, L1 within 3 %.
+  Found on the way, fixed: `AmrGpuMLCut` / `AmrGpuCut::maxStableDtAll`
+  ignored the diffusion limit (static viscous cut cells on `hybrid` could be
+  run above their stable step; CPU 5.0e-3 vs GPU 1.1e-2 on the gate). Found,
+  NOT fixed (static scheme, outside this increment): the no-slip cut-cell row
+  develops a noise ALONG the wall, ±1 % of the wall speed on an x-invariant
+  flow, seeded by rounding, bounded by the limiter, identical on the static
+  path. Suspect: the traction uses the velocity extrapolated to the wall with
+  the LSQ gradient (a feedback through the neighbours) rather than the cell
+  value. It caps the wall at first order and makes CPU/GPU runs separate
+  after a few steps (hence the 3-step lock-step) — to be revisited together
+  with the wall-shear order (`cutcell_viscous`, `blasius` to re-baseline).
+
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their

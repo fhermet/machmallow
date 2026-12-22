@@ -425,7 +425,8 @@ public:
     struct MVParams {
         std::int32_t tx, ty, nx, ny;
         float dx, dy, dt;
-        std::int32_t stride, stage, avg, pad0 = 0, pad1 = 0;
+        std::int32_t stride, stage, avg;
+        float mu = 0, kT = 0;
     };
 
     // Pack a MovingGeometry for the kernels, with the arithmetic of
@@ -622,7 +623,8 @@ private:
     MVParams mvParams_(const std::vector<int>* active, Real dt, int stage,
                        int avg) const {
         return MVParams{tx_, ty_, nx_, ny_, float(dx_), float(dy_), float(dt),
-                        active ? tx_ * ty_ : 0, stage, avg};
+                        active ? tx_ * ty_ : 0, stage, avg, float(mu_),
+                        float(kT_)};
     }
     void mvEncode_(MTL::CommandBuffer* cmd, MTL::ComputePipelineState* pso,
                    std::initializer_list<MTL::Buffer*> bufs, const MVParams& p,
