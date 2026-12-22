@@ -57,6 +57,7 @@ public:
         std::vector<Cons> rk0;    // RK step start state (WENO mode)
         std::vector<std::uint8_t> solid; // immersed mask (empty = none)
         cutcell::Geometry geo; // cut-cell moments (empty unless cfg.cutCell)
+        std::vector<cutcell::InjCell> inj; // injecting cells (cf. injectEdges)
         std::vector<Cons> cutDc, cutD; // cut-cell divergences (scratch)
         std::vector<PrimGrad> cutGrad; // LSQ gradients (2nd-order cut, scratch)
         MovingScratch mv;              // moving cut cells (scratch)
@@ -87,6 +88,11 @@ public:
     // cut-cell fluxes + cross-patch flux redistribution instead of the
     // staircase mask (the N-level mirror of Amr2's cut-cell path).
     std::function<CellMoments(double, double, double, double)> momentFn;
+    // Injection through pieces of the (static) embedded boundary: `injectState`
+    // is blown through `injectEdges` instead of them being a wall (cf.
+    // injectDcO2). Static 2nd-order cut cells only.
+    std::vector<cutcell::InjEdge> injectEdges;
+    Prim injectState{};
 
     // Moving cut cells (prescribed rigid translation): the body polygons at
     // time t, always in the same order and vertex for vertex (a static body
@@ -152,7 +158,10 @@ public:
             }
         buildCoarseSolid_();
         // (a single-level run never regrids: build the cut geometry here)
-        if (cutCellOn_() && baseGeo_.cell.empty()) baseGeo_ = buildGeo_(base);
+        if (cutCellOn_() && baseGeo_.cell.empty()) {
+            baseGeo_ = buildGeo_(base);
+            baseInj_ = buildInj_(base, baseGeo_);
+        }
         fillPhysicalGhosts(base, 0);
         if (cfg_.species) baseScalarGhosts_();
         // Repeated regrids let each new level tag from real (IC) data.
@@ -193,7 +202,10 @@ public:
 
     void step(Real dt, double t) {
         if (movingOn_() && baseGeo_.cell.empty()) tGeo_ = t;
-        if (cutCellOn_() && baseGeo_.cell.empty()) baseGeo_ = buildGeo_(base);
+        if (cutCellOn_() && baseGeo_.cell.empty()) {
+            baseGeo_ = buildGeo_(base);
+            baseInj_ = buildInj_(base, baseGeo_);
+        }
         fillPhysicalGhosts(base, t);
         if (cfg_.species) baseScalarGhosts_();
         advanceTree_(0, dt, t, 0, 1);
@@ -435,6 +447,19 @@ private:
                             double(base.dy)});
     }
 
+    std::vector<cutcell::InjCell> buildInj_(const Grid& g,
+                                            const cutcell::Geometry& geo) const {
+        if (injectEdges.empty()) return {};
+        if (movingOn_() || !cutO2On_())
+            throw std::runtime_error(
+                "injection through a body face needs static 2nd-order cut "
+                "cells");
+        return cutcell::buildInjection(
+            g, injectEdges, geo,
+            cutcell::Lattice{double(base.x0), double(base.y0), double(base.dx),
+                             double(base.dy)});
+    }
+
     // Geometry of the (l-1)-level parent grid that owns cell (cg,cgj); pairs
     // with parentCell_. Base -> baseGeo_, patch -> that patch's geo.
     const cutcell::Geometry* parentGeo_(int lp, int cg, int cgj) {
@@ -555,9 +580,11 @@ private:
         std::vector<Patch>& ps = lvls_[l - 1].patches;
         for (Patch& p : ps) p.cutGrad = lsqGradients(p.grid, p.geo);
         for (Patch& p : ps) fillPatchGradGhosts_(l, p);
-        for (Patch& p : ps)
+        for (Patch& p : ps) {
             p.cutDc = cutCellDcO2(p.grid, p.geo, p.cutGrad, p.Fx, p.Fy,
                                   domainSides_(l, p), cfg_.mu);
+            injectDcO2(p.grid, p.geo, p.cutGrad, p.inj, injectState, p.cutDc);
+        }
         for (Patch& p : ps) fillPatchDcGhosts_(l, p);
         for (Patch& p : ps) p.cutD = cutCellHybridD(p.grid, p.geo, p.cutDc);
         for (Patch& p : ps) scatterPatchDGhosts_(l, p);
@@ -568,24 +595,25 @@ private:
     // parent-interpolation fraction at the end of this level's step. Leaves the
     // TIME-AVERAGED extensive fluxes (0.5*(F1+F2)) in the flux registers, so the
     // existing refluxBackOut_/refluxFineApply_ stay conservative.
+    std::vector<Cons> baseDcO2_(const std::vector<PrimGrad>& grad) {
+        std::vector<Cons> Dc =
+            cutCellDcO2(base, baseGeo_, grad, baseFx_, baseFy_,
+                        SideLeft | SideRight | SideBottom | SideTop, cfg_.mu);
+        injectDcO2(base, baseGeo_, grad, baseInj_, injectState, Dc);
+        return Dc;
+    }
     void advanceCutLevelO2_(int l, Real dt, double tS2, Real thetaS2) {
         if (l == 0) {
             auto grad = lsqGradients(base, baseGeo_);
             fillBaseGradGhosts_(grad);
-            const std::vector<Cons> D1 = baseHybridD_(
-                cutCellDcO2(base, baseGeo_, grad, baseFx_, baseFy_,
-                            SideLeft | SideRight | SideBottom | SideTop,
-                            cfg_.mu));
+            const std::vector<Cons> D1 = baseHybridD_(baseDcO2_(grad));
             std::vector<Cons> F1x = baseFx_, F1y = baseFy_;
             rkB0_ = base.q;
             applyCutUpdate(base, baseGeo_, D1, dt);
             fillPhysicalGhosts(base, tS2);
             grad = lsqGradients(base, baseGeo_);
             fillBaseGradGhosts_(grad);
-            const std::vector<Cons> D2 = baseHybridD_(
-                cutCellDcO2(base, baseGeo_, grad, baseFx_, baseFy_,
-                            SideLeft | SideRight | SideBottom | SideTop,
-                            cfg_.mu));
+            const std::vector<Cons> D2 = baseHybridD_(baseDcO2_(grad));
             rk2Combine_(base, baseGeo_, rkB0_, D2, dt);
             avgFlux_(baseFx_, F1x);
             avgFlux_(baseFy_, F1y);
@@ -1050,7 +1078,10 @@ private:
                 }
             }
         buildPatchSolid_(p);
-        if (cutCellOn_()) p.geo = buildGeo_(p.grid);
+        if (cutCellOn_()) {
+            p.geo = buildGeo_(p.grid);
+            p.inj = buildInj_(p.grid, p.geo);
+        }
         return p;
     }
 
@@ -1833,7 +1864,10 @@ private:
         const int L = cfg_.maxLevels;
         if (lstart >= L) return;
         const int bC = cfg_.blockC;
-        if (cutCellOn_() && baseGeo_.cell.empty()) baseGeo_ = buildGeo_(base);
+        if (cutCellOn_() && baseGeo_.cell.empty()) {
+            baseGeo_ = buildGeo_(base);
+            baseInj_ = buildInj_(base, baseGeo_);
+        }
 
         std::vector<std::vector<std::uint8_t>> want(L - 1);
         for (int l = lstart; l < L; ++l) {
@@ -1964,6 +1998,7 @@ private:
     std::vector<Real> wFpxB_, wFpyB_;      // base species flux sums
     std::vector<Cons> baseOld_, baseNew_;
     cutcell::Geometry baseGeo_;              // base cut-cell moments
+    std::vector<cutcell::InjCell> baseInj_;  // base injecting cells
     std::vector<Cons> baseFx_, baseFy_;      // base extensive cut fluxes
     MovingScratch baseMv_;                   // moving cut cells: base scratch
     std::vector<Cons> baseDc_, baseD_;

@@ -392,6 +392,10 @@ int list() {
         "              single-gas ; base grid only)\n"
         "             velocity.N = u v, ramp.N = T (cutcell only): region N\n"
         "             moves at (u, v), from rest over [0, T] if ramp is set\n"
+        "             inject.N = EDGE [EDGE ...] STATE -> STATE is blown\n"
+        "             through those edges of region N (edge k joins vertex k\n"
+        "             to k+1; rect: 1 bottom 2 right 3 top 4 left); static\n"
+        "             cut cells, single gas\n"
         "  top level  solid_method = staircase (default) | cutcell\n"
         "             (cutcell: exact embedded boundary, 2nd order + no-slip,\n"
         "              viscous-capable, AMR at any depth on cpu + hybrid,\n"
@@ -573,8 +577,27 @@ int main(int argc, char** argv) {
         };
 
         int rc;
+        // Injection through body faces ([solid] inject.N): static 2nd-order
+        // cut cells, on the multi-level classes.
+        const bool inject = cd.hasInjection();
+        if (inject) {
+            if (!cutCell)
+                throw std::runtime_error(
+                    "solid inject.N needs solid_method = cutcell");
+            if (moving)
+                throw std::runtime_error(
+                    "solid inject.N: not supported with moving solids");
+            if (acfg.species || acfg.weno)
+                throw std::runtime_error(
+                    "solid inject.N: single gas and scheme = muscl only");
+        }
+        const auto wireInject = [&cd, inject](auto& amr) {
+            if (!inject) return;
+            amr.injectEdges = cd.injectEdges();
+            amr.injectState = cd.injectState();
+        };
         const bool twoLevel = acfg.maxLevels == 2 && !acfg.species &&
-                              !acfg.weno && !moving;
+                              !acfg.weno && !moving && !inject;
         if (backend == "cpu") {
             // the 2-level classes have no species fields: two-gas / deep
             // hierarchies run on the multi-level classes.
@@ -588,6 +611,7 @@ int main(int argc, char** argv) {
             } else {
                 AmrML amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, acfg);
                 wireCpu(amr);
+                wireInject(amr);
                 if (moving) amr.bodiesAt = bodiesAt;
                 else if (cutCell) amr.momentFn = momentFn;
                 else if (cd.hasSolids())
@@ -607,6 +631,7 @@ int main(int argc, char** argv) {
                                 acfg);
                 wireGpu(amr);
                 amr.ghostsCopyOrData = cd.ghostsCopyOrData();
+                wireInject(amr);
                 if (moving) amr.bodiesAt = bodiesAt;
                 else amr.momentFn = momentFn;
                 rc = runCase(amr, cd, cfg);

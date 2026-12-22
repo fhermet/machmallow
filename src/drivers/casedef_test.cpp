@@ -363,6 +363,75 @@ bool gate7_polygon() {
     return ok;
 }
 
+// ---- gate 8: injection through edges of a solid region --------------------------
+// "inject.N = EDGE [EDGE ...] STATE": the edges and their outward normals
+// whatever the orientation of the outline, the injected state, and the
+// malformed inputs rejected.
+bool gate8_inject() {
+    const auto parse = [](const std::string& solid) {
+        const std::string path = "/tmp/mm_casedef_inject.ini";
+        std::FILE* f = std::fopen(path.c_str(), "w");
+        std::fputs(("[domain]\nx0 = 0\nx1 = 1\ny0 = 0\ny1 = 1\n[grid]\n"
+                    "nx = 16\nny = 16\n[state.a]\nrho = 1\nu = 0\nv = 0\n"
+                    "p = 1\n[state.jet]\nrho = 0.5\nu = 0\nv = -3\np = 2\n"
+                    "[state.other]\nrho = 0.7\nu = 0\nv = -3\np = 2\n"
+                    "[ic]\ndefault = a\n[bc]\nleft = transmissive\n"
+                    "right = transmissive\nbottom = transmissive\n"
+                    "top = transmissive\n[solid]\n" + solid).c_str(), f);
+        std::fclose(f);
+        return CaseDef::parse(Config::load(path));
+    };
+    // the same pentagon both ways: bottom edge, then the right side
+    const CaseDef ccw = parse(
+        "region.1 = polygon 0.4 0.3 0.6 0.3 0.6 0.6 0.5 0.8 0.4 0.6\n"
+        "inject.1 = 1 2 jet\n");
+    const CaseDef cw = parse(
+        "region.1 = polygon 0.4 0.3 0.4 0.6 0.5 0.8 0.6 0.6 0.6 0.3\n"
+        "inject.1 = 5 4 jet\n");
+    const CaseDef rect = parse("region.1 = rect 0.4 0.6 0.3 0.6\n"
+                               "inject.1 = 3 jet\n");
+    bool ok = ccw.hasInjection() && ccw.injectEdges().size() == 2 &&
+              cw.injectEdges().size() == 2 && rect.injectEdges().size() == 1;
+    double eN = 1;
+    if (ok) {
+        const auto& a = ccw.injectEdges();
+        const auto& b = cw.injectEdges();
+        const auto& r = rect.injectEdges()[0];
+        eN = std::max({std::fabs(a[0].nx), std::fabs(a[0].ny + 1),   // down
+                       std::fabs(a[1].nx - 1), std::fabs(a[1].ny),   // right
+                       std::fabs(b[0].nx), std::fabs(b[0].ny + 1),
+                       std::fabs(b[1].nx - 1), std::fabs(b[1].ny),
+                       std::fabs(r.nx), std::fabs(r.ny - 1),          // up
+                       std::fabs(std::hypot(a[0].x1 - a[0].x0,
+                                            a[0].y1 - a[0].y0) - 0.2),
+                       std::fabs(a[0].size - 0.5)});
+        const Prim w = ccw.injectState();
+        ok = std::fabs(double(w.rho) - 0.5) < 1e-7 &&
+             std::fabs(double(w.v) + 3) < 1e-7 && std::fabs(double(w.p) - 2) < 1e-7;
+    }
+    const auto throws = [&](const char* solid) {
+        try { parse(solid); } catch (const std::exception&) { return true; }
+        return false;
+    };
+    const char* P = "region.1 = polygon 0.4 0.3 0.6 0.3 0.6 0.6 0.4 0.6\n";
+    const bool rej =
+        throws((std::string(P) + "inject.1 = jet\n").c_str()) &&       // no edge
+        throws((std::string(P) + "inject.1 = 5 jet\n").c_str()) &&     // 4 edges
+        throws((std::string(P) + "inject.1 = 0 jet\n").c_str()) &&
+        throws((std::string(P) + "inject.1 = 1 nope\n").c_str()) &&    // state
+        throws((std::string(P) + "inject.1 = 1 jet\nvelocity.1 = 1 0\n")
+                   .c_str()) &&                                        // moving
+        throws("region.1 = circle 0.5 0.5 0.1\ninject.1 = 1 jet\n") &&
+        throws((std::string(P) + "inject.1 = 1 jet\n"
+                "region.2 = rect 0.1 0.2 0.1 0.2\ninject.2 = 1 other\n")
+                   .c_str());                                          // 2 states
+    ok = ok && eN < 1e-6 && rej && !parse(P).hasInjection();
+    std::printf("gate 8 (inject.N): edges and outward normals, both "
+                "orientations and a rect, error %.2e; malformed rejected %s "
+                "-> %s\n", eN, rej ? "yes" : "NO", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     bool ok = true;
     ok = gate1_sodL1() && ok;
@@ -372,6 +441,7 @@ int main() {
     ok = gate5_freeFall() && ok;
     ok = gate6_gravityGpuParity() && ok;
     ok = gate7_polygon() && ok;
+    ok = gate8_inject() && ok;
     if (!ok) {
         std::fprintf(stderr, "FAIL\n");
         return EXIT_FAILURE;
