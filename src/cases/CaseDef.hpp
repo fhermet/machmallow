@@ -190,7 +190,9 @@ public:
             //   inject.N = EDGE [EDGE ...] STATE
             // EDGE k (from 1) joins vertex k to vertex k+1 of the region (a
             // rect: 1 bottom, 2 right, 3 top, 4 left); STATE is blown
-            // through them instead of them being a wall.
+            // through them instead of them being a wall. With velocity.N the
+            // edges follow the body and STATE is given in ITS frame (the
+            // exhaust velocity relative to the nozzle).
             if (cfg.has("solid.inject." + n)) {
                 const auto v = tokens_(cfg.requireString("solid.inject." + n));
                 const cutcell::Polygon P = r.polygon();
@@ -200,10 +202,6 @@ public:
                     throw std::runtime_error(
                         "solid inject." + n +
                         ": the region must be a rect, a triangle or a polygon");
-                if (r.vel[0] != 0 || r.vel[1] != 0)
-                    throw std::runtime_error(
-                        "solid inject." + n +
-                        ": injection through a moving body is not supported");
                 if (v.size() < 2)
                     throw std::runtime_error(
                         "solid inject." + n + ": expected 'EDGE [EDGE ...] STATE'");
@@ -264,8 +262,13 @@ public:
                     const double ex = b[0] - a[0], ey = b[1] - a[1];
                     const double l = std::hypot(ex, ey);
                     // outward normal: (ey, -ex) for a counter-clockwise outline
-                    c.injEdges_.push_back({a[0], a[1], b[0], b[1],
-                                           sg * ey / l, -sg * ex / l, size});
+                    // (body, vert): the piece follows its region when the
+                    // solids move — bodiesAt lists the regions in this order
+                    cutcell::InjEdge ie{a[0], a[1], b[0], b[1],
+                                        sg * ey / l, -sg * ex / l, size};
+                    ie.body = int(c.solids_.size());
+                    ie.vert = int(e) - 1;
+                    c.injEdges_.push_back(ie);
                 }
             }
             else if (cfg.has("solid.inject_ramp." + n))

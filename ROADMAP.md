@@ -1083,6 +1083,48 @@ normal velocity, slip). First brick laid:
   Limits: planar 2D, single gas (gamma = 1.4 for the exhaust too), fixed
   body; next: injection through a moving body, then lift-off.
 
+  **Injection through a MOVING body, rocket lift-off**
+  (`feature/moving-injection`; gates `cutcell_inject_moving` CI CPU,
+  `cutcell_inject_moving_gpu` CI GPU, `casedef_test`; case
+  `cases/rocket_liftoff.ini`). `inject.N` now works with `velocity.N`: the
+  injecting edges follow the body and the state is given in ITS frame.
+  - Geometry (`cutcell::buildInjectionMoving`): time average over the step of
+    the per-cell injecting vector (16 samples of the displacement), kept only
+    in cells whose averaged wall faces the way of the piece — a piece on a
+    cell face touches two cells, and the one inside the body may be alive too
+    when a side wall sweeps it (double count of 12 % found by the gate).
+  - Scheme (`moving::injectWith`): correction of the extensive rate of
+    `moving::rate` — wall flux of the averaged EB taken back, remaining wall
+    put again, HLLC flux between the cell and the injected state computed in
+    the frame of the wall and brought back to the grid frame (momentum
+    f' + w m, energy f'_E + w.f'_mom + |w|^2 m / 2).
+  - `AmrML`, then `AmrGpuMLCut`: the injecting cells are corrected by the CPU
+    in the shared buffers after the GPU rate phase (one more synchronisation
+    per stage, only on levels where something blows), same code as the CPU
+    class. A unit a piece reaches is never skipped as "nothing moves here".
+  Gates: closed box, mass rate = rho un L at 8e-7 at worst, body moving away
+  from the jet, along it, sideways, oblique body in oblique motion, 2 levels
+  and 3 subcycled levels; body at rest on the moving path = static path
+  (mass 5e-9); flux in the grid frame against an independent formula (mass,
+  both momentum components, energy: 7e-8); GPU: mass rate 6e-7 at worst in 6
+  cases, state lock-step 6e-7 over the first 4 steps on the oblique body.
+  Lift-off case: mass rate 0.42000 for 0.42 imposed while nothing leaves.
+  Limits: prescribed motion (no thrust-driven dynamics), single gas.
+  **Found on the way, NOT fixed (moving path, with or without injection):**
+  (1) CPU/GPU drift on AXIS-ALIGNED moving bodies. Box off the grid lines,
+  speed 0.05, no jet: gap 1.3e-6 in 4 steps on a single grid, 2.5e-5 on 2
+  levels, 7e-3 on 3 subcycled levels (oblique body: 5e-7). Not the GPU ghost
+  fill (same with `mvCpuGhosts`), not the regrid. Each path stays
+  conservative; the lock-step of the gate is therefore on the oblique body.
+  To investigate: rows of identical cut cells seem to amplify rounding
+  differences (cf. the static aligned jet).
+  (2) A sharp body started AT ONCE near Mach 1 digs to the density floor at
+  its lee corner (mass loss 2e-3, single grid included): use `ramp.N`.
+  (3) While the nozzle exit plane leaves its grid line (first 1e-6 of
+  travel), the sliver cells it uncovers touch the floors for ~30 steps
+  (`rocket_liftoff.ini`, t in [0.051, 0.061]); no visible effect on the mass
+  rate.
+
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their

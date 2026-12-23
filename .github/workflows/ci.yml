@@ -43,6 +43,7 @@ jobs:
           ./build/cutcell_moving_amr
           ./build/cutcell_moving_viscous
           ./build/cutcell_inject
+          ./build/cutcell_inject_moving
           ./build/reactor
           ./build/casedef_test
           for c in cases/*.ini; do ./build/run --check "$c"; done
@@ -72,6 +73,7 @@ jobs:
           ./build/cutcell_moving_gpu
           ./build/cutcell_moving_case
           ./build/cutcell_inject_gpu
+          ./build/cutcell_inject_moving_gpu
           ./build/run cases/piston_moving.ini
           ./build/immersed_gpu
           ./build/detonation

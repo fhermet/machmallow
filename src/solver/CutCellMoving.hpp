@@ -284,6 +284,81 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
     return dU;
 }
 
+// Injection through pieces of a MOVING wall (cf. injectDcO2 for a wall at
+// rest): correction of the extensive rate `dU` of moving::rate. For each
+// injecting cell, the wall flux of its whole averaged EB is taken back, the
+// wall that remains (EB vector - a) is put again with the same wall state,
+// and the piece `a` gets the flux between the cell and the injected state.
+// `inj` is given IN THE FRAME OF THE WALL (exhaust velocity relative to the
+// body): the HLLC flux is computed in that frame, where the piece is at rest,
+// then brought back to the grid frame (w = wall velocity, m = mass flux):
+//   momentum  f' + w m ,   energy  f'_E + w . f'_mom + |w|^2 m / 2 .
+// Mass enters at rho un |a| exactly once the outlet is supersonic in the
+// frame of the wall. `state(i,j)`: Cons; `gradAt(i,j)`: PrimGrad of the cell
+// (2nd order: wall state at the EB centroid of `geo`, as in rate).
+template <class StateAt, class GradAt, class XC, class YC>
+inline void injectWith(const cutcell::MovingGeometry& M,
+                       const cutcell::Geometry& geo, Real dx, Real dy, bool o2,
+                       StateAt&& state, GradAt&& gradAt, XC&& xc, YC&& yc,
+                       const std::vector<cutcell::InjCell>& cells,
+                       const Prim& inj, Cons* dU) {
+    const Real tiny = Real(1e-9);
+    const auto ax = [&](int i, int j) -> Real {
+        if (!alive(M, i, j) || !alive(M, i + 1, j)) return 0;
+        return M.avg.at(i, j).apXhi;
+    };
+    const auto ay = [&](int i, int j) -> Real {
+        if (!alive(M, i, j) || !alive(M, i, j + 1)) return 0;
+        return M.avg.at(i, j).apYhi;
+    };
+    for (const cutcell::InjCell& c : cells) {
+        const int i = c.i, j = c.j;
+        const Real L = std::hypot(c.ax, c.ay);
+        if (!alive(M, i, j) || L <= tiny * dx) continue;
+        const std::size_t id = std::size_t(j) * M.g0.totx + i;
+        const Prim wc = toPrim(state(i, j));
+        const Real wx = M.wx[id], wy = M.wy[id];
+        const double sx = (double(ax(i, j)) - double(ax(i - 1, j))) * double(dy);
+        const double sy = (double(ay(i, j)) - double(ay(i, j - 1))) * double(dx);
+        const double A = std::hypot(sx, sy);
+        Cons d{0, 0, 0, 0};
+        if (A > double(tiny) * double(dx)) {
+            const CellMoments& m = geo.at(i, j);
+            const bool cut = m.vol > tiny && m.eb.area > tiny * dx;
+            const Prim w = cut && o2 ? reconstruct(wc, gradAt(i, j),
+                                                   m.eb.cx - xc(i),
+                                                   m.eb.cy - yc(j))
+                                     : wc;
+            d = Real(A) * ebMovingWallFlux(w, Real(-sx / A), Real(-sy / A), wx, wy);
+            const double rx = sx - double(c.ax), ry = sy - double(c.ay);
+            const double rl = std::hypot(rx, ry);
+            if (rl > 1e-5 * double(dx))
+                d = d - Real(rl) * ebMovingWallFlux(w, Real(-rx / rl),
+                                                    Real(-ry / rl), wx, wy);
+        }
+        // the piece, in the frame of the wall
+        const Prim rel{wc.rho, wc.u - wx, wc.v - wy, wc.p};
+        const Cons f = hllcFluxN(rel, inj, -c.ax / L, -c.ay / L);
+        const Cons lab{f.rho, f.mx + wx * f.rho, f.my + wy * f.rho,
+                       f.E + wx * f.mx + wy * f.my +
+                           Real(0.5) * (wx * wx + wy * wy) * f.rho};
+        dU[id] = dU[id] + d - L * lab;
+    }
+}
+inline void inject(const Grid& g, const cutcell::MovingGeometry& M,
+                   const cutcell::Geometry& geo,
+                   const std::vector<PrimGrad>* grad,
+                   const std::vector<cutcell::InjCell>& cells, const Prim& inj,
+                   std::vector<Cons>& dU) {
+    if (cells.empty()) return;
+    injectWith(
+        M, geo, g.dx, g.dy, grad != nullptr,
+        [&](int i, int j) { return g.at(i, j); },
+        [&](int i, int j) { return grad ? (*grad)[g.idx(i, j)] : PrimGrad{}; },
+        [&](int i) { return g.xc(i); }, [&](int j) { return g.yc(j); }, cells,
+        inj, dU.data());
+}
+
 // The update is split in three so an AMR level can run it as a COMPOSITE
 // over its patches (exchange D^c ghosts between `conservative` and `hybrid`,
 // scatter the ghost part of D / extra into the owning sibling before `apply`).

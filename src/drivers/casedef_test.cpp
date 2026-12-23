@@ -419,8 +419,6 @@ bool gate8_inject() {
         throws((std::string(P) + "inject.1 = 5 jet\n").c_str()) &&     // 4 edges
         throws((std::string(P) + "inject.1 = 0 jet\n").c_str()) &&
         throws((std::string(P) + "inject.1 = 1 nope\n").c_str()) &&    // state
-        throws((std::string(P) + "inject.1 = 1 jet\nvelocity.1 = 1 0\n")
-                   .c_str()) &&                                        // moving
         throws("region.1 = circle 0.5 0.5 0.1\ninject.1 = 1 jet\n") &&
         throws((std::string(P) + "inject.1 = 1 jet\n"
                 "region.2 = rect 0.1 0.2 0.1 0.2\ninject.2 = 1 other\n")
@@ -445,7 +443,21 @@ bool gate8_inject() {
                    .c_str()) &&
         throws((std::string(P) + "inject.1 = 1 jet\ninject_ramp.1 = 0.2 nope\n")
                    .c_str());
-    ok = ok && eN < 1e-6 && rej && !parse(P).hasInjection() && eR < 1e-6 && rejR;
+    // moving body: the pieces carry their region and their edge
+    const CaseDef mv = parse("region.1 = rect 0.1 0.2 0.1 0.2\n" +
+                             std::string("region.2 = polygon 0.4 0.3 0.6 0.3 "
+                                         "0.6 0.6 0.4 0.6\n"
+                                         "velocity.2 = 0 1\n"
+                                         "inject.2 = 1 3 jet\n"));
+    const bool mvOk = mv.injectEdges().size() == 2 &&
+                      mv.injectEdges()[0].body == 1 &&
+                      mv.injectEdges()[0].vert == 0 &&
+                      mv.injectEdges()[1].body == 1 &&
+                      mv.injectEdges()[1].vert == 2 && mv.hasMovingSolids();
+    ok = ok && eN < 1e-6 && rej && !parse(P).hasInjection() && eR < 1e-6 &&
+         rejR && mvOk;
+    std::printf("gate 8 (inject.N on a moving region): body and edge of the "
+                "pieces %s\n", mvOk ? "ok" : "WRONG");
     std::printf("gate 8 (inject_ramp.N): states at 0, T/2, T, error %.2e; "
                 "malformed rejected %s\n", eR, rejR ? "yes" : "NO");
     std::printf("gate 8 (inject.N): edges and outward normals, both "

@@ -22,6 +22,7 @@ python3 tools/schlieren_video.py --prefix out/dmr_hero --crop 2,2.95,0,0.8
 Dependances : vtk, numpy, matplotlib (Pillow), et ffmpeg dans le PATH.
 """
 import argparse
+import re
 import glob
 import os
 import subprocess
@@ -370,9 +371,12 @@ def mask_halfplane(rgb, bounds, a, b, c):
 def parse_solids(path):
     """Lit les regions [solid] d'un .ini de cas -> liste de masques
     (circle cx cy r | halfplane a b c | polygon x1 y1 ... | rect | triangle)
-    pour un rendu a la frontiere exacte. Les autres cles de [solid]
-    (velocity.N, inject.N, ...) sont ignorees."""
-    solids, in_solid = [], False
+    pour un rendu a la frontiere exacte. Un corps mobile (velocity.N, ramp.N)
+    garde sa vitesse et sa rampe : apply_solids le place a l'instant de
+    l'image. Les autres cles de [solid] (inject.N, ...) sont ignorees.
+    Retourne (solides, t_end du cas)."""
+    solids, in_solid, t_end = [], False, None
+    motion, names = {}, []
     with open(path) as f:
         for line in f:
             line = line.split("#", 1)[0].strip()
@@ -381,13 +385,25 @@ def parse_solids(path):
             if line.startswith("["):
                 in_solid = line.lower().startswith("[solid")
                 continue
-            if not in_solid or "=" not in line:
+            if "=" not in line:
                 continue
             key, val = line.split("=", 1)
+            key = key.strip().lower()
             rhs = val.split(";", 1)[0].split()
-            if not rhs or not key.strip().lower().startswith("region."):
+            if key == "t_end" and rhs:
+                t_end = float(rhs[0])
+            if not in_solid or not rhs:
                 continue
+            if key.startswith("velocity.") and len(rhs) >= 2:
+                motion.setdefault(key[9:], {})["vel"] = (float(rhs[0]),
+                                                         float(rhs[1]))
+            if key.startswith("ramp."):
+                motion.setdefault(key[5:], {})["ramp"] = float(rhs[0])
+            if not key.startswith("region."):
+                continue
+            names.append(key[7:])
             kind, nums = rhs[0].lower(), [float(v) for v in rhs[1:]]
+            n0 = len(solids)
             if kind == "circle" and len(nums) >= 3:
                 solids.append(("circle", nums[0], nums[1], nums[2]))
             elif kind == "halfplane" and len(nums) >= 3:
@@ -397,7 +413,24 @@ def parse_solids(path):
             elif kind == "rect" and len(nums) >= 4:  # x0 x1 y0 y1
                 a, b, c, d = nums[:4]
                 solids.append(("polygon", [a, c, b, c, b, d, a, d]))
-    return solids
+            if len(solids) == n0:
+                names.pop()
+    out = []
+    for name, sd in zip(names, solids):
+        m = motion.get(name, {})
+        out.append(sd + (m.get("vel", (0.0, 0.0)), m.get("ramp", 0.0)))
+    return out, t_end
+
+
+def body_travel(t, T):
+    """Facteur de deplacement s(t) d'un corps mobile (CaseDef::travel) : t
+    sans rampe ; avec une rampe T, quintique C2 puis t - T/2."""
+    if T <= 0:
+        return t
+    if t >= T:
+        return t - 0.5 * T
+    a = t / T
+    return T * (2.5 * a ** 4 - 3 * a ** 5 + a ** 6)
 
 
 def mask_polygon(rgb, bounds, v):
@@ -416,14 +449,19 @@ def mask_polygon(rgb, bounds, v):
     return _blend_white(rgb, cov)
 
 
-def apply_solids(rgb, bounds, solids):
+def apply_solids(rgb, bounds, solids, t=0.0):
+    """Dessine les corps a l'instant t (corps mobiles deplaces)."""
     for s in solids:
+        (vx, vy), ramp = s[-2], s[-1]
+        k = body_travel(t, ramp) if (vx or vy) else 0.0
+        ox, oy = vx * k, vy * k
         if s[0] == "circle":
-            mask_circle(rgb, bounds, s[1], s[2], s[3])
+            mask_circle(rgb, bounds, s[1] + ox, s[2] + oy, s[3])
         elif s[0] == "halfplane":
             mask_halfplane(rgb, bounds, s[1], s[2], s[3])
         elif s[0] == "polygon":
-            rgb = mask_polygon(rgb, bounds, s[1])
+            v = np.asarray(s[1], float).reshape(-1, 2) + (ox, oy)
+            rgb = mask_polygon(rgb, bounds, v.ravel())
     return rgb
 
 
@@ -627,7 +665,16 @@ def main():
     files = sorted(glob.glob(f"{args.prefix}_*.vthb"))
     if not files:
         sys.exit(f"aucune frame {args.prefix}_*.vthb")
+    n_all = len(files)
     files = files[args.start:args.end]    # sous-sequence demandee
+
+    def frame_time(k):
+        """Instant de l'image k de `files` (corps mobiles) : la sortie numero
+        n du cas est ecrite a t = n * t_end / frames."""
+        if not case_tend:
+            return 0.0
+        m = re.search(r"_(\d+)\.vthb$", files[k])
+        return (int(m.group(1)) if m else k + 1) * case_tend / n_all
     if not files:
         sys.exit(f"plage vide (--start {args.start} --end {args.end})")
     print(f"plage : frames [{args.start}:{args.end}] -> {len(files)} frames")
@@ -644,7 +691,8 @@ def main():
              if args.mask_circle else None)
     maskt = ([float(v) for v in args.mask_tri.split(",")]
              if args.mask_tri else None)
-    solids = parse_solids(args.solid_case) if args.solid_case else []
+    solids, case_tend = (parse_solids(args.solid_case) if args.solid_case
+                         else ([], None))
     if args.solid_case:
         print(f"corps [solid] depuis {args.solid_case} : {len(solids)} "
               f"({', '.join(s[0] for s in solids)})")
@@ -718,7 +766,7 @@ def main():
         if maskt:
             mask_triangle(rgb, bounds_of(idx), maskt)
         if solids:
-            apply_solids(rgb, bounds_of(idx), solids)
+            apply_solids(rgb, bounds_of(idx), solids, frame_time(idx))
         out = args.out or f"{args.prefix}_{args.style}_{idx:04d}.png"
         if args.annotate:
             annotate_dmr(rgb, rho, bounds_of(idx), args.title, out)
@@ -794,7 +842,7 @@ def main():
         if maskt:
             mask_triangle(top, bounds_of(i), maskt)
         if solids:
-            apply_solids(top, bounds_of(i), solids)
+            apply_solids(top, bounds_of(i), solids, frame_time(i))
         if args.amr_panel:                          # densite + blocs AMR dessous
             bot = density_panel(rho, dlo, dhi, args.amr_cmap,
                                 amr_boxes(amr, bounds_of(i)), bounds_of(i), light_bg)

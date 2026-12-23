@@ -400,8 +400,9 @@ int list() {
         "             moves at (u, v), from rest over [0, T] if ramp is set\n"
         "             inject.N = EDGE [EDGE ...] STATE -> STATE is blown\n"
         "             through those edges of region N (edge k joins vertex k\n"
-        "             to k+1; rect: 1 bottom 2 right 3 top 4 left); static\n"
-        "             cut cells, single gas\n"
+        "             to k+1; rect: 1 bottom 2 right 3 top 4 left); single\n"
+        "             gas. With velocity.N the edges follow the body and\n"
+        "             STATE is given in its frame\n"
         "             inject_ramp.N = T [FROM] -> ignition ramp: the injected\n"
         "             state goes smoothly from FROM (default: the [ic] default\n"
         "             state) to STATE over [0, T]\n"
@@ -593,9 +594,6 @@ int main(int argc, char** argv) {
             if (!cutCell)
                 throw std::runtime_error(
                     "solid inject.N needs solid_method = cutcell");
-            if (moving)
-                throw std::runtime_error(
-                    "solid inject.N: not supported with moving solids");
             if (acfg.species || acfg.weno)
                 throw std::runtime_error(
                     "solid inject.N: single gas and scheme = muscl only");
