@@ -201,6 +201,12 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg) {
         // (finest) step
         if (wBody > 0) dt = std::min(dt, Real(0.5 * hWall / wBody));
         if (log.active()) snapshotBase(amr, prevBase);
+        // ignition ramp: the injected state of the step is the one at its
+        // middle (constant over the step and its substeps)
+        if constexpr (requires { amr.injectState; }) {
+            if (cd.hasInjection())
+                amr.injectState = cd.injectStateAt(double(t) + 0.5 * double(dt));
+        }
         amr.step(dt, t);
         t += dt;
         ++steps;
@@ -396,6 +402,9 @@ int list() {
         "             through those edges of region N (edge k joins vertex k\n"
         "             to k+1; rect: 1 bottom 2 right 3 top 4 left); static\n"
         "             cut cells, single gas\n"
+        "             inject_ramp.N = T [FROM] -> ignition ramp: the injected\n"
+        "             state goes smoothly from FROM (default: the [ic] default\n"
+        "             state) to STATE over [0, T]\n"
         "  top level  solid_method = staircase (default) | cutcell\n"
         "             (cutcell: exact embedded boundary, 2nd order + no-slip,\n"
         "              viscous-capable, AMR at any depth on cpu + hybrid,\n"

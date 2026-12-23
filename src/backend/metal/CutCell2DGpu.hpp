@@ -262,6 +262,16 @@ public:
         for (std::size_t k = 0; k < n * nSlots; ++k) g[k] = CCMom{};
         slots_ = ctx_.device()->newBuffer(nSlots * sizeof(std::uint32_t),
                                           MTL::ResourceStorageModeShared);
+        sides_ = ctx_.device()->newBuffer(nSlots * sizeof(std::uint32_t),
+                                          MTL::ResourceStorageModeShared);
+        std::memset(sides_->contents(), 0, nSlots * sizeof(std::uint32_t));
+    }
+    // Edges of the slot's patch that are physical domain sides (mm::Side
+    // bits): the 2nd-order fluxes reconstruct constant there, as the CPU
+    // (cutCellDcO2's physSides) — else the interior gradient against the
+    // zero-gradient ghost leaks through a wall.
+    void setPoolSides(int slot, unsigned sides) {
+        static_cast<std::uint32_t*>(sides_->contents())[slot] = sides;
     }
     Cons* poolData(int slot) {
         return static_cast<Cons*>(qP_->contents()) +
@@ -383,9 +393,9 @@ public:
         const int z = int(active.size());
         MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
         encodeP(cmd, fluxXo2P_, {qP_, geoP_, GdxP_, GdyP_, FxP_}, p, nx_ + 1,
-                ny_, z);
+                ny_, z, sides_);
         encodeP(cmd, fluxYo2P_, {qP_, geoP_, GdxP_, GdyP_, FyP_}, p, nx_,
-                ny_ + 1, z);
+                ny_ + 1, z, sides_);
         encodeP(cmd, dcO2P_, {qP_, geoP_, GdxP_, GdyP_, FxP_, FyP_, DcP_}, p,
                 nx_, ny_, z);
         cmd->commit();
@@ -863,13 +873,14 @@ private:
     }
     void encodeP(MTL::CommandBuffer* cmd, MTL::ComputePipelineState* pso,
                  std::initializer_list<MTL::Buffer*> bufs, const Params& p,
-                 int w, int h, int z) const {
+                 int w, int h, int z, MTL::Buffer* extra = nullptr) const {
         MTL::ComputeCommandEncoder* enc = cmd->computeCommandEncoder();
         enc->setComputePipelineState(pso);
         int slot = 0;
         for (MTL::Buffer* b : bufs) enc->setBuffer(b, 0, slot++);
         enc->setBytes(&p, sizeof(p), slot++);
-        enc->setBuffer(slots_, 0, slot);
+        enc->setBuffer(slots_, 0, slot++);
+        if (extra) enc->setBuffer(extra, 0, slot);
         enc->dispatchThreads(MTL::Size(w, h, z), MTL::Size(16, 16, 1));
         enc->endEncoding();
     }
@@ -896,7 +907,7 @@ private:
                               *updateP_ = nullptr;
     MTL::Buffer *qP_ = nullptr, *FxP_ = nullptr, *FyP_ = nullptr,
                 *DcP_ = nullptr, *DP_ = nullptr, *geoP_ = nullptr,
-                *slots_ = nullptr;
+                *slots_ = nullptr, *sides_ = nullptr;
     // 2nd-order pooled path (allocated by enableO2Pool)
     MTL::ComputePipelineState *gradP_ = nullptr, *fluxXo2P_ = nullptr,
                               *fluxYo2P_ = nullptr, *dcO2P_ = nullptr,

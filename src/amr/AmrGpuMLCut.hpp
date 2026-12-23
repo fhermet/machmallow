@@ -1663,6 +1663,7 @@ private:
                           nf_ * dyAt_(l), p.geo);
         L.pool->setPoolGeometry(slot, p.geo, x0_ + ci0 * dxAt_(l - 1),
                                 y0_ + cj0 * dyAt_(l - 1));
+        L.pool->setPoolSides(slot, domainSides_(l, p));
         return p;
     }
 

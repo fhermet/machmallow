@@ -1055,6 +1055,34 @@ normal velocity, slip). First brick laid:
   in 12 steps. Not a defect of the port (the GPU stays symmetric); worth
   knowing when reading lock-step gaps on violent flows.
 
+  **Rocket ignition on its pad** (`feature/rocket-ignition`; case
+  `cases/rocket_ignition.ini`; gates `cutcell_inject`, `cutcell_inject_gpu`,
+  `casedef_test`). A planar 2D rocket given by its outline (ogive, body,
+  boat-tail, nozzle skirt), fixed, whose nozzle exit plane blows a Mach 3 hot
+  jet onto a wedge flame deflector on the ground. 6280 steps for t = 2 (6400
+  estimated), no floor touched; mass rate 0.42000 for rho un L = 0.42 until
+  waves leave the domain.
+  - `inject_ramp.N = T [FROM]`: ignition ramp of the injected state (C2
+    quintic blend of the primitive variables, from the `[ic]` default state by
+    default; `injectRamp`). `run` sets the state of each step at its middle.
+    Gate: pressure departure over the first 5 steps 0.077 against 2.7 for the
+    impulsive start; mass and energy rates after the ramp at 2e-7.
+  - Diagnostics log: with cut cells (`AmrML`, `AmrGpuMLCut`) the integrals are
+    weighted by the fluid volume and solid cells are left out of the extrema
+    (the log counted cut and solid cells as full cells).
+  **Found on the way — wall leak on the hybrid path, fixed.** In
+  `AmrGpuMLCut`, fine patches along a domain side reconstructed their boundary
+  faces at 2nd order against a zero-gradient ghost (the pool kernels had no
+  notion of domain sides; the CPU passes `physSides` to `cutCellDcO2`), so a
+  reflective wall leaked under a strong shock: mass rate off by up to 18 %
+  when a jet hits a wall in a closed box, CPU exact. Fixed by a per-slot side
+  mask (`CutCell2DGpu::setPoolSides`, kernels `cc_flux_x/y_o2_pool`); gate
+  "jet onto a wall" in `cutcell_inject_gpu` (GPU mass rate at 2.5e-7). This
+  was the "edgeConst" discrepancy between the static CPU and GPU paths;
+  smooth-flow lock-step gates did not see it.
+  Limits: planar 2D, single gas (gamma = 1.4 for the exhaust too), fixed
+  body; next: injection through a moving body, then lift-off.
+
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their

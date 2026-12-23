@@ -12,7 +12,11 @@
 //      (E + p) un L — edge on a grid line and oblique edge, 2 and 3 levels
 //      with subcycling and reflux;
 //   3. nothing else leaks: with a zero-velocity injected state at the ambient
-//      pressure the edge is a wall, and the gas stays at rest.
+//      pressure the edge is a wall, and the gas stays at rest;
+//   4. ignition ramp (injectRamp): the injected state goes smoothly from the
+//      ambient gas at rest to the jet. No starting blow (largest pressure
+//      departure over the first 5 steps, against the impulsive start), and
+//      once the ramp is over the rates are those of the injected state.
 
 #include "amr/AmrML.hpp"
 #include "core/Boundary.hpp"
@@ -72,11 +76,13 @@ struct Result {
     double machOut = 0;       // Mach number of the injected state
     std::size_t fine = 0;
     int steps = 0;
+    double pStart = 0; // largest pressure departure over the first 5 steps
 };
 
 // vn: injected normal velocity (0 = wall check)
+// ramp: duration of the ignition ramp (0 = impulsive start)
 Result run(const Polygon& P, std::size_t edge, double vn, int levels,
-           bool subcycle) {
+           bool subcycle, double ramp = 0) {
     const int N = 32, bc = 4;
     AmrConfig cfg;
     cfg.blockC = bc;
@@ -136,7 +142,7 @@ Result run(const Polygon& P, std::size_t edge, double vn, int levels,
                                                    double(g.at(i, j).my)));
                      });
     };
-    const double t1 = 0.03, t2 = 0.08;
+    const double t1 = ramp > 0 ? ramp + 0.01 : 0.03, t2 = t1 + 0.05;
     double t = 0, m1 = 0, E1 = 0, m2 = 0, E2 = 0, mom = 0, ta = 0, tb = 0;
     bool first = true;
     while (t < t2) {
@@ -146,9 +152,19 @@ Result run(const Polygon& P, std::size_t edge, double vn, int levels,
             ta = t;
             first = false;
         }
+        if (ramp > 0)
+            amr.injectState = injectRamp(Prim{1, 0, 0, 1}, inj,
+                                         t + 0.5 * double(dt), ramp);
         amr.step(dt, t);
         t += double(dt);
         ++r.steps;
+        forComposite(amr, levels, bc,
+                     [&](const Grid& g, const cutcell::Geometry& geo, int i, int j) {
+                         if (!(geo.at(i, j).vol > Real(1e-9))) return;
+                         const double pp = double(toPrim(g.at(i, j)).p);
+                         if (r.steps <= 5)
+                             r.pStart = std::max(r.pStart, std::fabs(pp - 1));
+                     });
         if (levels > 1) r.fine = std::max(r.fine, amr.patchCount(levels - 1));
     }
     totals(m2, E2, mom);
@@ -203,6 +219,17 @@ int main() {
                     "%.2e, max momentum %.2e\n",
                     P == &box ? "aligned" : "oblique", r.eMass, r.eMomentum);
         ok = ok && r.eMass < 1e-6 && r.eMomentum < 1e-5;
+    }
+    {
+        const Result imp = run(box, 2, 3.5, 3, true);
+        const Result rmp = run(box, 2, 3.5, 3, true, 0.03);
+        std::printf("  ignition ramp over 0.03 (aligned edge, 3 levels): "
+                    "pressure departure over the first 5 steps %.2e "
+                    "(impulsive start: %.2f) | after the ramp, mass rate "
+                    "%.2e, energy rate %.2e\n",
+                    rmp.pStart, imp.pStart, rmp.eMass, rmp.eEnergy);
+        ok = ok && rmp.pStart < 0.2 && imp.pStart > 1 && rmp.eMass < 1e-5 &&
+             rmp.eEnergy < 1e-5;
     }
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

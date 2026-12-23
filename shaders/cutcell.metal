@@ -279,17 +279,20 @@ inline void ccGradBody(device const float4* q, device const float* vol, int vs,
 // 2nd-order aperture-weighted x/y face fluxes: reconstruct L/R to the face
 // centre. Boundary faces use constant reconstruction (ox=0), matching the CPU
 // (else an interior gradient against a zero-gradient ghost leaks at the wall).
-// edgeConst: reconstruct constant (ox=0) at the grid edges — true for a walled
-// single grid (avoids a wall leak), false for AMR patches whose edges are
-// sibling seams / coarse-fine (2nd order via exchanged gradient ghosts).
+// sides: the grid edges that are PHYSICAL domain sides (bits as mm::Side:
+// left 1, right 2, bottom 4, top 8) — constant reconstruction (ox=0) there.
+// All four for a single grid; an AMR patch passes only its true domain sides,
+// its other edges being sibling seams / coarse-fine (2nd order via exchanged
+// gradient ghosts), as cutCellDcO2's physSides on the CPU.
 inline void ccFluxXo2Body(device const float4* q, device const CCMom* geo,
                           device const float4* Gdx, device const float4* Gdy,
                           device float4* Fx, constant CCP& P, int base,
-                          int i, int j, bool edgeConst) {
+                          int i, int j, uint sides) {
     const int id = base + j * P.tx + i;
     const float a = geo[id].apXhi;
     if (a <= TINY) { Fx[id] = float4(0.0f); return; }
-    const bool bnd = edgeConst && ((i < NG) || (i + 1 >= NG + P.nx));
+    const bool bnd = (i < NG && (sides & 1u) != 0u) ||
+                     (i + 1 >= NG + P.nx && (sides & 2u) != 0u);
     const float ox = bnd ? 0.0f : 0.5f * P.dx;
     const float4 wL = recon(toPrim(q[id]), Gdx[id], Gdy[id], ox, 0.0f);
     const float4 wR = recon(toPrim(q[id + 1]), Gdx[id + 1], Gdy[id + 1], -ox,
@@ -313,11 +316,12 @@ inline void ccFluxXo2Body(device const float4* q, device const CCMom* geo,
 inline void ccFluxYo2Body(device const float4* q, device const CCMom* geo,
                           device const float4* Gdx, device const float4* Gdy,
                           device float4* Fy, constant CCP& P, int base,
-                          int i, int j, bool edgeConst) {
+                          int i, int j, uint sides) {
     const int id = base + j * P.tx + i;
     const float a = geo[id].apYhi;
     if (a <= TINY) { Fy[id] = float4(0.0f); return; }
-    const bool bnd = edgeConst && ((j < NG) || (j + 1 >= NG + P.ny));
+    const bool bnd = (j < NG && (sides & 4u) != 0u) ||
+                     (j + 1 >= NG + P.ny && (sides & 8u) != 0u);
     const float oy = bnd ? 0.0f : 0.5f * P.dy;
     const float4 wB = recon(toPrim(q[id]), Gdx[id], Gdy[id], 0.0f, oy);
     const float4 wT = recon(toPrim(q[id + P.tx]), Gdx[id + P.tx],
@@ -484,7 +488,7 @@ kernel void cc_flux_x_o2(device const float4* q [[buffer(0)]],
                          constant CCP& P [[buffer(5)]],
                          uint2 g [[thread_position_in_grid]]) {
     ccFluxXo2Body(q, geo, Gdx, Gdy, Fx, P, 0, int(g.x) + NG - 1,
-                  int(g.y) + NG, true);
+                  int(g.y) + NG, 15u);
 }
 kernel void cc_flux_y_o2(device const float4* q [[buffer(0)]],
                          device const CCMom* geo [[buffer(1)]],
@@ -494,7 +498,7 @@ kernel void cc_flux_y_o2(device const float4* q [[buffer(0)]],
                          constant CCP& P [[buffer(5)]],
                          uint2 g [[thread_position_in_grid]]) {
     ccFluxYo2Body(q, geo, Gdx, Gdy, Fy, P, 0, int(g.x) + NG,
-                  int(g.y) + NG - 1, true);
+                  int(g.y) + NG - 1, 15u);
 }
 kernel void cc_dc_o2(device const float4* q [[buffer(0)]],
                      device const CCMom* geo [[buffer(1)]],
@@ -535,9 +539,10 @@ kernel void cc_flux_x_o2_pool(device const float4* q [[buffer(0)]],
                               device float4* Fx [[buffer(4)]],
                               constant CCP& P [[buffer(5)]],
                               device const uint* slots [[buffer(6)]],
+                              device const uint* sides [[buffer(7)]],
                               uint3 g [[thread_position_in_grid]]) {
     ccFluxXo2Body(q, geo, Gdx, Gdy, Fx, P, int(slots[g.z]) * P.stride,
-                  int(g.x) + NG - 1, int(g.y) + NG, false);
+                  int(g.x) + NG - 1, int(g.y) + NG, sides[slots[g.z]]);
 }
 kernel void cc_flux_y_o2_pool(device const float4* q [[buffer(0)]],
                               device const CCMom* geo [[buffer(1)]],
@@ -546,9 +551,10 @@ kernel void cc_flux_y_o2_pool(device const float4* q [[buffer(0)]],
                               device float4* Fy [[buffer(4)]],
                               constant CCP& P [[buffer(5)]],
                               device const uint* slots [[buffer(6)]],
+                              device const uint* sides [[buffer(7)]],
                               uint3 g [[thread_position_in_grid]]) {
     ccFluxYo2Body(q, geo, Gdx, Gdy, Fy, P, int(slots[g.z]) * P.stride,
-                  int(g.x) + NG, int(g.y) + NG - 1, false);
+                  int(g.x) + NG, int(g.y) + NG - 1, sides[slots[g.z]]);
 }
 kernel void cc_dc_o2_pool(device const float4* q [[buffer(0)]],
                           device const CCMom* geo [[buffer(1)]],

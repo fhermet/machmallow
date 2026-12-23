@@ -27,12 +27,18 @@ namespace diagdetail {
 
 // Accumulate one grid's interior; covered(i, j) masks cells refined by
 // a finer level (local interior indices, NG excluded).
-template <class Covered>
-inline void addGrid(DiagRow& d, const GridRef& g, Covered&& covered) {
-    const double dA = double(g.dx) * g.dy;
+// vol(i, j): fluid volume fraction of the cell (cut cells; 1 otherwise) —
+// integrals are weighted by it and solid cells are left out of the extrema.
+template <class Covered, class Vol>
+inline void addGrid(DiagRow& d, const GridRef& g, Covered&& covered,
+                    Vol&& vol) {
+    const double dA0 = double(g.dx) * g.dy;
     for (int j = 0; j < g.ny; ++j)
         for (int i = 0; i < g.nx; ++i) {
             if (covered(i, j)) continue;
+            const double kappa = vol(i, j);
+            if (!(kappa > 1e-9)) continue;
+            const double dA = kappa * dA0;
             const Prim w = toPrim(g.at(NG + i, NG + j));
             d.mass += double(w.rho) * dA;
             d.kinetic += 0.5 * double(w.rho) *
@@ -63,6 +69,19 @@ inline void addGrid(DiagRow& d, const GridRef& g, Covered&& covered) {
         }
 }
 
+template <class Covered>
+inline void addGrid(DiagRow& d, const GridRef& g, Covered&& covered) {
+    addGrid(d, g, covered, [](int, int) { return 1.0; });
+}
+
+// Fluid volume fraction from a cut-cell geometry (empty: no cut cells).
+template <class Geo>
+inline auto volOf(const Geo& geo) {
+    return [&geo](int i, int j) {
+        return geo.cell.empty() ? 1.0 : double(geo.at(NG + i, NG + j).vol);
+    };
+}
+
 } // namespace diagdetail
 
 template <class AMR>
@@ -79,19 +98,29 @@ DiagRow computeDiagnostics(const AMR& amr) {
                                 [](int, int) { return false; });
     } else {
         // multi-level classes
-        diagdetail::addGrid(d, amr.coarseRef(), [&](int i, int j) {
+        const auto cov0 = [&](int i, int j) {
             return amr.numLevels() > 1 &&
                    amr.covered(1, i / bC, j / bC);
-        });
+        };
+        // cut cells (AmrML / AmrGpuMLCut): fluid volumes of the geometry
+        if constexpr (requires { amr.baseGeo(); })
+            diagdetail::addGrid(d, amr.coarseRef(), cov0,
+                                diagdetail::volOf(amr.baseGeo()));
+        else
+            diagdetail::addGrid(d, amr.coarseRef(), cov0);
         for (int l = 1; l < amr.numLevels(); ++l)
             for (const auto& p : amr.level(l).patches) {
                 const int ci0 = p.ci0, cj0 = p.cj0;
-                diagdetail::addGrid(
-                    d, amr.patchRef(l, p), [&](int i, int j) {
-                        if (l >= amr.numLevels() - 1) return false;
-                        const int gi = 2 * ci0 + i, gj = 2 * cj0 + j;
-                        return amr.covered(l + 1, gi / bC, gj / bC);
-                    });
+                const auto cov = [&](int i, int j) {
+                    if (l >= amr.numLevels() - 1) return false;
+                    const int gi = 2 * ci0 + i, gj = 2 * cj0 + j;
+                    return amr.covered(l + 1, gi / bC, gj / bC);
+                };
+                if constexpr (requires { amr.baseGeo(); p.geo; })
+                    diagdetail::addGrid(d, amr.patchRef(l, p), cov,
+                                        diagdetail::volOf(p.geo));
+                else
+                    diagdetail::addGrid(d, amr.patchRef(l, p), cov);
             }
     }
     return d;

@@ -12,7 +12,10 @@
 //      high-pressure slab loses its left-right symmetry by 6e-4 in 12 steps
 //      on the CPU alone); the whole-run gap is printed for information;
 //   2. the GPU run blows the mass rate of the injected state (closed box),
-//      over the whole run.
+//      over the whole run — also with the jet hitting a wall of the box,
+//      where fine patches lie along a domain side: their fluxes must
+//      reconstruct constant on that side (setPoolSides), as the CPU does,
+//      or the wall leaks (mass rate off by up to 18 % before the fix).
 
 #include "amr/AmrGpuMLCut.hpp"
 #include "amr/AmrML.hpp"
@@ -59,7 +62,8 @@ void reflect(G& g, unsigned s) {
     if (s & SideTop) fillReflectiveTop(g);
 }
 
-bool run(MetalContext& ctx, const char* name, const Polygon& P) {
+bool run(MetalContext& ctx, const char* name, const Polygon& P,
+         std::size_t edge = 2, double t2 = 0.08) {
     AmrConfig cfg;
     cfg.blockC = BC;
     cfg.maxLevels = LEVELS;
@@ -70,7 +74,7 @@ bool run(MetalContext& ctx, const char* name, const Polygon& P) {
     cfg.regridEvery = 4;
     cfg.tagThreshold = Real(0.05);
     const double vn = 3.5;
-    const InjEdge e = edgeOf(P, 2);
+    const InjEdge e = edgeOf(P, edge);
     const double L = std::hypot(e.x1 - e.x0, e.y1 - e.y0);
     const unsigned all = SideLeft | SideRight | SideBottom | SideTop;
     const auto wire = [&](auto& amr) {
@@ -95,7 +99,7 @@ bool run(MetalContext& ctx, const char* name, const Polygon& P) {
     bool same = true, first = true;
     std::size_t fine = 0;
     int steps = 0;
-    const double t1 = 0.03, t2 = 0.08;
+    const double t1 = 0.03;
     while (t < t2) {
         const Real dt = Real(0.4) * cpu.base.dx / Real(vn + 2.5);
         if (first && t >= t1) { m1 = gpu.totalMass(); ta = t; first = false; }
@@ -158,6 +162,9 @@ int main() {
                 "3 subcycled levels\n");
     bool ok = run(ctx, "edge on a grid line", box);
     ok = run(ctx, "oblique edge", tilted) && ok;
+    // the jet of the bottom edge hits the bottom wall of the box (t ~ 0.07):
+    // fine patches along a reflective domain side under a strong shock
+    ok = run(ctx, "jet onto a wall", box, 0, 0.2) && ok;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

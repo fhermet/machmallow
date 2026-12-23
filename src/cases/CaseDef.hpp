@@ -32,6 +32,7 @@
 #include "core/Config.hpp"
 #include "core/Grid.hpp"
 #include "geometry/CutCell.hpp"
+#include "solver/CutCell2D.hpp"
 
 #include <algorithm>
 #include <array>
@@ -207,12 +208,37 @@ public:
                     throw std::runtime_error(
                         "solid inject." + n + ": expected 'EDGE [EDGE ...] STATE'");
                 const NamedState& st = c.lookupState_(v.back());
+                const bool hadInj = !c.injEdges_.empty();
                 if (!c.injEdges_.empty() &&
                     std::memcmp(&st.w, &c.injState_, sizeof(Prim)) != 0)
                     throw std::runtime_error(
                         "solid inject." + n +
                         ": one injected state per case (for now)");
                 c.injState_ = st.w;
+                // Ignition ramp: inject_ramp.N = T [FROM]. The injected
+                // state goes smoothly from FROM (default: the [ic] default
+                // state) to STATE over [0, T].
+                double rampT = 0;
+                Prim from = c.def_;
+                if (cfg.has("solid.inject_ramp." + n)) {
+                    const auto rv =
+                        tokens_(cfg.requireString("solid.inject_ramp." + n));
+                    if (rv.empty() || rv.size() > 2)
+                        throw std::runtime_error(
+                            "solid inject_ramp." + n + ": expected 'T [FROM]'");
+                    rampT = double(num_(rv[0]));
+                    if (!(rampT > 0))
+                        throw std::runtime_error("solid inject_ramp." + n +
+                                                 " must be > 0");
+                    if (rv.size() == 2) from = c.lookupState_(rv[1]).w;
+                }
+                if (hadInj && (rampT != c.injRamp_ ||
+                               std::memcmp(&from, &c.injFrom_, sizeof(Prim)) != 0))
+                    throw std::runtime_error(
+                        "solid inject_ramp." + n +
+                        ": one injected state, one ramp per case (for now)");
+                c.injRamp_ = rampT;
+                c.injFrom_ = from;
                 double area = 0;
                 for (std::size_t i = 0; i < P.size(); ++i) {
                     const auto& a = P[i];
@@ -242,6 +268,9 @@ public:
                                            sg * ey / l, -sg * ex / l, size});
                 }
             }
+            else if (cfg.has("solid.inject_ramp." + n))
+                throw std::runtime_error("solid inject_ramp." + n +
+                                         " without inject." + n);
             c.solids_.push_back(r);
         }
 
@@ -310,6 +339,11 @@ public:
         return injEdges_;
     }
     Prim injectState() const { return injState_; }
+    // the injected state at time t (inject_ramp.N: ignition ramp)
+    Prim injectStateAt(double t) const {
+        return injectRamp(injFrom_, injState_, t, injRamp_);
+    }
+    double injectRampTime() const { return injRamp_; }
 
     // ---- moving bodies (prescribed rigid translation, cut cells) ----------
     // Any [solid] region with a velocity?
@@ -1114,6 +1148,8 @@ private:
     std::vector<Region> solids_; // immersed solid regions ([solid])
     std::vector<cutcell::InjEdge> injEdges_; // [solid] inject.N
     Prim injState_{};
+    double injRamp_ = 0; // [solid] inject_ramp.N: duration (0 = impulsive)
+    Prim injFrom_{};     //                        start state
     std::vector<Perturb> perturbs_;
     Side sides_[4];
 };
