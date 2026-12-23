@@ -1116,8 +1116,23 @@ normal velocity, slip). First brick laid:
   levels, 7e-3 on 3 subcycled levels (oblique body: 5e-7). Not the GPU ghost
   fill (same with `mvCpuGhosts`), not the regrid. Each path stays
   conservative; the lock-step of the gate is therefore on the oblique body.
-  To investigate: rows of identical cut cells seem to amplify rounding
-  differences (cf. the static aligned jet).
+  CAUSE FOUND (`fix/moving-aligned-lockstep`), not fixed yet: the
+  Barth-Jespersen limiter of `lsqGradients` / `ccGradBody` applies ONE
+  factor to both components of the gradient. A cell along an aligned wall
+  is a local extremum (no neighbour across the wall), so any lateral slope
+  beyond the tolerance (2e-6) cancels the whole gradient, its wall-normal
+  part included, with a factor tol/|d|: rounding in the lateral slope moves
+  it by several percent. Limiter off on both sides: gap over 8 steps 1.3e-3
+  -> 5e-7. It is also a defect of the scheme itself, CPU and GPU alike: the
+  uniform row under the flat face grows a 4e-4 density oscillation in two
+  steps. Trial fix (one factor per direction against the axis neighbours,
+  then one factor at the diagonal neighbours): gap 3e-7, oscillation gone,
+  lock-step of the aligned box with injection 4e-7 (2e-6 over the run) —
+  but the wall-normal gradient it keeps feeds the UNBOUNDED extrapolation
+  to the EB centroid, which the old limiter was hiding: negative pressures
+  in the injecting cells of a body moving into its jet (mass rate off by
+  1e-2), tunnel gate 10 times worse (mass 2.3e-5 -> 2.8e-4, enthalpy
+  9.6e-4 -> 4.3e-3). Needs a bound on the wall extrapolation as well.
   (2) A sharp body started AT ONCE near Mach 1 digs to the density floor at
   its lee corner (mass loss 2e-3, single grid included): use `ramp.N`.
   (3) While the nozzle exit plane leaves its grid line (first 1e-6 of
