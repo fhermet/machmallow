@@ -42,6 +42,7 @@ public:
     struct MovingScratch { // per-grid work arrays of the moving cut path
         cutcell::MovingGeometry M;
         std::vector<Cons> dU, extra, ref;
+        std::vector<cutcell::InjCell> inj; // injecting cells of the step
         std::vector<std::uint8_t> own; // interior + sibling-owned ghosts
     };
 
@@ -88,7 +89,7 @@ public:
     // cut-cell fluxes + cross-patch flux redistribution instead of the
     // staircase mask (the N-level mirror of Amr2's cut-cell path).
     std::function<CellMoments(double, double, double, double)> momentFn;
-    // Injection through pieces of the (static) embedded boundary: `injectState`
+    // Injection through pieces of the embedded boundary: `injectState`
     // is blown through `injectEdges` instead of them being a wall (cf.
     // injectDcO2). Static 2nd-order cut cells only.
     std::vector<cutcell::InjEdge> injectEdges;
@@ -450,10 +451,10 @@ private:
     std::vector<cutcell::InjCell> buildInj_(const Grid& g,
                                             const cutcell::Geometry& geo) const {
         if (injectEdges.empty()) return {};
-        if (movingOn_() || !cutO2On_())
+        if (movingOn_()) return {}; // rebuilt at each step (advanceMoving)
+        if (!cutO2On_())
             throw std::runtime_error(
-                "injection through a body face needs static 2nd-order cut "
-                "cells");
+                "injection through a body face needs 2nd-order cut cells");
         return cutcell::buildInjection(
             g, injectEdges, geo,
             cutcell::Lattice{double(base.x0), double(base.y0), double(base.dx),
@@ -687,9 +688,15 @@ private:
                 bodies[k].end = std::move(p1[k]);
             }
         }
+        // injecting pieces: edges of the bodies, where they are at t
+        std::vector<cutcell::InjEdge> injE;
+        std::vector<std::array<double, 2>> injD;
+        cutcell::movingInjEdges(injectEdges, bodies, injE, injD);
         for (Unit& u : us) {
             u.s->M = cutcell::buildMoving(*u.g, bodies, double(dt), lattice_(),
                                           u.geo);
+            u.s->inj = cutcell::buildInjectionMoving(*u.g, injE, injD, u.s->M,
+                                                     lattice_());
             u.s->own.assign(u.g->q.size(), 0);
             for (int j = 0; j < u.g->toty(); ++j)
                 for (int i = 0; i < u.g->totx(); ++i) {
@@ -739,6 +746,8 @@ private:
                 std::vector<Cons> d = moving::rate(
                     *u.g, u.s->M, end ? u.s->M.g1 : u.s->M.g0,
                     o2 ? u.grad : nullptr, u.sides, u.Fx, u.Fy, pw, cfg_.mu);
+                moving::inject(*u.g, u.s->M, end ? u.s->M.g1 : u.s->M.g0,
+                               o2 ? u.grad : nullptr, u.s->inj, injectState, d);
                 if (!second) {
                     u.s->dU = std::move(d);
                 } else {

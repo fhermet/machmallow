@@ -240,11 +240,19 @@ inject.1 = 1 jet         # edge 1 of region 1 blows the state `jet`
   jet opens a starting shock at once (and may touch the pressure floor on the
   very first steps).
 
-Limits: static bodies only (not with `velocity.N`), single gas, `scheme =
-muscl`, one injected state (and one ramp) per case; the viscous wall traction
-is kept on the injecting edge when `mu > 0`.
-See `cases/jet_cutcell.ini` and `cases/rocket_ignition.ini` (a rocket on its
-pad, with a flame deflector; gates `cutcell_inject`, `cutcell_inject_gpu`).
+- With `velocity.N` (moving body) the injecting edges follow the body, and
+  `STATE` is given **in the frame of the body**: its velocity is the exhaust
+  velocity relative to the nozzle. The flux is computed in that frame and
+  brought back to the grid frame, so a supersonic outlet blows `rho un L`
+  whatever the motion.
+
+Limits: single gas, `scheme = muscl`, one injected state (and one ramp) per
+case; the viscous wall traction is kept on the injecting edge when `mu > 0`;
+the motion is prescribed (the thrust does not drive the body).
+See `cases/jet_cutcell.ini`, `cases/rocket_ignition.ini` (a rocket on its
+pad, with a flame deflector) and `cases/rocket_liftoff.ini` (the same rocket
+rising); gates `cutcell_inject`, `cutcell_inject_gpu`,
+`cutcell_inject_moving`, `cutcell_inject_moving_gpu`.
 With cut cells the `mass` / energy columns of the diagnostics log are fluid
 integrals (weighted by the fluid volume of the cut cells), so `mass` grows at
 exactly `rho un L` while nothing leaves the domain.

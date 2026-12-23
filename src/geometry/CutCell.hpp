@@ -592,6 +592,10 @@ struct InjEdge {
     double x0 = 0, y0 = 0, x1 = 0, y1 = 0; // the piece
     double nx = 0, ny = 0;                 // unit normal, solid -> fluid
     double size = 0;  // largest extent of the body (0: length of the piece)
+    // Moving bodies: the piece is edge `vert` (vertex vert -> vert + 1) of
+    // polygon `body` of the list the solver gets at each time, and follows
+    // it; (x0, y0)-(x1, y1) is then its position at t = 0.
+    int body = -1, vert = 0;
 };
 struct InjCell {
     int i = 0, j = 0;      // cell, ghost-inclusive indices
@@ -606,12 +610,14 @@ struct InjCell {
 // carries the EB. Farther from the face — an "aligned" outlet at a coordinate
 // fp32 does not hit — the piece is inside a sliver cell, which carries the EB
 // and receives the injection (the flux redistribution spreads it).
-inline std::vector<InjCell> buildInjection(const Grid& g,
-                                           const std::vector<InjEdge>& edges,
-                                           const Geometry& geo,
-                                           const Lattice& base) {
-    std::vector<InjCell> out;
-    if (edges.empty()) return out;
+namespace injdetail {
+// Adds weight * (length of each piece inside each interior cell) * n to
+// (ax, ay), for the cells `accept(id)` keeps; pieces shifted by (sx, sy).
+template <class Accept>
+inline void accumulate(const Grid& g, const std::vector<InjEdge>& edges,
+                       const Lattice& base, double sx, double sy, double weight,
+                       int totx, Accept&& accept, std::vector<double>& ax,
+                       std::vector<double>& ay, std::vector<std::size_t>& hit) {
     const double rx = std::round(base.dx / double(g.dx));
     const double ry = std::round(base.dy / double(g.dy));
     const double dxl = base.dx / rx, dyl = base.dy / ry;
@@ -619,10 +625,8 @@ inline std::vector<InjCell> buildInjection(const Grid& g,
     const double J0 = std::round((double(g.y0) - base.y0) / dyl);
     const auto xf = [&](int i) { return base.x0 + (I0 + double(i - NG)) * dxl; };
     const auto yf = [&](int j) { return base.y0 + (J0 + double(j - NG)) * dyl; };
-    std::vector<double> ax(geo.cell.size(), 0.0), ay(geo.cell.size(), 0.0);
-    std::vector<std::size_t> hit;
     for (const InjEdge& e : edges) {
-        const double px = e.x0, py = e.y0;
+        const double px = e.x0 + sx, py = e.y0 + sy;
         const double ex = e.x1 - e.x0, ey = e.y1 - e.y0;
         const double len = std::hypot(ex, ey);
         if (!(len > 0)) continue;
@@ -653,21 +657,43 @@ inline std::vector<InjCell> buildInjection(const Grid& g,
                     continue;
                 const double l = (t1 - t0) * len;
                 if (!(l > 1e-5 * dxl)) continue; // (a corner grazing a cell)
-                const std::size_t id = std::size_t(j) * geo.totx + i;
-                const CellMoments& m = geo.cell[id];
-                if (!(m.vol > Real(1e-9)) || !(m.eb.area > Real(1e-9)))
-                    continue; // not a cut cell: the other side of a face
+                const std::size_t id = std::size_t(j) * totx + i;
+                if (!accept(id)) continue;
                 if (ax[id] == 0 && ay[id] == 0) hit.push_back(id);
-                ax[id] += l * e.nx;
-                ay[id] += l * e.ny;
+                ax[id] += weight * l * e.nx;
+                ay[id] += weight * l * e.ny;
             }
     }
+}
+inline std::vector<InjCell> collect(int totx, const std::vector<double>& ax,
+                                    const std::vector<double>& ay,
+                                    std::vector<std::size_t>& hit) {
+    std::vector<InjCell> out;
     std::sort(hit.begin(), hit.end());
     for (std::size_t id : hit)
-        out.push_back({int(id % std::size_t(geo.totx)),
-                       int(id / std::size_t(geo.totx)), Real(ax[id]),
-                       Real(ay[id])});
+        out.push_back(InjCell{int(id % std::size_t(totx)),
+                              int(id / std::size_t(totx)), Real(ax[id]),
+                              Real(ay[id])});
     return out;
+}
+} // namespace injdetail
+
+inline std::vector<InjCell> buildInjection(const Grid& g,
+                                           const std::vector<InjEdge>& edges,
+                                           const Geometry& geo,
+                                           const Lattice& base) {
+    if (edges.empty()) return {};
+    std::vector<double> ax(geo.cell.size(), 0.0), ay(geo.cell.size(), 0.0);
+    std::vector<std::size_t> hit;
+    injdetail::accumulate(
+        g, edges, base, 0, 0, 1, geo.totx,
+        [&](std::size_t id) {
+            // not a cut cell: the other side of a face
+            const CellMoments& m = geo.cell[id];
+            return m.vol > Real(1e-9) && m.eb.area > Real(1e-9);
+        },
+        ax, ay, hit);
+    return injdetail::collect(geo.totx, ax, ay, hit);
 }
 
 // ---- moving bodies (prescribed rigid translation) ------------------------
@@ -780,6 +806,81 @@ struct MovingGeometry {
     Geometry avg;      // time-averaged apertures + closure EB (vol unused)
     std::vector<Real> wx, wy;   // wall velocity seen by each cell
 };
+
+// Injecting cells over a step during which the pieces `edges` (at t^n)
+// translate by (dx, dy): the TIME AVERAGE of the per-cell injecting vector
+// (16 midpoint samples of the displacement — the clipped length is piecewise
+// linear in it), over the cells alive during the step. Their sum is
+// (length) * n whatever the motion, so the injected mass does not depend on
+// where the pieces sit in the cells.
+// `disp[k]`: displacement of piece k over the step.
+inline std::vector<InjCell> buildInjectionMoving(
+    const Grid& g, const std::vector<InjEdge>& edges,
+    const std::vector<std::array<double, 2>>& disp, const MovingGeometry& M,
+    const Lattice& base) {
+    if (edges.empty()) return {};
+    std::vector<double> ax(M.g0.cell.size(), 0.0), ay(M.g0.cell.size(), 0.0);
+    std::vector<std::size_t> hit;
+    const std::size_t tx = std::size_t(M.g0.totx);
+    const auto live = [&](std::size_t id) {
+        return M.g0.cell[id].vol > Real(1e-9) || M.g1.cell[id].vol > Real(1e-9);
+    };
+    for (std::size_t e = 0; e < edges.size(); ++e) {
+        const double dx = disp[e][0], dy = disp[e][1];
+        const int ns = (dx == 0 && dy == 0) ? 1 : 16;
+        const std::vector<InjEdge> one{edges[e]};
+        for (int k = 0; k < ns; ++k) {
+            const double s = (k + 0.5) / ns;
+            injdetail::accumulate(
+                g, one, base, s * dx, s * dy, 1.0 / ns, M.g0.totx,
+                [&](std::size_t id) {
+                    // alive, and its averaged wall (closure of the averaged
+                    // apertures, as moving::rate) faces the way of the piece:
+                    // a piece ON a cell face touches two cells, and the one
+                    // inside the body may be alive too (a side wall sweeps
+                    // it) — but its wall is not this piece
+                    if (!live(id)) return false;
+                    const auto apx = [&](std::size_t a) {
+                        return live(a) && live(a + 1)
+                                   ? double(M.avg.cell[a].apXhi) : 0.0;
+                    };
+                    const auto apy = [&](std::size_t a) {
+                        return live(a) && live(a + tx)
+                                   ? double(M.avg.cell[a].apYhi) : 0.0;
+                    };
+                    const double sx = (apx(id) - apx(id - 1)) * double(g.dy);
+                    const double sy = (apy(id) - apy(id - tx)) * double(g.dx);
+                    return sx * edges[e].nx + sy * edges[e].ny >
+                           1e-7 * double(g.dx);
+                },
+                ax, ay, hit);
+        }
+    }
+    return injdetail::collect(M.g0.totx, ax, ay, hit);
+}
+
+// Injecting pieces of moving bodies at the start of a step: each piece of
+// `edges` (InjEdge::body / vert) placed on its body, with the displacement of
+// that body over the step.
+inline void movingInjEdges(const std::vector<InjEdge>& edges,
+                           const std::vector<Body>& bodies,
+                           std::vector<InjEdge>& out,
+                           std::vector<std::array<double, 2>>& disp) {
+    out.clear();
+    disp.clear();
+    for (const InjEdge& e : edges) {
+        if (e.body < 0 || std::size_t(e.body) >= bodies.size())
+            throw std::runtime_error(
+                "injection with moving bodies: each piece needs its body");
+        const Body& b = bodies[std::size_t(e.body)];
+        const auto& a = b.poly[std::size_t(e.vert) % b.poly.size()];
+        const auto& c = b.poly[std::size_t(e.vert + 1) % b.poly.size()];
+        InjEdge m = e;
+        m.x0 = a[0]; m.y0 = a[1]; m.x1 = c[0]; m.y1 = c[1];
+        out.push_back(m);
+        disp.push_back({b.dx, b.dy});
+    }
+}
 
 // Bounding box of a polygon, padded by its snapping tolerance (polygonCut):
 // a cell outside it is left full by that polygon.

@@ -304,10 +304,10 @@ private:
                                             Real lx, Real ly,
                                             const cutcell::Geometry& geo) const {
         if (injectEdges.empty()) return {};
-        if (movingOn_() || !cutO2On_())
+        if (movingOn_()) return {}; // rebuilt at each step (advanceMoving)
+        if (!cutO2On_())
             throw std::runtime_error(
-                "injection through a body face needs static 2nd-order cut "
-                "cells");
+                "injection through a body face needs 2nd-order cut cells");
         Grid tmp(nx, ny, ox, oy, lx, ly); // geometry-only
         return cutcell::buildInjection(
             tmp, injectEdges, geo,
@@ -413,6 +413,7 @@ private:
             cutcell::MovingGeometry M;
             std::vector<std::uint8_t> own;
             bool skip = false; // nothing moves here, pack still valid
+            std::vector<cutcell::InjCell> inj; // injecting cells of the step
         };
         std::vector<Unit> us;
         std::vector<int> active;
@@ -479,11 +480,32 @@ private:
                             int(std::floor((by1 - oy) / double(g.dy))) + 2);
             return w;
         };
+        // injecting pieces: edges of the bodies, where they are at t. A unit
+        // one of them reaches is never skipped (a body at rest still blows).
+        std::vector<cutcell::InjEdge> injE;
+        std::vector<std::array<double, 2>> injD;
+        cutcell::movingInjEdges(injectEdges, bodies, injE, injD);
+        const auto blows = [&](const GridRef& g) {
+            const double m = NG * double(g.dx);
+            const double x0 = double(g.x0) - m, y0 = double(g.y0) - m;
+            const double x1 = double(g.x0) + g.nx * double(g.dx) + m;
+            const double y1 = double(g.y0) + g.ny * double(g.dy) + m;
+            for (std::size_t k = 0; k < injE.size(); ++k) {
+                const cutcell::InjEdge& e = injE[k];
+                const double ax = std::min(e.x0, e.x1) + std::min(0.0, injD[k][0]);
+                const double bx = std::max(e.x0, e.x1) + std::max(0.0, injD[k][0]);
+                const double ay = std::min(e.y0, e.y1) + std::min(0.0, injD[k][1]);
+                const double by = std::max(e.y0, e.y1) + std::max(0.0, injD[k][1]);
+                if (bx >= x0 && ax <= x1 && by >= y0 && ay <= y1) return true;
+            }
+            return false;
+        };
+        bool anyInj = false;
         for (Unit& u : us) {
             const GridRef& g = u.g;
             MvWin& prev = u.p ? u.p->mvWin : baseMvWin_;
             const MvWin cur = window(g);
-            if (prev.valid && prev.empty() && cur.empty()) {
+            if (prev.valid && prev.empty() && cur.empty() && !blows(g)) {
                 u.skip = true; // at rest, and packed as such
                 continue;
             }
@@ -507,6 +529,9 @@ private:
             Grid tmp(g.nx, g.ny, g.x0, g.y0, g.nx * g.dx, g.ny * g.dy);
             u.M = cutcell::buildMoving(tmp, bodies, double(dt), lattice_(),
                                        u.geo);
+            u.inj = cutcell::buildInjectionMoving(tmp, injE, injD, u.M,
+                                                  lattice_());
+            anyInj = anyInj || !u.inj.empty();
             u.own.assign(std::size_t(g.totx()) * g.toty(), 0);
             for (int j = 0; j < g.toty(); ++j)
                 for (int i = 0; i < g.totx(); ++i) {
@@ -651,12 +676,41 @@ private:
                 std::memset(dev->mvExtra(u.slot), 0, n * sizeof(Cons));
         }
 
+        // Injection: the rate of the few injecting cells is corrected by the
+        // CPU in the shared buffers, with the very code of AmrML
+        // (moving::injectWith) — one more synchronisation per stage, only
+        // when something blows on this level.
+        const auto injectStage = [&](int stage, bool second) {
+            if (!anyInj) return;
+            dev->mvFlush();
+            for (Unit& u : us) {
+                if (u.skip || u.inj.empty()) continue;
+                const GridRef& g = u.g;
+                const Cons* gx = dev->mvGdx(u.slot);
+                const Cons* gy = dev->mvGdy(u.slot);
+                moving::injectWith(
+                    u.M, stage ? u.M.g1 : u.M.g0, g.dx, g.dy, o2,
+                    [&](int i, int j) { return g.at(i, j); },
+                    [&](int i, int j) {
+                        const std::size_t id = g.idx(i, j);
+                        return PrimGrad{
+                            Prim{gx[id].rho, gx[id].mx, gx[id].my, gx[id].E},
+                            Prim{gy[id].rho, gy[id].mx, gy[id].my, gy[id].E}};
+                    },
+                    [&](int i) { return g.xc(i); },
+                    [&](int j) { return g.yc(j); }, u.inj, injectState,
+                    second ? const_cast<Cons*>(dev->mvDUb(u.slot))
+                           : dev->mvDU(u.slot));
+            }
+        };
+
         prepare(0, t, thBase); // caller filled the ghosts
         if (o2) {
             const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
             for (const Unit& u : us)
                 dev->mvSaveRef(u.slot); // U^n (extended, with ghosts)
             dev->mvRatePhase(0, false, act);
+            injectStage(0, false);
             composite(false); // predictor U*
             dev->mvSaveFluxGpu(act); // stage-1 fluxes, for the registers
             if (gpuGhosts) {
@@ -667,6 +721,7 @@ private:
             }
             prepare(1, t1, thBase + thSpan);
             dev->mvRatePhase(1, true, act);
+            injectStage(1, true);
             composite(true); // U^n + dt D(average rate)
             dev->mvFlush();
             for (const Unit& u : us) {
@@ -675,6 +730,7 @@ private:
             }
         } else {
             dev->mvRatePhase(0, false, act);
+            injectStage(0, false);
             composite(false);
             dev->mvFlush();
         }
