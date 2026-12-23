@@ -369,7 +369,9 @@ def mask_halfplane(rgb, bounds, a, b, c):
 
 def parse_solids(path):
     """Lit les regions [solid] d'un .ini de cas -> liste de masques
-    (circle cx cy r | halfplane a b c) pour un rendu a la frontiere exacte."""
+    (circle cx cy r | halfplane a b c | polygon x1 y1 ... | rect | triangle)
+    pour un rendu a la frontiere exacte. Les autres cles de [solid]
+    (velocity.N, inject.N, ...) sont ignorees."""
     solids, in_solid = [], False
     with open(path) as f:
         for line in f:
@@ -381,15 +383,37 @@ def parse_solids(path):
                 continue
             if not in_solid or "=" not in line:
                 continue
-            rhs = line.split("=", 1)[1].split()
-            if not rhs:
+            key, val = line.split("=", 1)
+            rhs = val.split(";", 1)[0].split()
+            if not rhs or not key.strip().lower().startswith("region."):
                 continue
             kind, nums = rhs[0].lower(), [float(v) for v in rhs[1:]]
             if kind == "circle" and len(nums) >= 3:
                 solids.append(("circle", nums[0], nums[1], nums[2]))
             elif kind == "halfplane" and len(nums) >= 3:
                 solids.append(("halfplane", nums[0], nums[1], nums[2]))
+            elif kind in ("polygon", "triangle") and len(nums) >= 6:
+                solids.append(("polygon", nums[:len(nums) // 2 * 2]))
+            elif kind == "rect" and len(nums) >= 4:  # x0 x1 y0 y1
+                a, b, c, d = nums[:4]
+                solids.append(("polygon", [a, c, b, c, b, d, a, d]))
     return solids
+
+
+def mask_polygon(rgb, bounds, v):
+    """Peint un polygone (sommets v=[x1,y1,x2,y2,...], concave admis) en
+    BLANC, bord anti-crenele par sur-echantillonnage 3x3."""
+    from matplotlib.path import Path
+    x0, x1, y0, y1 = bounds
+    H, W = rgb.shape[:2]
+    k = 3
+    xs = x0 + (np.arange(W * k) + 0.5) / (W * k) * (x1 - x0)
+    ys = y0 + (np.arange(H * k) + 0.5) / (H * k) * (y1 - y0)
+    X, Y = np.meshgrid(xs, ys)
+    pts = np.column_stack([X.ravel(), Y.ravel()])
+    ins = Path(np.asarray(v, float).reshape(-1, 2)).contains_points(pts)
+    cov = ins.reshape(H, k, W, k).mean(axis=(1, 3))
+    return _blend_white(rgb, cov)
 
 
 def apply_solids(rgb, bounds, solids):
@@ -398,6 +422,8 @@ def apply_solids(rgb, bounds, solids):
             mask_circle(rgb, bounds, s[1], s[2], s[3])
         elif s[0] == "halfplane":
             mask_halfplane(rgb, bounds, s[1], s[2], s[3])
+        elif s[0] == "polygon":
+            rgb = mask_polygon(rgb, bounds, s[1])
     return rgb
 
 
