@@ -232,11 +232,22 @@ inject.1 = 1 jet         # edge 1 of region 1 blows the state `jet`
 - The rest of the body stays a wall, including the part of a cut cell an
   injecting edge shares with a wall edge at a corner.
 
+- `inject_ramp.N = T [FROM]` — ignition ramp: the injected state goes
+  smoothly (C2 quintic, as the start of a moving body) from the state `FROM`
+  to `STATE` over `[0, T]`, in primitive variables. `FROM` defaults to the
+  `[ic] default` state: from the ambient gas at rest, the edge starts as a
+  wall and opens progressively. Without it the start is impulsive: a strong
+  jet opens a starting shock at once (and may touch the pressure floor on the
+  very first steps).
+
 Limits: static bodies only (not with `velocity.N`), single gas, `scheme =
-muscl`, one injected state per case; the viscous wall traction is kept on the
-injecting edge when `mu > 0`. The start is impulsive: a strong jet opens a
-starting shock (and may touch the pressure floor on the very first steps).
-See `cases/jet_cutcell.ini` (gates `cutcell_inject`, `cutcell_inject_gpu`).
+muscl`, one injected state (and one ramp) per case; the viscous wall traction
+is kept on the injecting edge when `mu > 0`.
+See `cases/jet_cutcell.ini` and `cases/rocket_ignition.ini` (a rocket on its
+pad, with a flame deflector; gates `cutcell_inject`, `cutcell_inject_gpu`).
+With cut cells the `mass` / energy columns of the diagnostics log are fluid
+integrals (weighted by the fluid volume of the cut cells), so `mass` grows at
+exactly `rho un L` while nothing leaves the domain.
 
 ### Moving bodies: `velocity.N`
 

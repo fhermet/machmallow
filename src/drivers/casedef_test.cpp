@@ -425,7 +425,29 @@ bool gate8_inject() {
         throws((std::string(P) + "inject.1 = 1 jet\n"
                 "region.2 = rect 0.1 0.2 0.1 0.2\ninject.2 = 1 other\n")
                    .c_str());                                          // 2 states
-    ok = ok && eN < 1e-6 && rej && !parse(P).hasInjection();
+    // ignition ramp: from the [ic] default state (or a named one) to the jet
+    const CaseDef rmp = parse(std::string(P) + "inject.1 = 1 jet\n"
+                                               "inject_ramp.1 = 0.2\n");
+    const CaseDef rmp2 = parse(std::string(P) + "inject.1 = 1 jet\n"
+                                                "inject_ramp.1 = 0.2 other\n");
+    const Prim r0 = rmp.injectStateAt(0), rh = rmp.injectStateAt(0.1),
+               r1 = rmp.injectStateAt(0.2), q0 = rmp2.injectStateAt(0);
+    const double eR = std::max(
+        {std::fabs(double(r0.rho) - 1), std::fabs(double(r0.v)),
+         std::fabs(double(r0.p) - 1), std::fabs(double(rh.rho) - 0.75),
+         std::fabs(double(rh.v) + 1.5), std::fabs(double(rh.p) - 1.5),
+         std::fabs(double(r1.rho) - 0.5), std::fabs(double(r1.v) + 3),
+         std::fabs(double(q0.rho) - 0.7), std::fabs(double(q0.v) + 3),
+         std::fabs(double(ccw.injectStateAt(0).v) + 3)}); // no ramp: at once
+    const bool rejR =
+        throws((std::string(P) + "inject_ramp.1 = 0.2\n").c_str()) &&
+        throws((std::string(P) + "inject.1 = 1 jet\ninject_ramp.1 = -1\n")
+                   .c_str()) &&
+        throws((std::string(P) + "inject.1 = 1 jet\ninject_ramp.1 = 0.2 nope\n")
+                   .c_str());
+    ok = ok && eN < 1e-6 && rej && !parse(P).hasInjection() && eR < 1e-6 && rejR;
+    std::printf("gate 8 (inject_ramp.N): states at 0, T/2, T, error %.2e; "
+                "malformed rejected %s\n", eR, rejR ? "yes" : "NO");
     std::printf("gate 8 (inject.N): edges and outward normals, both "
                 "orientations and a rect, error %.2e; malformed rejected %s "
                 "-> %s\n", eN, rej ? "yes" : "NO", ok ? "PASS" : "FAIL");

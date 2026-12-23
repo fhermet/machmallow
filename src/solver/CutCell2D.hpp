@@ -485,6 +485,18 @@ inline Cons hllcFluxN(const Prim& L, const Prim& R, Real nx, Real ny) {
 // when the jet is supersonic, a Riemann problem otherwise. `state(i, j)` is
 // the conserved state, `gradAt(i, j)` its PrimGrad. The viscous wall traction
 // is left on the whole EB.
+// Ignition ramp of an injected state: primitive blend from `from` (t <= 0) to
+// `to` (t >= T) with the C2 quintic 10a^3 - 15a^4 + 6a^5 (a = t/T) — the one
+// of the moving-body start. T <= 0: `to` at once (impulsive start).
+inline Prim injectRamp(const Prim& from, const Prim& to, double t, double T) {
+    if (!(T > 0) || t >= T) return to;
+    if (t <= 0) return from;
+    const double a = t / T;
+    const Real s = Real(a * a * a * (10 - 15 * a + 6 * a * a));
+    return Prim{from.rho + s * (to.rho - from.rho), from.u + s * (to.u - from.u),
+                from.v + s * (to.v - from.v), from.p + s * (to.p - from.p)};
+}
+
 template <class StateAt, class GradAt, class XC, class YC>
 inline void injectDcO2(const cutcell::Geometry& geo, Real dx, Real dy,
                        StateAt&& state, GradAt&& gradAt, XC&& xc, YC&& yc,
