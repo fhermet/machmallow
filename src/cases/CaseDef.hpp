@@ -189,14 +189,59 @@ public:
                         "solid velocity." + n + ": expected 'u v'");
                 r.vel[0] = num_(v[0]);
                 r.vel[1] = num_(v[1]);
+            }
+            // Rotation of region N about its centre (cut cells only):
+            //   spin.N   = omega    angular velocity (rad per unit time,
+            //                       counter-clockwise), with the same ramp.N
+            //   center.N = cx cy    centre of the rotation, and centre of
+            //                       mass of a free body (default: the
+            //                       centroid of the outline)
+            //   inertia.N = I       FREE rotation: the torque of the fluid
+            //                       turns the body (spin.N: initial angular
+            //                       velocity). Without mass.N the centre
+            //                       stays where velocity.N puts it.
+            if (cfg.has("solid.spin." + n))
+                r.spin = Real(cfg.getReal("solid.spin." + n, 0));
+            if (cfg.has("solid.inertia." + n)) {
+                r.inertia = Real(cfg.getReal("solid.inertia." + n, 0));
+                if (!(r.inertia > 0))
+                    throw std::runtime_error("solid inertia." + n +
+                                             " must be > 0");
+            }
+            const bool turns = r.spin != 0 || r.inertia > 0;
+            if (cfg.has("solid.center." + n)) {
+                const auto v = tokens_(cfg.requireString("solid.center." + n));
+                if (v.size() != 2)
+                    throw std::runtime_error(
+                        "solid center." + n + ": expected 'cx cy'");
+                if (!turns)
+                    throw std::runtime_error(
+                        "solid center." + n + " without spin." + n +
+                        " or inertia." + n);
+                r.center[0] = num_(v[0]);
+                r.center[1] = num_(v[1]);
+                r.hasCenter = true;
+            }
+            if (turns && r.shape != Region::Shape::Rect &&
+                r.shape != Region::Shape::Triangle &&
+                r.shape != Region::Shape::Polygon)
+                throw std::runtime_error(
+                    "solid spin." + n + " / inertia." + n +
+                    ": the region must be a rect, a triangle or a polygon");
+            if (cfg.has("solid.ramp." + n)) {
+                if (!cfg.has("solid.velocity." + n) && r.spin == 0)
+                    throw std::runtime_error("solid ramp." + n +
+                                             " without velocity." + n +
+                                             " or spin." + n);
                 r.ramp = Real(cfg.getReal("solid.ramp." + n, 0));
                 if (r.ramp < 0)
                     throw std::runtime_error("solid ramp." + n +
                                              " must be >= 0");
-            } else if (cfg.has("solid.ramp." + n)) {
-                throw std::runtime_error("solid ramp." + n +
-                                         " without velocity." + n);
             }
+            if (r.inertia > 0 && r.ramp > 0)
+                throw std::runtime_error(
+                    "solid ramp." + n + ": not with inertia." + n +
+                    " (spin." + n + " is the initial angular velocity)");
             // FREE body (cut cells only): region N moves under the force of
             // the fluid (wall pressure + thrust of what it blows) and the
             // body gravity, instead of following a prescribed law:
@@ -392,17 +437,19 @@ public:
     }
     double injectRampTime() const { return injRamp_; }
 
-    // ---- moving bodies (prescribed rigid translation, cut cells) ----------
-    // Any [solid] region with a velocity?
+    // ---- moving bodies (rigid translation and rotation, cut cells) --------
+    // Any [solid] region that moves?
     bool hasMovingSolids() const {
         for (const Region& r : solids_)
-            if (r.vel[0] != 0 || r.vel[1] != 0 || r.mass > 0) return true;
+            if (r.vel[0] != 0 || r.vel[1] != 0 || r.mass > 0 || r.spin != 0 ||
+                r.inertia > 0)
+                return true;
         return false;
     }
-    // Any free body (mass.N: driven by the fluid force)?
+    // Any free body (mass.N / inertia.N: driven by the fluid)?
     bool hasFreeBodies() const {
         for (const Region& r : solids_)
-            if (r.mass > 0) return true;
+            if (r.mass > 0 || r.inertia > 0) return true;
         return false;
     }
     // The bodies and their laws of motion, in the order of bodiesAt: the
@@ -416,6 +463,20 @@ public:
             BodyDynamics::Body b;
             b.rest = r.polygon();
             const double vx = double(r.vel[0]), vy = double(r.vel[1]);
+            if (r.spin != 0 || r.inertia > 0) {
+                const auto c = r.pivot();
+                b.px = c[0];
+                b.py = c[1];
+                const double om = double(r.spin);
+                if (r.inertia > 0) {
+                    b.spinFree = true;
+                    b.inertia = double(r.inertia);
+                    b.om = om;
+                } else {
+                    const double T = double(r.ramp);
+                    b.spinLaw = [om, T](double t) { return om * travel(t, T); };
+                }
+            }
             if (r.mass > 0) {
                 b.free = true;
                 b.mass = double(r.mass);
@@ -449,8 +510,16 @@ public:
     // Largest body speed (time-step limit: a wall must not cross a cell).
     double maxBodySpeed() const {
         double w = 0;
-        for (const Region& r : solids_)
-            w = std::max(w, std::hypot(double(r.vel[0]), double(r.vel[1])));
+        for (const Region& r : solids_) {
+            double rmax = 0;
+            if (r.spin != 0) {
+                const auto c = r.pivot();
+                for (const auto& v : r.polygon())
+                    rmax = std::max(rmax, std::hypot(v[0] - c[0], v[1] - c[1]));
+            }
+            w = std::max(w, std::hypot(double(r.vel[0]), double(r.vel[1])) +
+                                std::fabs(double(r.spin)) * rmax);
+        }
         return w;
     }
     // Displacement factor s(t) such that a region sits at x0 + vel * s(t):
@@ -472,7 +541,18 @@ public:
             const double s = travel(t, double(r.ramp));
             const double ox = double(r.vel[0]) * s, oy = double(r.vel[1]) * s;
             cutcell::Polygon P = r.polygon();
-            for (auto& v : P) { v[0] += ox; v[1] += oy; }
+            if (r.spin == 0) {
+                for (auto& v : P) { v[0] += ox; v[1] += oy; }
+            } else { // as BodyDynamics::at
+                const auto c = r.pivot();
+                const double a = double(r.spin) * s;
+                const double ca = std::cos(a), sa = std::sin(a);
+                for (auto& v : P) {
+                    const double rx = v[0] - c[0], ry = v[1] - c[1];
+                    v[0] = c[0] + ox + ca * rx - sa * ry;
+                    v[1] = c[1] + oy + sa * rx + ca * ry;
+                }
+            }
             out.push_back(std::move(P));
         }
         return out;
@@ -621,9 +701,30 @@ private:
         Real mass = 0;            // [solid] free body: its mass (0: prescribed)
         bool axisX = true, axisY = true; // [solid] free body: its freedoms
         bool hold = false;        // [solid] free body: held until lift-off
+        Real spin = 0;            // [solid] angular velocity (prescribed, or
+                                  // initial with inertia)
+        Real inertia = 0;         // [solid] free rotation: moment of inertia
+        Real center[2] = {0, 0};  // [solid] centre of rotation / of mass
+        bool hasCenter = false;   // (else: centroid of the outline)
         Prim st{};
         Real Y = 0; // mass fraction of gas 2 (two-gas cases)
 
+        // Centre of rotation: center.N, else the centroid of the outline.
+        std::array<double, 2> pivot() const {
+            if (hasCenter) return {double(center[0]), double(center[1])};
+            const cutcell::Polygon P = polygon();
+            double a = 0, cx = 0, cy = 0;
+            for (std::size_t i = 0; i < P.size(); ++i) {
+                const auto& p = P[i];
+                const auto& q = P[(i + 1) % P.size()];
+                const double w = p[0] * q[1] - q[0] * p[1];
+                a += w;
+                cx += (p[0] + q[0]) * w;
+                cy += (p[1] + q[1]) * w;
+            }
+            if (a == 0) return {0, 0};
+            return {cx / (3 * a), cy / (3 * a)};
+        }
         // The region as a polygon (rect, triangle, polygon only).
         cutcell::Polygon polygon() const {
             if (shape == Shape::Rect)

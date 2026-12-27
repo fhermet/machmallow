@@ -338,7 +338,12 @@ inline void injectWith(const cutcell::MovingGeometry& M,
         }
         // the piece, in the frame of the wall
         const Prim rel{wc.rho, wc.u - wx, wc.v - wy, wc.p};
-        const Cons f = hllcFluxN(rel, inj, -c.ax / L, -c.ay / L);
+        // (the injected velocity turns with the body: InjCell::cr, sr)
+        const Prim ij = c.sr == 0 && c.cr == 1
+                            ? inj
+                            : Prim{inj.rho, c.cr * inj.u - c.sr * inj.v,
+                                   c.sr * inj.u + c.cr * inj.v, inj.p};
+        const Cons f = hllcFluxN(rel, ij, -c.ax / L, -c.ay / L);
         const Cons lab{f.rho, f.mx + wx * f.rho, f.my + wy * f.rho,
                        f.E + wx * f.mx + wy * f.my +
                            Real(0.5) * (wx * wx + wy * wy) * f.rho};

@@ -529,6 +529,92 @@ bool gate9_freeBody() {
     return ok;
 }
 
+// "[solid] spin.N / center.N / inertia.N": rotation of a body about its
+// centre, prescribed or free; the update of a free rotation (angular
+// momentum, inertia following the mass); malformed inputs rejected.
+bool gate10_rotation() {
+    const auto parse = [](const std::string& solid) {
+        const std::string path = "/tmp/mm_casedef_spin.ini";
+        std::FILE* f = std::fopen(path.c_str(), "w");
+        std::fputs(("[domain]\nx0 = 0\nx1 = 1\ny0 = 0\ny1 = 1\n[grid]\n"
+                    "nx = 16\nny = 16\n[state.a]\nrho = 1\nu = 0\nv = 0\n"
+                    "p = 1\n[ic]\ndefault = a\n[bc]\nleft = transmissive\n"
+                    "right = transmissive\nbottom = transmissive\n"
+                    "top = transmissive\n[solid]\n" + solid).c_str(), f);
+        std::fclose(f);
+        return CaseDef::parse(Config::load(path));
+    };
+    const auto throws = [&](const std::string& solid) {
+        try { parse(solid); } catch (const std::exception&) { return true; }
+        return false;
+    };
+    const std::string R = "region.1 = rect 0.1 0.3 0.1 0.2\n"
+                          "region.2 = rect 0.4 0.6 0.3 0.6\n";
+    // prescribed: region 1 turns at 2 rad per unit time about its centroid
+    // (0.2, 0.15), smooth start over [0, 1], while it translates
+    const CaseDef pr = parse(R + "spin.1 = 2\nramp.1 = 1\n"
+                                 "velocity.1 = 0.1 0\n");
+    double eP = 1;
+    {
+        const double a = 2 * CaseDef::travel(2, 1), ox = 0.1 * 1.5; // 3 rad
+        const auto b = pr.bodiesAt(2);
+        const auto d = pr.bodyDynamics().at(2);
+        // corner (0.1, 0.1): (-0.1, -0.05) from the centre
+        const double x = 0.2 + ox + std::cos(a) * -0.1 - std::sin(a) * -0.05;
+        const double y = 0.15 + std::sin(a) * -0.1 + std::cos(a) * -0.05;
+        eP = std::max({std::fabs(b[0][0][0] - x), std::fabs(b[0][0][1] - y),
+                       std::fabs(d[0][0][0] - x), std::fabs(d[0][0][1] - y),
+                       std::fabs(b[1][0][0] - 0.4), std::fabs(b[1][0][1] - 0.3),
+                       std::fabs(pr.maxBodySpeed() -
+                                 (0.1 + 2 * std::hypot(0.1, 0.05)))});
+    }
+    // free: region 2 turns under the torque about center.2, and translates
+    const CaseDef fr = parse(R + "mass.2 = 2\ninertia.2 = 0.5\nspin.2 = 1\n"
+                                 "center.2 = 0.45 0.5\n");
+    BodyDynamics d = fr.bodyDynamics();
+    const bool okP =
+        pr.hasMovingSolids() && !pr.hasFreeBodies() && fr.hasFreeBodies() &&
+        d.bodies.size() == 2 && d.bodies[1].spinFree && d.bodies[1].free &&
+        d.bodies[1].inertia == 0.5 && d.bodies[1].om == 1 &&
+        std::fabs(d.bodies[1].px - 0.45) < 1e-7 && d.bodies[1].py == 0.5;
+    // rotation alone (no mass): the centre stays, the body is free to turn
+    const BodyDynamics van = parse(R + "inertia.1 = 3\n").bodyDynamics();
+    const bool okV = van.bodies[0].spinFree && !van.bodies[0].free &&
+                     van.anyFree() &&
+                     std::fabs(van.bodies[0].px - 0.2) < 1e-7 &&
+                     std::fabs(van.bodies[0].py - 0.15) < 1e-7;
+    double eH = 1;
+    if (okP) {
+        std::vector<BodyLoad> L(2);
+        L[1].mdot = 0.2;
+        L[1].tz = 0.4;
+        L[1].jz = 0.1;
+        L[1].jx = 0.2;
+        d.advance(0.5, L);
+        const BodyDynamics::Body& b = d.bodies[1];
+        const double I1 = 0.5 * 1.9 / 2, om = (0.5 + 0.5 * 0.3) / I1;
+        eH = std::max({std::fabs(b.th - 0.5), std::fabs(b.om - om),
+                       std::fabs(b.inertia - I1), std::fabs(b.mass - 1.9),
+                       std::fabs(b.vx + 0.05), std::fabs(b.vy),
+                       std::fabs(d.angle(1, 0.75) - (0.5 + 0.25 * om)),
+                       std::fabs(d.spin(1, 0.75) - om)});
+    }
+    const bool rej =
+        throws(R + "center.1 = 0.2 0.2\n") &&
+        throws(R + "spin.1 = 1\ncenter.1 = 0.2\n") &&
+        throws(R + "inertia.1 = 0\n") && throws(R + "inertia.1 = -2\n") &&
+        throws(R + "inertia.1 = 1\nspin.1 = 1\nramp.1 = 1\n") &&
+        throws("region.1 = circle 0.5 0.5 0.1\nspin.1 = 1\n") &&
+        throws(R + "ramp.1 = 1\n");
+    const bool ok = okP && okV && eP < 1e-7 && eH < 1e-12 && rej;
+    std::printf("gate 10 (spin.N, center.N, inertia.N): parsed %s, pose of "
+                "the prescribed rotation error %.2e, free rotation update "
+                "error %.2e; malformed rejected %s -> %s\n",
+                okP && okV ? "ok" : "WRONG", eP, eH, rej ? "yes" : "NO",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     bool ok = true;
     ok = gate1_sodL1() && ok;
@@ -540,6 +626,7 @@ int main() {
     ok = gate7_polygon() && ok;
     ok = gate8_inject() && ok;
     ok = gate9_freeBody() && ok;
+    ok = gate10_rotation() && ok;
     if (!ok) {
         std::fprintf(stderr, "FAIL\n");
         return EXIT_FAILURE;

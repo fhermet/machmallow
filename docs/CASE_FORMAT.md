@@ -289,6 +289,30 @@ written with the ambient state at rest (first domain corner). Cases:
 `cases/piston_moving.ini`, `cases/train_tunnel_entry.ini` (gate
 `cutcell_moving_case`).
 
+### Rotating bodies: `spin.N`
+
+A moving region can also **turn** about its centre:
+
+```ini
+[solid]
+region.1 = rect 0.35 0.65 0.45 0.55   # a bar
+spin.1 = 4                  # rad per unit time, counter-clockwise
+center.1 = 0.53 0.48        # optional: centre of the rotation
+ramp.1 = 0.05               # optional: smooth start, as for velocity.N
+```
+
+- `spin.N = omega` — angular velocity of region N. It combines with
+  `velocity.N` (the centre translates) and shares `ramp.N`.
+- `center.N = cx cy` — centre of the rotation; default: the centroid of the
+  outline.
+- An injecting edge (`inject.N`) turns with the body: its normal, and the
+  velocity of the injected state, which is given for the outline of the case
+  file.
+
+Same limits as the translation (`rect`, `triangle`, `polygon` regions, single
+gas, `scheme = muscl`, multi-level classes). The time step also keeps the
+fastest corner from crossing more than half a cell per step.
+
 ### Free bodies: `mass.N`
 
 A moving region becomes a **free body** as soon as it has a mass: its
@@ -310,8 +334,12 @@ body_gravity = 0 -0.2       # gravity on the free bodies
   not act on the gas (that is `[source] gravity`).
 - `hold.N = 1` — the body stays at rest until the fluid force gives it an
   acceleration against `body_gravity` (a rocket during its ignition ramp).
-- Translation only (no rotation), `backend = cpu` or `hybrid` multi-level
-  classes, no restart.
+- `inertia.N = I` — the body is also free to **turn**: the torque of the
+  fluid about `center.N` (its centre of mass; default: the centroid of the
+  outline) drives its rotation. `spin.N` is then the initial angular
+  velocity. Without `mass.N` the body only turns, about a centre that stays
+  where `velocity.N` puts it (a vane, a rotor).
+- `backend = cpu` or `hybrid` multi-level classes, no restart.
 
 The force is the pressure of the gas on the walls of the body plus the
 momentum flux through its injecting edges (`inject.N`): the thrust. The body
@@ -321,16 +349,25 @@ moves at constant velocity over the step, then the force of the new state
 updates its velocity (first order in time: the momentum budget closes to
 0.4 % in the gate, and the gap halves with the time step).
 
+The rotation goes the same way on the angular momentum `I omega`, with the
+torque of the same fluxes. A body that loses mass keeps its radius of
+gyration (`I` follows the mass), and the mass it blows leaves with the
+velocity of the nozzle, rotation included. The centre of mass is fixed in the
+body, whatever it blows and where.
+
 The runner writes `<prefix>_body.csv`, one line per step and free body:
-`t, body, x, y, vx, vy, mass, fx, fy, mdot` (`x, y`: displacement from the
-outline of the case file). `tools/schlieren_video.py --solid-case` reads it
-to place the body in each frame.
+`t, body, x, y, vx, vy, mass, fx, fy, mdot, theta, omega, torque` (`x, y`:
+displacement of the centre from the case file; `theta`: angle the body has
+turned by). `tools/schlieren_video.py --solid-case` reads it to place and
+turn the body in each frame.
 
 Leave a symmetric body lying on grid lines free along its axis only (`mass.N
 = M y`): free sideways too, nothing but rounding decides which way it drifts,
 and the first cells its side walls uncover next to the jet push it further
-(cf. ROADMAP). Case: `cases/rocket_free.ini`; gates `body_dynamics`,
-`body_dynamics_gpu`, `casedef_test`.
+(cf. ROADMAP). Cases: `cases/rocket_free.ini`, `cases/rocket_tilt.ini` (the
+same rocket with its centre of mass off the axis of the thrust: it tilts and
+veers); gates `body_dynamics`, `body_dynamics_gpu`, `body_rotation`,
+`body_rotation_gpu`, `casedef_test`.
 
 ---
 
