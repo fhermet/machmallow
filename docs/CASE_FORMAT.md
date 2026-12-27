@@ -289,6 +289,49 @@ written with the ambient state at rest (first domain corner). Cases:
 `cases/piston_moving.ini`, `cases/train_tunnel_entry.ini` (gate
 `cutcell_moving_case`).
 
+### Free bodies: `mass.N`
+
+A moving region becomes a **free body** as soon as it has a mass: its
+trajectory is no longer prescribed, the force of the fluid drives it.
+
+```ini
+[solid]
+region.1 = polygon ...      # the rocket
+inject.1 = 1 exhaust        # it blows through its edge 1
+mass.1 = 6 y                # free body of mass 6, free along y only
+hold.1 = 1                  # on its pad until the thrust beats the weight
+body_gravity = 0 -0.2       # gravity on the free bodies
+```
+
+- `mass.N = M [x|y]` — mass of region N (per unit depth, in the units of the
+  case: `rho L²`). The optional axis restricts the motion to x or y.
+  `velocity.N` is then the initial velocity; `ramp.N` is rejected.
+- `body_gravity = gx gy` — acceleration applied to every free body. It does
+  not act on the gas (that is `[source] gravity`).
+- `hold.N = 1` — the body stays at rest until the fluid force gives it an
+  acceleration against `body_gravity` (a rocket during its ignition ramp).
+- Translation only (no rotation), `backend = cpu` or `hybrid` multi-level
+  classes, no restart.
+
+The force is the pressure of the gas on the walls of the body plus the
+momentum flux through its injecting edges (`inject.N`): the thrust. The body
+loses the mass it blows, so fluid and body together keep the total momentum
+and the total mass. The coupling is explicit, once per base step: the body
+moves at constant velocity over the step, then the force of the new state
+updates its velocity (first order in time: the momentum budget closes to
+0.4 % in the gate, and the gap halves with the time step).
+
+The runner writes `<prefix>_body.csv`, one line per step and free body:
+`t, body, x, y, vx, vy, mass, fx, fy, mdot` (`x, y`: displacement from the
+outline of the case file). `tools/schlieren_video.py --solid-case` reads it
+to place the body in each frame.
+
+Leave a symmetric body lying on grid lines free along its axis only (`mass.N
+= M y`): free sideways too, nothing but rounding decides which way it drifts,
+and the first cells its side walls uncover next to the jet push it further
+(cf. ROADMAP). Case: `cases/rocket_free.ini`; gates `body_dynamics`,
+`body_dynamics_gpu`, `casedef_test`.
+
 ---
 
 ## `[bc]` — boundary conditions

@@ -1152,6 +1152,41 @@ normal velocity, slip). First brick laid:
   travel), the sliver cells it uncovers touch the floors for ~30 steps
   (`rocket_liftoff.ini`, t in [0.051, 0.061]); no visible effect on the mass
   rate.
+- **Free bodies: the trajectory driven by the thrust** ✅
+  (`feature/thrust-driven-body`; gates `body_dynamics` CI CPU,
+  `body_dynamics_gpu` CI GPU, `casedef_test` gate 9; case
+  `cases/rocket_free.ini`). `[solid] mass.N = M [x|y]` turns a moving region
+  into a free body in translation; `body_gravity`, `hold.N` (on the pad until
+  the thrust beats the weight). `amr/BodyForce.hpp` integrates the force on
+  each body over the leaf cells: wall pressure (moving-wall flux on the wall
+  vector given by the closure of the apertures, 1st order: cell state) and
+  the HLLC flux of the injecting pieces in the frame of the body, which also
+  gives the mass rate. `cases/BodyDynamics.hpp` integrates the motion, once
+  per base step and explicitly: the body moves at v^n during the step, then
+  v += dt (F/M + g) from the new state, M -= mdot dt. The classes are
+  unchanged (they still see `bodiesAt(t)`); the runner logs the trajectory
+  in `<prefix>_body.csv` and the video tool reads it.
+  Measured: no force on a closed oblique body at rest, 7e-9 of p x perimeter;
+  static thrust and mass rate of a blowing box 5e-8 / 7e-8 from (rho vn² +
+  p_e - p_a) L and rho vn L; gravity alone 6e-12; free box and free oblique
+  body blowing in a periodic domain, 2 and 3 levels: fluid + body momentum
+  closed to 4.4e-3 - 4.7e-3 of the momentum of the body (1.8e-3 - 2.3e-3 at
+  half the time step: the explicit coupling), total mass to 5e-7 of the mass
+  blown. Hybrid path: CPU/GPU trajectories 3e-9 apart, state 8e-7 over 4
+  steps and 6e-6 over the run. `rocket_free.ini` (mass 6, gravity 0.2,
+  thrust/weight 2.1): force 2.36 - 2.64 for rho v² L = 2.52, speed 0.78 and
+  travel 1.09 at t = 3, 9353 steps in 236 s.
+  Known limit: a symmetric body on grid lines must not be left free
+  sideways. The lateral force is zero only to rounding, the sign of the
+  drift is decided there (CPU and GPU then part: state gap 0.5 after 4
+  steps), and as soon as a side wall leaves its grid line the sliver cells
+  it uncovers next to the corner of the jet carry a pressure taken from the
+  jet side (2.5 - 3 for an ambient 1) which the force integral applies on a
+  whole cell face: a lateral force of 0.02 - 0.07 for a thrust of 3.8 over
+  the first steps, 1.3 to 1.6 times the momentum the fluid actually receives.
+  With an imposed lateral speed of 1e-6 and more the CPU and the GPU agree
+  again. The gates free the box along y only and the oblique body in x and
+  y. Not done: rotation, wall state at 2nd order in the force, restart.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 

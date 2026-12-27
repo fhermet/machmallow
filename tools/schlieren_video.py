@@ -373,8 +373,10 @@ def parse_solids(path):
     (circle cx cy r | halfplane a b c | polygon x1 y1 ... | rect | triangle)
     pour un rendu a la frontiere exacte. Un corps mobile (velocity.N, ramp.N)
     garde sa vitesse et sa rampe : apply_solids le place a l'instant de
-    l'image. Les autres cles de [solid] (inject.N, ...) sont ignorees.
-    Retourne (solides, t_end du cas)."""
+    l'image. Un corps LIBRE (mass.N) n'a pas de loi : sa vitesse vaut None et
+    sa rampe son rang (1, 2, ...) parmi les regions, que load_trajectories
+    remplace par la trajectoire lue dans <prefix>_body.csv. Les autres cles de
+    [solid] (inject.N, ...) sont ignorees. Retourne (solides, t_end du cas)."""
     solids, in_solid, t_end = [], False, None
     motion, names = {}, []
     with open(path) as f:
@@ -397,6 +399,8 @@ def parse_solids(path):
             if key.startswith("velocity.") and len(rhs) >= 2:
                 motion.setdefault(key[9:], {})["vel"] = (float(rhs[0]),
                                                          float(rhs[1]))
+            if key.startswith("mass."):
+                motion.setdefault(key[5:], {})["free"] = True
             if key.startswith("ramp."):
                 motion.setdefault(key[5:], {})["ramp"] = float(rhs[0])
             if not key.startswith("region."):
@@ -416,10 +420,35 @@ def parse_solids(path):
             if len(solids) == n0:
                 names.pop()
     out = []
-    for name, sd in zip(names, solids):
+    for rank, (name, sd) in enumerate(zip(names, solids)):
         m = motion.get(name, {})
-        out.append(sd + (m.get("vel", (0.0, 0.0)), m.get("ramp", 0.0)))
+        if m.get("free"):
+            out.append(sd + (None, rank + 1))
+        else:
+            out.append(sd + (m.get("vel", (0.0, 0.0)), m.get("ramp", 0.0)))
     return out, t_end
+
+
+def load_trajectories(solids, prefix):
+    """Corps libres : remplace le rang par la trajectoire (t, x, y) du
+    journal <prefix>_body.csv ecrit par le runner (colonnes t, body, x, y)."""
+    if not any(s[-2] is None for s in solids):
+        return solids
+    path = prefix + "_body.csv"
+    if not os.path.exists(path):
+        sys.exit(f"corps libre (mass.N) : journal de trajectoire {path} "
+                 "introuvable (relancer le cas)")
+    rows = np.loadtxt(path, delimiter=",", skiprows=1, usecols=(0, 1, 2, 3),
+                      ndmin=2)
+    out = []
+    for s in solids:
+        if s[-2] is None:
+            r = rows[rows[:, 1] == s[-1]]
+            if not len(r):
+                sys.exit(f"{path} : pas de ligne pour le corps {s[-1]}")
+            s = s[:-1] + ((r[:, 0], r[:, 2], r[:, 3]),)
+        out.append(s)
+    return out
 
 
 def body_travel(t, T):
@@ -452,9 +481,13 @@ def mask_polygon(rgb, bounds, v):
 def apply_solids(rgb, bounds, solids, t=0.0):
     """Dessine les corps a l'instant t (corps mobiles deplaces)."""
     for s in solids:
-        (vx, vy), ramp = s[-2], s[-1]
-        k = body_travel(t, ramp) if (vx or vy) else 0.0
-        ox, oy = vx * k, vy * k
+        if s[-2] is None:  # corps libre : trajectoire calculee
+            tt, xx, yy = s[-1]
+            ox, oy = float(np.interp(t, tt, xx)), float(np.interp(t, tt, yy))
+        else:
+            (vx, vy), ramp = s[-2], s[-1]
+            k = body_travel(t, ramp) if (vx or vy) else 0.0
+            ox, oy = vx * k, vy * k
         if s[0] == "circle":
             mask_circle(rgb, bounds, s[1] + ox, s[2] + oy, s[3])
         elif s[0] == "halfplane":
@@ -693,6 +726,7 @@ def main():
              if args.mask_tri else None)
     solids, case_tend = (parse_solids(args.solid_case) if args.solid_case
                          else ([], None))
+    solids = load_trajectories(solids, args.prefix)
     if args.solid_case:
         print(f"corps [solid] depuis {args.solid_case} : {len(solids)} "
               f"({', '.join(s[0] for s in solids)})")

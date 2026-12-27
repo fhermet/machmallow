@@ -466,6 +466,69 @@ bool gate8_inject() {
     return ok;
 }
 
+// "[solid] mass.N / hold.N / body_gravity": a free body (driven by the force
+// of the fluid), its freedoms, its initial velocity; the hold on the pad
+// released when the force beats the gravity; malformed inputs rejected.
+bool gate9_freeBody() {
+    const auto parse = [](const std::string& solid) {
+        const std::string path = "/tmp/mm_casedef_free.ini";
+        std::FILE* f = std::fopen(path.c_str(), "w");
+        std::fputs(("[domain]\nx0 = 0\nx1 = 1\ny0 = 0\ny1 = 1\n[grid]\n"
+                    "nx = 16\nny = 16\n[state.a]\nrho = 1\nu = 0\nv = 0\n"
+                    "p = 1\n[ic]\ndefault = a\n[bc]\nleft = transmissive\n"
+                    "right = transmissive\nbottom = transmissive\n"
+                    "top = transmissive\n[solid]\n" + solid).c_str(), f);
+        std::fclose(f);
+        return CaseDef::parse(Config::load(path));
+    };
+    const auto throws = [&](const std::string& solid) {
+        try { parse(solid); } catch (const std::exception&) { return true; }
+        return false;
+    };
+    const std::string R = "region.1 = rect 0.1 0.2 0.1 0.2\n"
+                          "region.2 = rect 0.4 0.6 0.3 0.6\n";
+    const CaseDef cd = parse(R + "velocity.1 = 0.5 0\nmass.2 = 2 y\n"
+                                 "velocity.2 = 0 0.25\nhold.2 = 1\n"
+                                 "body_gravity = 0 -3\n");
+    BodyDynamics d = cd.bodyDynamics();
+    bool okP = cd.hasFreeBodies() && cd.hasMovingSolids() &&
+               !parse(R + "velocity.1 = 0.5 0\n").hasFreeBodies() &&
+               d.bodies.size() == 2 && !d.bodies[0].free && d.bodies[1].free &&
+               d.bodies[1].mass == 2 && !d.bodies[1].axisX &&
+               d.bodies[1].axisY && d.bodies[1].held && d.gy == -3 &&
+               d.gx == 0 && d.bodies[1].vy == 0.25;
+    // prescribed body 1 follows its law; body 2 is held while the force
+    // (1 < weight 6) is too weak, released at 8 > 6, and blows 0.1 per unit t
+    double eH = 1;
+    if (okP) {
+        d.bodies[1].vy = 0;
+        std::vector<BodyLoad> L(2);
+        L[1] = {5.0, 1.0, 0.1};
+        d.advance(0.5, L);
+        const double v1 = d.bodies[1].vy, m1 = d.bodies[1].mass;
+        L[1] = {5.0, 8.0, 0.1};
+        d.advance(1.0, L);
+        const double a = 8.0 / m1 - 3.0;
+        eH = std::max({std::fabs(v1), std::fabs(m1 - 1.95),
+                       std::fabs(d.bodies[1].vy - 0.5 * a),
+                       std::fabs(d.bodies[1].vx), std::fabs(d.bodies[1].oy),
+                       std::fabs(d.bodies[1].mass - 1.9),
+                       std::fabs(d.offset(0, 1.0)[0] - 0.5),
+                       d.bodies[1].held ? 1.0 : 0.0});
+    }
+    const bool rej =
+        throws(R + "mass.2 = 0\n") && throws(R + "mass.2 = -1\n") &&
+        throws(R + "mass.2 = 2 z\n") && throws(R + "mass.2 = 2 x y\n") &&
+        throws(R + "mass.2 = 2\nramp.2 = 1\n") &&
+        throws(R + "hold.2 = 1\n") && throws(R + "body_gravity = 1\n");
+    const bool ok = okP && eH < 1e-12 && rej;
+    std::printf("gate 9 (mass.N, hold.N, body_gravity): free body parsed %s, "
+                "hold then release error %.2e; malformed rejected %s -> %s\n",
+                okP ? "ok" : "WRONG", eH, rej ? "yes" : "NO",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     bool ok = true;
     ok = gate1_sodL1() && ok;
@@ -476,6 +539,7 @@ int main() {
     ok = gate6_gravityGpuParity() && ok;
     ok = gate7_polygon() && ok;
     ok = gate8_inject() && ok;
+    ok = gate9_freeBody() && ok;
     if (!ok) {
         std::fprintf(stderr, "FAIL\n");
         return EXIT_FAILURE;

@@ -32,6 +32,7 @@
 #include "core/Config.hpp"
 #include "core/Grid.hpp"
 #include "geometry/CutCell.hpp"
+#include "cases/BodyDynamics.hpp"
 #include "solver/CutCell2D.hpp"
 
 #include <algorithm>
@@ -53,6 +54,7 @@ public:
     int nx = 64, ny = 64;
     bool periodicX = false, periodicY = false;
     Real gx = 0, gy = 0; // gravity ([physics] gravity = gx gy)
+    Real bodyGx_ = 0, bodyGy_ = 0; // [solid] body_gravity (free bodies)
 
     static CaseDef parse(const Config& cfg) {
         CaseDef c;
@@ -164,6 +166,15 @@ public:
         // (same shape grammar as IC regions, but no state and no motion).
         // The solver masks these cells off and treats fluid/solid faces as
         // reflective walls (slip). See [solid] in CASE_FORMAT.md.
+        // gravity on the free bodies (independent of [physics] gravity, which
+        // acts on the gas)
+        if (cfg.has("solid.body_gravity")) {
+            const auto g = tokens_(cfg.requireString("solid.body_gravity"));
+            if (g.size() != 2)
+                throw std::runtime_error("[solid] body_gravity = <gx> <gy>");
+            c.bodyGx_ = num_(g[0]);
+            c.bodyGy_ = num_(g[1]);
+        }
         for (const std::string& key : numbered_(cfg, "solid.region.")) {
             Region r = c.parseSolidRegion_(cfg.requireString(key));
             // Prescribed rigid translation of region N (cut cells only):
@@ -185,6 +196,39 @@ public:
             } else if (cfg.has("solid.ramp." + n)) {
                 throw std::runtime_error("solid ramp." + n +
                                          " without velocity." + n);
+            }
+            // FREE body (cut cells only): region N moves under the force of
+            // the fluid (wall pressure + thrust of what it blows) and the
+            // body gravity, instead of following a prescribed law:
+            //   mass.N = M [x|y]     its mass (per unit depth); optional
+            //                        axis the motion is restricted to
+            // velocity.N is then its INITIAL velocity (no ramp.N).
+            if (cfg.has("solid.mass." + n)) {
+                const auto v = tokens_(cfg.requireString("solid.mass." + n));
+                if (v.empty() || v.size() > 2)
+                    throw std::runtime_error("solid mass." + n +
+                                             ": expected 'M [x|y]'");
+                r.mass = num_(v[0]);
+                if (!(r.mass > 0))
+                    throw std::runtime_error("solid mass." + n +
+                                             " must be > 0");
+                if (v.size() == 2) {
+                    if (v[1] == "x") r.axisY = false;
+                    else if (v[1] == "y") r.axisX = false;
+                    else
+                        throw std::runtime_error(
+                            "solid mass." + n + ": axis must be x or y");
+                }
+                if (r.ramp > 0)
+                    throw std::runtime_error(
+                        "solid ramp." + n + ": not with mass." + n +
+                        " (velocity." + n + " is the initial velocity)");
+                //   hold.N = 1   held on its pad: at rest until the force of
+                //                the fluid lifts it against body_gravity
+                r.hold = cfg.getBool("solid.hold." + n, false);
+            } else if (cfg.has("solid.hold." + n)) {
+                throw std::runtime_error("solid hold." + n +
+                                         " without mass." + n);
             }
             // Injection through edges of region N (static cut cells):
             //   inject.N = EDGE [EDGE ...] STATE
@@ -352,8 +396,44 @@ public:
     // Any [solid] region with a velocity?
     bool hasMovingSolids() const {
         for (const Region& r : solids_)
-            if (r.vel[0] != 0 || r.vel[1] != 0) return true;
+            if (r.vel[0] != 0 || r.vel[1] != 0 || r.mass > 0) return true;
         return false;
+    }
+    // Any free body (mass.N: driven by the fluid force)?
+    bool hasFreeBodies() const {
+        for (const Region& r : solids_)
+            if (r.mass > 0) return true;
+        return false;
+    }
+    // The bodies and their laws of motion, in the order of bodiesAt: the
+    // prescribed ones follow velocity.N / ramp.N, the free ones start at
+    // velocity.N.
+    BodyDynamics bodyDynamics() const {
+        BodyDynamics d;
+        d.gx = double(bodyGx_);
+        d.gy = double(bodyGy_);
+        for (const Region& r : solids_) {
+            BodyDynamics::Body b;
+            b.rest = r.polygon();
+            const double vx = double(r.vel[0]), vy = double(r.vel[1]);
+            if (r.mass > 0) {
+                b.free = true;
+                b.mass = double(r.mass);
+                b.axisX = r.axisX;
+                b.axisY = r.axisY;
+                b.held = r.hold;
+                b.vx = vx;
+                b.vy = vy;
+            } else {
+                const double T = double(r.ramp);
+                b.law = [vx, vy, T](double t) {
+                    const double s = travel(t, T);
+                    return std::array<double, 2>{vx * s, vy * s};
+                };
+            }
+            d.bodies.push_back(std::move(b));
+        }
+        return d;
     }
     // The moving path handles polygons only: every region (moving or not)
     // must be a rect, a triangle or a polygon.
@@ -538,6 +618,9 @@ private:
         Real speed = 0, norm = 1; // half-plane front motion
         Real vel[2] = {0, 0};     // [solid] prescribed translation velocity
         Real ramp = 0;            // [solid] smooth-start duration (0 = none)
+        Real mass = 0;            // [solid] free body: its mass (0: prescribed)
+        bool axisX = true, axisY = true; // [solid] free body: its freedoms
+        bool hold = false;        // [solid] free body: held until lift-off
         Prim st{};
         Real Y = 0; // mass fraction of gas 2 (two-gas cases)
 

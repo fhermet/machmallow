@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
@@ -83,7 +84,8 @@ void paintCovered(AMR& amr, const Cons& st) {
 }
 
 template <class AMR>
-int runCase(AMR& amr, const CaseDef& cd, const Config& cfg) {
+int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
+            BodyDynamics* dyn = nullptr) {
     const Real cfl = Real(cfg.getReal("cfl", 0.4));
     const double tEnd = cfg.getReal("t_end", 0.2);
     const int frames = cfg.getInt("output.frames", 4);
@@ -167,15 +169,25 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg) {
     }
 
     // moving bodies (solid velocity.N with solid_method = cutcell)
-    const double wBody =
-        cfg.getString("solid_method", "staircase") == "cutcell"
-            ? cd.maxBodySpeed() : 0.0;
+    const bool movingBodies =
+        cfg.getString("solid_method", "staircase") == "cutcell" &&
+        cd.hasMovingSolids();
+    // free bodies (solid mass.N): their motion is integrated here, step by
+    // step, from the force of the fluid; one line per step in <prefix>_body.csv
+    std::FILE* bodyLog = nullptr;
+    if (dyn) {
+        if (!restart.empty())
+            throw std::runtime_error("solid mass.N: no restart");
+        bodyLog = std::fopen((prefix + "_body.csv").c_str(), "w");
+        if (bodyLog)
+            std::fprintf(bodyLog, "t,body,x,y,vx,vy,mass,fx,fy,mdot\n");
+    }
     const double hWall = cfg.getBool("amr.subcycle", false)
         ? double(cd.lx) / cd.nx
         : double(cd.lx) / cd.nx / double(1 << (amr_levels(amr) - 1));
 
     Cons bodyFill{};
-    if (wBody > 0) { // the state of the first domain corner, at rest
+    if (movingBodies) { // the state of the first domain corner, at rest
         const Prim w0 = toPrim(cd.state(cd.x0, cd.y0, 0));
         bodyFill = toCons({w0.rho, 0, 0, w0.p});
         paintCovered(amr, bodyFill);
@@ -199,7 +211,11 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg) {
         if (steps < 10) dt *= Real(0.3); // gentle start
         // moving bodies: a wall crosses at most half a (finest) cell per
         // (finest) step
-        if (wBody > 0) dt = std::min(dt, Real(0.5 * hWall / wBody));
+        if (movingBodies) {
+            const double w =
+                dyn ? dyn->maxSpeed(t, double(dt)) : cd.maxBodySpeed();
+            if (w > 0) dt = std::min(dt, Real(0.5 * hWall / w));
+        }
         if (log.active()) snapshotBase(amr, prevBase);
         // ignition ramp: the injected state of the step is the one at its
         // middle (constant over the step and its substeps)
@@ -210,7 +226,24 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg) {
         amr.step(dt, t);
         t += dt;
         ++steps;
-        if (wBody > 0) paintCovered(amr, bodyFill);
+        if (dyn) {
+            if constexpr (requires { amr.baseGeo(); amr.numLevels(); }) {
+                const std::vector<BodyLoad> load = dyn->loads(
+                    amr, t, cd.injectEdges(), cd.injectStateAt(t));
+                dyn->advance(t, load);
+                if (bodyLog)
+                    for (std::size_t k = 0; k < dyn->bodies.size(); ++k) {
+                        const auto& b = dyn->bodies[k];
+                        if (!b.free) continue;
+                        std::fprintf(bodyLog,
+                                     "%.9g,%zu,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,"
+                                     "%.9g,%.9g\n",
+                                     t, k + 1, b.ox, b.oy, b.vx, b.vy, b.mass,
+                                     load[k].fx, load[k].fy, load[k].mdot);
+                    }
+            }
+        }
+        if (movingBodies) paintCovered(amr, bodyFill);
         cellSteps += amr.cellCount();
         maxPatches = std::max(maxPatches, patchTotal(amr));
         if (log.active() &&
@@ -246,6 +279,7 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg) {
     }
     const double wall =
         std::chrono::duration<double>(Clock::now() - t0).count();
+    if (bodyLog) std::fclose(bodyLog);
 
     const GridRef c = amr.coarseRef();
     Real rhoMin = Real(1e30), rhoMax = 0;
@@ -403,6 +437,12 @@ int list() {
         "             to k+1; rect: 1 bottom 2 right 3 top 4 left); single\n"
         "             gas. With velocity.N the edges follow the body and\n"
         "             STATE is given in its frame\n"
+        "             mass.N = M [x|y] (cutcell only): region N is a FREE\n"
+        "             body, driven by the force of the fluid (wall pressure\n"
+        "             + thrust of what it blows); velocity.N = its initial\n"
+        "             velocity; body_gravity = gx gy acts on the free bodies;\n"
+        "             hold.N = 1 keeps it at rest until the force beats that\n"
+        "             gravity; trajectory log in <prefix>_body.csv\n"
         "             inject_ramp.N = T [FROM] -> ignition ramp: the injected\n"
         "             state goes smoothly from FROM (default: the [ic] default\n"
         "             state) to STATE over [0, T]\n"
@@ -527,7 +567,14 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(
                     "moving solids: single gas, scheme = muscl only");
         }
-        const auto bodiesAt = [&cd](double t) { return cd.bodiesAt(t); };
+        // free bodies (solid mass.N): driven by the force of the fluid
+        BodyDynamics dynamics = cd.bodyDynamics();
+        BodyDynamics* dyn = cd.hasFreeBodies() ? &dynamics : nullptr;
+        const std::function<std::vector<cutcell::Polygon>(double)> bodiesAt =
+            dyn ? std::function<std::vector<cutcell::Polygon>(double)>(
+                      [&dynamics](double t) { return dynamics.at(t); })
+                : std::function<std::vector<cutcell::Polygon>(double)>(
+                      [&cd](double t) { return cd.bodiesAt(t); });
         const auto momentFn = [&cd](double x0, double x1, double y0,
                                     double y1) {
             return cd.cutCellMoments(x0, x1, y0, y1);
@@ -623,7 +670,7 @@ int main(int argc, char** argv) {
                 else if (cutCell) amr.momentFn = momentFn;
                 else if (cd.hasSolids())
                     amr.solidAt = [&cd](Real x, Real y) { return cd.solidAt(x, y); };
-                rc = runCase(amr, cd, cfg);
+                rc = runCase(amr, cd, cfg, dyn);
             }
         } else if (backend == "hybrid") {
             MetalContext ctx;
@@ -641,7 +688,7 @@ int main(int argc, char** argv) {
                 wireInject(amr);
                 if (moving) amr.bodiesAt = bodiesAt;
                 else amr.momentFn = momentFn;
-                rc = runCase(amr, cd, cfg);
+                rc = runCase(amr, cd, cfg, dyn);
             } else if (twoLevel) {
                 AmrGpu amr(ctx, cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, acfg);
                 wireGpu(amr);
