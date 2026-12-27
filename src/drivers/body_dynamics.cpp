@@ -14,7 +14,13 @@
 //      by what it blows: fluid + body keep the total momentum and the total
 //      mass (the coupling is explicit, 1st order in time: the momentum gate
 //      is a fraction of the momentum the body gained, and it must fall with
-//      the time step).
+//      the time step);
+//   5. a symmetric body that blows feels no lateral force wherever it sits
+//      in the cells: box shifted by a fraction of a cell in x and y, static
+//      and moving paths. The mass still enters at rho vn L (an outlet ON a
+//      grid line whose side walls are not: the end of the piece used to be
+//      blown twice), and the lateral force, a 1st-order error of the cells
+//      at the lips of the outlet, falls with the cell size.
 //
 // Usage: ./body_dynamics
 #include "amr/AmrML.hpp"
@@ -35,6 +41,7 @@ using cutcell::Polygon;
 namespace {
 
 constexpr int N = 32, BC = 4;
+constexpr double JET = 0.06; // gate 5: the jet has not reached the boundary
 constexpr double VN = 3.5, RHOE = 1.2, PE = 1.5; // injected state
 
 InjEdge edgeOf(const Polygon& P, std::size_t k) {
@@ -268,6 +275,64 @@ Free freeBody(const Polygon& box, int levels, int refine, bool yOnly) {
     return r;
 }
 
+// ---- gate 5 ---------------------------------------------------------------
+struct Offset { double fx = 0, mass = 0; };
+// box shifted by (ox, oy) cells; lateral force / thrust averaged over the
+// second half of the run, relative gap of the mass rate
+Offset offset(int n, double ox, double oy, bool moving) {
+    const double h = 1.0 / n;
+    Polygon box = {{0.375, 0.375}, {0.625, 0.375}, {0.625, 0.625},
+                   {0.375, 0.625}};
+    for (auto& v : box) { v[0] += ox * h; v[1] += oy * h; }
+    const InjEdge e = edgeOf(box, 0);
+    const Prim inj{Real(RHOE), Real(VN * e.nx), Real(VN * e.ny), Real(PE)};
+    AmrML amr(n, n, 0, 0, 1, 1, config(1));
+    wire(amr);
+    if (moving)
+        amr.bodiesAt = [&](double) { return std::vector<Polygon>{box}; };
+    else
+        amr.momentFn = [&](double x0, double x1, double y0, double y1) {
+            return cutcell::polygonMoments(box, x0, x1, y0, y1);
+        };
+    amr.injectEdges = {e};
+    amr.injectState = inj;
+    amr.init([](Real, Real) { return toCons({1, 0, 0, 1}); });
+    const double m0 = amr.totalMass();
+    double t = 0, fx = 0, fy = 0;
+    const Real dt = stepDt(amr, 1);
+    while (t < JET) {
+        amr.step(dt, t);
+        t += double(dt);
+        if (t > 0.5 * JET) {
+            const auto L = bodyLoads(amr, {box}, {BodyMotion{}}, {e}, inj);
+            fx += L[0].fx;
+            fy += L[0].fy;
+        }
+    }
+    return {fx / fy, (amr.totalMass() - m0) / t / (RHOE * VN * 0.25) - 1};
+}
+bool offsets() {
+    double f32 = 0, m32 = 0, f64 = 0, m64 = 0;
+    for (double oy : {0.0, 1e-3, 0.3})
+        for (double ox : {1e-5, 0.1, 0.3, 0.9})
+            for (bool moving : {false, true}) {
+                if (!moving && oy != 0) continue; // same geometry
+                const Offset r = offset(32, ox, oy, moving);
+                f32 = std::max(f32, std::fabs(r.fx));
+                m32 = std::max(m32, std::fabs(r.mass));
+            }
+    for (double oy : {0.0, 1e-3, 0.3}) {
+        const Offset r = offset(64, 1e-5, oy, oy != 0);
+        f64 = std::max(f64, std::fabs(r.fx));
+        m64 = std::max(m64, std::fabs(r.mass));
+    }
+    std::printf("gate 5 — box that blows, shifted in its cells (x: 1e-5 to "
+                "0.9, y: 0 to 0.3, static and moving paths): lateral force "
+                "up to %.2e of the thrust on 32 cells, %.2e on 64 | mass "
+                "rate off by %.1e, %.1e\n", f32, f64, m32, m64);
+    return f32 < 4e-3 && f64 < 0.6 * f32 && m32 < 1e-5 && m64 < 1e-5;
+}
+
 } // namespace
 
 int main() {
@@ -304,6 +369,7 @@ int main() {
             ok = ok && a.eP < 1e-2 && a.eM < 1e-5 && b.eP < 0.7 * a.eP &&
                  a.v > 0.3;
         }
+    ok = offsets() && ok;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
