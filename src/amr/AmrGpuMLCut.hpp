@@ -92,8 +92,8 @@ public:
     // hydrostatic wall: they branch on the state, a probe cannot tell).
     bool ghostsCopyOrData = false;
 
-    // Moving cut cells (prescribed rigid translation): the body polygons at
-    // time t, same order and vertex for vertex. Replaces momentFn; GPU mirror
+    // Moving cut cells (rigid motion: translation and rotation): the body
+    // polygons at time t, same order and vertex for vertex. Replaces momentFn; GPU mirror
     // of AmrML::bodiesAt (1st order, or 2nd order with cfg.cutCellO2; Euler).
     std::function<std::vector<cutcell::Polygon>(double)> bodiesAt;
 
@@ -442,18 +442,8 @@ private:
         const std::vector<int>* act = l ? &active : nullptr;
 
         const double t1 = t + double(dt);
-        std::vector<cutcell::Body> bodies;
-        {
-            std::vector<cutcell::Polygon> p0 = bodiesAt(t), p1 = bodiesAt(t1);
-            assert(p0.size() == p1.size());
-            bodies.resize(p0.size());
-            for (std::size_t k = 0; k < p0.size(); ++k) {
-                bodies[k].dx = p1[k][0][0] - p0[k][0][0];
-                bodies[k].dy = p1[k][0][1] - p0[k][0][1];
-                bodies[k].poly = std::move(p0[k]);
-                bodies[k].end = std::move(p1[k]);
-            }
-        }
+        const std::vector<cutcell::Body> bodies =
+            cutcell::stepBodies(bodiesAt, t, double(dt));
         const auto interior = [&](const GridRef& g, int i, int j) {
             return i >= NG && i < NG + g.nx && j >= NG && j < NG + g.ny;
         };
@@ -464,7 +454,7 @@ private:
         // arrives or the hierarchy changes: nothing to rebuild.
         double bx0 = 1e300, bx1 = -1e300, by0 = 1e300, by1 = -1e300;
         for (const cutcell::Body& b : bodies) {
-            if (b.dx == 0 && b.dy == 0) continue;
+            if (b.dx == 0 && b.dy == 0 && b.rot == 0) continue;
             for (const auto* poly : {&b.poly, &b.end})
                 for (const auto& v : *poly) {
                     bx0 = std::min(bx0, v[0]); bx1 = std::max(bx1, v[0]);
@@ -490,7 +480,7 @@ private:
         // injecting pieces: edges of the bodies, where they are at t. A unit
         // one of them reaches is never skipped (a body at rest still blows).
         std::vector<cutcell::InjEdge> injE;
-        std::vector<std::array<double, 2>> injD;
+        std::vector<cutcell::InjDisp> injD;
         cutcell::movingInjEdges(injectEdges, bodies, injE, injD);
         const auto blows = [&](const GridRef& g) {
             const double m = NG * double(g.dx);
@@ -499,10 +489,11 @@ private:
             const double y1 = double(g.y0) + g.ny * double(g.dy) + m;
             for (std::size_t k = 0; k < injE.size(); ++k) {
                 const cutcell::InjEdge& e = injE[k];
-                const double ax = std::min(e.x0, e.x1) + std::min(0.0, injD[k][0]);
-                const double bx = std::max(e.x0, e.x1) + std::max(0.0, injD[k][0]);
-                const double ay = std::min(e.y0, e.y1) + std::min(0.0, injD[k][1]);
-                const double by = std::max(e.y0, e.y1) + std::max(0.0, injD[k][1]);
+                const auto& d = injD[k]; // both ends (they differ: rotation)
+                const double ax = std::min(e.x0, e.x1) + std::min({0.0, d[0], d[2]});
+                const double bx = std::max(e.x0, e.x1) + std::max({0.0, d[0], d[2]});
+                const double ay = std::min(e.y0, e.y1) + std::min({0.0, d[1], d[3]});
+                const double by = std::max(e.y0, e.y1) + std::max({0.0, d[1], d[3]});
                 if (bx >= x0 && ax <= x1 && by >= y0 && ay <= y1) return true;
             }
             return false;

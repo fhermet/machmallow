@@ -95,8 +95,8 @@ public:
     std::vector<cutcell::InjEdge> injectEdges;
     Prim injectState{};
 
-    // Moving cut cells (prescribed rigid translation): the body polygons at
-    // time t, always in the same order and vertex for vertex (a static body
+    // Moving cut cells (rigid motion: translation and rotation): the body
+    // polygons at time t, always in the same order and vertex for vertex (a static body
     // just returns the same polygon). With cfg.cutCell this replaces momentFn:
     // every level rebuilds its geometry over each of its own (sub)steps and
     // advances with the moving scheme of solver/CutCellMoving.hpp, 1st order
@@ -691,21 +691,11 @@ private:
         // bodies over the step; the end polygon is the one every level gets
         // for this time, so their geometries agree when they meet again
         const double t1 = t + double(dt);
-        std::vector<cutcell::Body> bodies;
-        {
-            std::vector<cutcell::Polygon> p0 = bodiesAt(t), p1 = bodiesAt(t1);
-            assert(p0.size() == p1.size());
-            bodies.resize(p0.size());
-            for (std::size_t k = 0; k < p0.size(); ++k) {
-                bodies[k].dx = p1[k][0][0] - p0[k][0][0];
-                bodies[k].dy = p1[k][0][1] - p0[k][0][1];
-                bodies[k].poly = std::move(p0[k]);
-                bodies[k].end = std::move(p1[k]);
-            }
-        }
+        const std::vector<cutcell::Body> bodies =
+            cutcell::stepBodies(bodiesAt, t, double(dt));
         // injecting pieces: edges of the bodies, where they are at t
         std::vector<cutcell::InjEdge> injE;
-        std::vector<std::array<double, 2>> injD;
+        std::vector<cutcell::InjDisp> injD;
         cutcell::movingInjEdges(injectEdges, bodies, injE, injD);
         for (Unit& u : us) {
             u.s->M = cutcell::buildMoving(*u.g, bodies, double(dt), lattice_(),

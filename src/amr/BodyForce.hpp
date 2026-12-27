@@ -13,6 +13,14 @@
 // n pointing out of the body. That is the thrust of a rocket: with the mass
 // of the body decreasing by what it blows, fluid + body conserve the total
 // momentum (gate body_dynamics).
+// The torque about the centre of the body (BodyMotion) is the moment of the
+// same fluxes, each taken at its wall: the EB centroid of a cut cell, the
+// middle of the closed side of a full one (2nd order in the cell size). The
+// frame is the one of the wall where it is (v + omega x r), so the mass
+// blown at r leaves with the velocity omega x r on top of the one of the
+// centre, and the angular momentum r x (omega x r) per unit mass: `jx, jy`
+// and `jz` are those rates, and for a body of mass M, inertia I:
+//   M v' = F - j ,   (I omega)' = tz - jz      (gate body_rotation).
 // The wall state is the cell average (no reconstruction to the EB centroid):
 // 1st order at the wall.
 //
@@ -32,6 +40,18 @@ namespace mm {
 struct BodyLoad {
     double fx = 0, fy = 0; // force of the fluid on the body
     double mdot = 0;       // mass rate blown through its injecting pieces
+    double tz = 0;         // torque about the centre of the body
+    // what the blown mass takes away per unit time because the body turns:
+    double jx = 0, jy = 0; // momentum, relative to the centre of the body
+    double jz = 0;         // angular momentum about that centre
+    // first moment of the blown mass rate about the centre: the rate at
+    // which the centre of mass of what is left would shift (x M). The
+    // dynamics keep that centre fixed in the body (BodyDynamics).
+    double sx = 0, sy = 0;
+};
+// Rigid motion of a body: velocity of its centre (cx, cy), angular velocity.
+struct BodyMotion {
+    double vx = 0, vy = 0, omega = 0, cx = 0, cy = 0;
 };
 
 namespace bodydetail {
@@ -58,7 +78,7 @@ template <class Covered>
 inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
                     const cutcell::Geometry& geo, Covered&& covered,
                     const std::vector<cutcell::Polygon>& bodies,
-                    const std::vector<std::array<double, 2>>& vel,
+                    const std::vector<BodyMotion>& vel,
                     const std::vector<cutcell::InjEdge>& edges,
                     const Prim& inj, const cutcell::Lattice& lat) {
     const Real tiny = Real(1e-9);
@@ -80,11 +100,13 @@ inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
             cells = cutcell::buildInjection(tmp, edges, geo, lat);
         }
     }
-    std::vector<std::array<Real, 2>> a; // per cell, only if something blows
+    // per cell, only if something blows: injecting vector, rotation of the
+    // injected velocity
+    std::vector<std::array<Real, 4>> a;
     if (!cells.empty()) {
-        a.assign(geo.cell.size(), {Real(0), Real(0)});
+        a.assign(geo.cell.size(), {Real(0), Real(0), Real(1), Real(0)});
         for (const cutcell::InjCell& c : cells)
-            a[std::size_t(c.j) * geo.totx + c.i] = {c.ax, c.ay};
+            a[std::size_t(c.j) * geo.totx + c.i] = {c.ax, c.ay, c.cr, c.sr};
     }
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i) {
@@ -114,7 +136,14 @@ inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
                 const double d = dist2(bodies[b], px, py);
                 if (d < best) { best = d; k = b; }
             }
-            const Real wx = Real(vel[k][0]), wy = Real(vel[k][1]);
+            // where the wall is: EB centroid of a cut cell, else the middle
+            // of the closed side; velocity of the body there
+            const bool cut = m.eb.area > tiny * g.dx;
+            const BodyMotion& bm = vel[k];
+            const double rx = (cut ? double(m.eb.cx) : px) - bm.cx;
+            const double ry = (cut ? double(m.eb.cy) : py) - bm.cy;
+            const Real wx = Real(bm.vx - bm.omega * ry);
+            const Real wy = Real(bm.vy + bm.omega * rx);
             const Prim w = toPrim(g.at(i, j));
             double fx = 0, fy = 0, md = 0;
             if (!a.empty()) { // minus the injecting part
@@ -124,7 +153,9 @@ inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
                     sx -= ac[0];
                     sy -= ac[1];
                     const Prim rel{w.rho, w.u - wx, w.v - wy, w.p};
-                    const Cons f = hllcFluxN(rel, inj, -ac[0] / L, -ac[1] / L);
+                    const Prim ij{inj.rho, ac[2] * inj.u - ac[3] * inj.v,
+                                  ac[3] * inj.u + ac[2] * inj.v, inj.p};
+                    const Cons f = hllcFluxN(rel, ij, -ac[0] / L, -ac[1] / L);
                     fx += double(L) * double(f.mx);
                     fy += double(L) * double(f.my);
                     md -= double(L) * double(f.rho);
@@ -140,18 +171,25 @@ inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
             out[k].fx += fx;
             out[k].fy += fy;
             out[k].mdot += md;
+            out[k].tz += rx * fy - ry * fx;
+            out[k].jx -= md * bm.omega * ry;
+            out[k].jy += md * bm.omega * rx;
+            out[k].jz += md * bm.omega * (rx * rx + ry * ry);
+            out[k].sx += md * rx;
+            out[k].sy += md * ry;
         }
 }
 
 } // namespace bodydetail
 
 // Loads on `bodies` (their outlines NOW, in the order of AMR::bodiesAt),
-// moving at `vel`; `edges`: the injecting pieces where they are NOW, blowing
-// `inj` (given in the frame of their body).
+// moving at `vel`; `edges`: the injecting pieces where they are NOW
+// (cutcell::movingInjEdges), blowing `inj` (given in the frame of their
+// body, for the outline the pieces were defined on).
 template <class AMR>
 std::vector<BodyLoad> bodyLoads(
     const AMR& amr, const std::vector<cutcell::Polygon>& bodies,
-    const std::vector<std::array<double, 2>>& vel,
+    const std::vector<BodyMotion>& vel,
     const std::vector<cutcell::InjEdge>& edges, const Prim& inj) {
     std::vector<BodyLoad> out(bodies.size());
     if (bodies.empty()) return out;

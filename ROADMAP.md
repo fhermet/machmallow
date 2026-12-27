@@ -1187,6 +1187,56 @@ normal velocity, slip). First brick laid:
   With an imposed lateral speed of 1e-6 and more the CPU and the GPU agree
   again. The gates free the box along y only and the oblique body in x and
   y. Not done: rotation, wall state at 2nd order in the force, restart.
+- **Rotating bodies, prescribed or free** ✅ (`feature/body-rotation`; gates
+  `body_rotation` CI CPU, `body_rotation_gpu` CI GPU, `casedef_test` gate
+  10; case `cases/rocket_tilt.ini`). `[solid] spin.N = omega` turns region N
+  about `center.N` (default: centroid), with `ramp.N`; `inertia.N = I` frees
+  the rotation, with or without `mass.N` (a vane: free to turn about a fixed
+  centre). The classes and the kernels are unchanged: they already got the
+  end-of-step outline vertex for vertex and one wall velocity per cell.
+  - Geometry (`cutcell::stepBodies`, `buildMoving`): a body whose outline
+    turns over the step also gives its poses at 15 intermediate times. The
+    averaged apertures are taken over 8 sub-intervals; in each the body is
+    frozen in its middle orientation and translates by the local
+    displacement, which the exact formula of the translation averages. The
+    error is in (angle of the step) / 64 where a corner goes by, and the
+    translation is recovered when the angle tends to 0. The wall velocity of
+    a cell is the rigid one at its centre, its normal part then set so that
+    the wall sweeps the volume the cell loses (the discrete GCL, which the
+    exact averages gave for free): correction 5e-4 on average for a normal
+    speed of 0.09, 5e-3 at most.
+  - Injection: the pieces follow the chords of their ends with the normal of
+    mid-step and their true length (the mass rate stays rho vn L), and the
+    injected velocity turns with the body (`InjEdge/InjCell::cr, sr`).
+  - Loads (`BodyForce.hpp`): torque about the centre, wall velocity v +
+    omega x r where the wall is. The mass blown at r leaves with omega x r:
+    `jx, jy, jz` are the momentum and angular momentum it takes away (M v' =
+    F - j, (I omega)' = tz - jz; without j the momentum budget of a spinning
+    body that blows was off by 3 %, independent of the time step). The
+    inertia follows the mass (constant radius of gyration); the centre of
+    mass stays fixed in the body.
+  Measured: bar spinning about an off-centre pivot, 1 to 3 levels: mass
+  drift 1.3e-7; rotation about a pivot 1e6 away against the translation at
+  constant speed: gap 5e-7 (1 level), 1.8e-6 (3 levels) — with a smooth
+  start 6e-5, because the rotating path follows the law inside the step
+  while the translating one moves uniformly over it; spinning bar that
+  blows: mass rate to 6e-7; torque on a closed body at rest 2.3e-4 -> 1.8e-5
+  (32 -> 64 cells), lever x thrust to 5e-8; free body blowing off its centre
+  of mass (64 cells, 2 and 3 levels): momentum closed to 8e-4 / 1.6e-3
+  (halved with the time step), angular momentum to 2.7e-3 / 1.7e-3 (4.5e-3
+  on 32 cells: it is the truncation error of the scheme, which does not
+  conserve the angular momentum taken at the cell centres; it does not move
+  with the time step), mass to 7e-7. Hybrid path, 3 subcycled levels:
+  CPU/GPU state 5e-7 over 4 steps, 2e-6 over the run, trajectories 9e-8.
+  `rocket_tilt.ini` (centre of mass 0.03 off the axis): torque -0.077 at
+  lift-off for 0.03 x thrust = -0.079; the spin then settles near -0.035
+  rad per unit time, where the pressure the turning walls raise on the gas
+  (rho c omega r) balances the torque of the thrust; tilt 5 degrees and
+  sideways drift 0.065 at t = 3. 9404 steps in 439 s, against 236 s for
+  `rocket_free.ini`: the geometry of a rotating step costs about as much as
+  the rest of the step (16 poses, 8 clips per face).
+  Not done: several free bodies in contact, restart, a cheaper geometry for
+  the rotating steps.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 

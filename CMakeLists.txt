@@ -121,6 +121,8 @@ add_executable(cutcell_inject_moving src/drivers/cutcell_inject_moving.cpp)
 target_include_directories(cutcell_inject_moving PRIVATE src)
 add_executable(body_dynamics src/drivers/body_dynamics.cpp)
 target_include_directories(body_dynamics PRIVATE src)
+add_executable(body_rotation src/drivers/body_rotation.cpp)
+target_include_directories(body_rotation PRIVATE src)
 
 add_executable(cutcell_amr_ml src/drivers/cutcell_amr_ml.cpp)
 target_include_directories(cutcell_amr_ml PRIVATE src)
@@ -180,6 +182,8 @@ add_executable(cutcell_inject_moving_gpu src/drivers/cutcell_inject_moving_gpu.c
 target_link_libraries(cutcell_inject_moving_gpu PRIVATE mm_metal)
 add_executable(body_dynamics_gpu src/drivers/body_dynamics_gpu.cpp)
 target_link_libraries(body_dynamics_gpu PRIVATE mm_metal)
+add_executable(body_rotation_gpu src/drivers/body_rotation_gpu.cpp)
+target_link_libraries(body_rotation_gpu PRIVATE mm_metal)
 target_include_directories(cutcell_inject_moving_gpu PRIVATE src)
 
 add_executable(cutcell_gpu_ml src/drivers/cutcell_gpu_ml.cpp)

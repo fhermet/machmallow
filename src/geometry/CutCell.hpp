@@ -596,10 +596,14 @@ struct InjEdge {
     // polygon `body` of the list the solver gets at each time, and follows
     // it; (x0, y0)-(x1, y1) is then its position at t = 0.
     int body = -1, vert = 0;
+    // Rotation (cos, sin) of the body from the outline the injected state
+    // refers to: the velocity of that state turns with the body.
+    double cr = 1, sr = 0;
 };
 struct InjCell {
     int i = 0, j = 0;      // cell, ghost-inclusive indices
     Real ax = 0, ay = 0;   // injecting vector of the cell
+    Real cr = 1, sr = 0;   // rotation of the injected velocity (InjEdge)
 };
 
 // Cells of grid `g` (interior) the pieces go through, on the same face lattice
@@ -617,7 +621,8 @@ template <class Accept>
 inline void accumulate(const Grid& g, const std::vector<InjEdge>& edges,
                        const Lattice& base, double sx, double sy, double weight,
                        int totx, Accept&& accept, std::vector<double>& ax,
-                       std::vector<double>& ay, std::vector<std::size_t>& hit) {
+                       std::vector<double>& ay, std::vector<std::size_t>& hit,
+                       std::vector<std::array<Real, 2>>* rot = nullptr) {
     const double rx = std::round(base.dx / double(g.dx));
     const double ry = std::round(base.dy / double(g.dy));
     const double dxl = base.dx / rx, dyl = base.dy / ry;
@@ -662,18 +667,27 @@ inline void accumulate(const Grid& g, const std::vector<InjEdge>& edges,
                 if (ax[id] == 0 && ay[id] == 0) hit.push_back(id);
                 ax[id] += weight * l * e.nx;
                 ay[id] += weight * l * e.ny;
+                if (rot && (e.sr != 0 || e.cr != 1)) {
+                    if (rot->empty())
+                        rot->assign(ax.size(), {Real(1), Real(0)});
+                    (*rot)[id] = {Real(e.cr), Real(e.sr)};
+                }
             }
     }
 }
 inline std::vector<InjCell> collect(int totx, const std::vector<double>& ax,
                                     const std::vector<double>& ay,
-                                    std::vector<std::size_t>& hit) {
+                                    std::vector<std::size_t>& hit,
+                                    const std::vector<std::array<Real, 2>>&
+                                        rot = {}) {
     std::vector<InjCell> out;
     std::sort(hit.begin(), hit.end());
-    for (std::size_t id : hit)
-        out.push_back(InjCell{int(id % std::size_t(totx)),
-                              int(id / std::size_t(totx)), Real(ax[id]),
-                              Real(ay[id])});
+    for (std::size_t id : hit) {
+        InjCell c{int(id % std::size_t(totx)), int(id / std::size_t(totx)),
+                  Real(ax[id]), Real(ay[id])};
+        if (!rot.empty()) { c.cr = rot[id][0]; c.sr = rot[id][1]; }
+        out.push_back(c);
+    }
     return out;
 }
 } // namespace injdetail
@@ -685,6 +699,7 @@ inline std::vector<InjCell> buildInjection(const Grid& g,
     if (edges.empty()) return {};
     std::vector<double> ax(geo.cell.size(), 0.0), ay(geo.cell.size(), 0.0);
     std::vector<std::size_t> hit;
+    std::vector<std::array<Real, 2>> rot;
     injdetail::accumulate(
         g, edges, base, 0, 0, 1, geo.totx,
         [&](std::size_t id) {
@@ -692,11 +707,11 @@ inline std::vector<InjCell> buildInjection(const Grid& g,
             const CellMoments& m = geo.cell[id];
             return m.vol > Real(1e-9) && m.eb.area > Real(1e-9);
         },
-        ax, ay, hit);
-    return injdetail::collect(geo.totx, ax, ay, hit);
+        ax, ay, hit, &rot);
+    return injdetail::collect(geo.totx, ax, ay, hit, rot);
 }
 
-// ---- moving bodies (prescribed rigid translation) ------------------------
+// ---- moving bodies (rigid motion: translation, and rotation) -------------
 //
 // Over a step [t, t+dt] a body translates by d = w*dt. The finite-volume
 // balance of a cell is written on its fluid SPACE-TIME region, which needs:
@@ -768,7 +783,72 @@ struct Body {
     // the same time by different step sequences), pass the SAME polygon to
     // all of them instead of letting each one translate its own.
     Polygon end = {};
+    // A body that also ROTATES over the step (stepBodies): the angle it
+    // turns by, (dx, dy) being the displacement of its vertex 0, and its
+    // poses at the fractions j / (2 kRotSub) of the step, j = 1 .. 2 kRotSub
+    // - 1 (even j: ends of the kRotSub sub-intervals; odd j: their middles).
+    double rot = 0;
+    std::vector<Polygon> sub = {};
 };
+constexpr int kRotSub = 8;
+
+// Rigid map between two poses of the same polygon: X_B = b + R (X_A - a).
+struct Rigid {
+    double c = 1, s = 0, ax = 0, ay = 0, bx = 0, by = 0;
+    std::array<double, 2> operator()(double x, double y) const {
+        const double rx = x - ax, ry = y - ay;
+        return {bx + c * rx - s * ry, by + s * rx + c * ry};
+    }
+};
+inline Rigid rigidMap(const Polygon& A, const Polygon& B) {
+    Rigid r;
+    if (A.empty() || A.size() != B.size()) return r;
+    std::size_t far = 0;
+    double best = 0;
+    for (std::size_t i = 1; i < A.size(); ++i) {
+        const double d = std::hypot(A[i][0] - A[0][0], A[i][1] - A[0][1]);
+        if (d > best) { best = d; far = i; }
+    }
+    r.ax = A[0][0]; r.ay = A[0][1];
+    r.bx = B[0][0]; r.by = B[0][1];
+    if (far == 0) return r;
+    const double ex = A[far][0] - A[0][0], ey = A[far][1] - A[0][1];
+    const double fx = B[far][0] - B[0][0], fy = B[far][1] - B[0][1];
+    const double c = ex * fx + ey * fy, s = ex * fy - ey * fx;
+    const double n = std::hypot(c, s);
+    if (n > 0) { r.c = c / n; r.s = s / n; }
+    return r;
+}
+
+// Bodies over the step [t, t + dt], from their outlines as a function of time
+// (`bodiesAt(t)`: one polygon per body, vertex for vertex at every time). A
+// body whose outline turns (by more than 1e-11 rad: below, a translation to
+// rounding) also gets its intermediate poses.
+template <class BodiesAt>
+inline std::vector<Body> stepBodies(BodiesAt&& bodiesAt, double t, double dt) {
+    std::vector<Polygon> p0 = bodiesAt(t), p1 = bodiesAt(t + dt);
+    if (p0.size() != p1.size())
+        throw std::runtime_error("moving bodies: their number changed");
+    std::vector<Body> bodies(p0.size());
+    bool turns = false;
+    for (std::size_t k = 0; k < p0.size(); ++k) {
+        Body& b = bodies[k];
+        b.dx = p1[k][0][0] - p0[k][0][0];
+        b.dy = p1[k][0][1] - p0[k][0][1];
+        const Rigid r = rigidMap(p0[k], p1[k]);
+        const double a = std::atan2(r.s, r.c);
+        if (std::fabs(a) > 1e-11) { b.rot = a; turns = true; }
+        b.poly = std::move(p0[k]);
+        b.end = std::move(p1[k]);
+    }
+    if (turns)
+        for (int j = 1; j < 2 * kRotSub; ++j) {
+            std::vector<Polygon> pj = bodiesAt(t + dt * j / (2.0 * kRotSub));
+            for (std::size_t k = 0; k < bodies.size(); ++k)
+                if (bodies[k].rot != 0) bodies[k].sub.push_back(std::move(pj[k]));
+        }
+    return bodies;
+}
 
 // Time-averaged fluid fraction of the face on the line coord[axis] = c,
 // spanning the other coordinate over [t0,t1], while `b` translates.
@@ -800,6 +880,58 @@ inline double edgeFluidPolygonAvg(const Body& b, const Polygon& polyHalf,
     return std::clamp(1.0 - cov, 0.0, 1.0);
 }
 
+// The same for a body that ROTATES (Body::sub). Over each of the kRotSub
+// sub-intervals the body is frozen in its orientation of the middle and
+// translates by the displacement, over the sub-interval, of the point of the
+// body that sits at the centre of the face: the EXACT average of that motion
+// (above). What is left out — the rotation about the face centre within a
+// sub-interval — is antisymmetric about its middle: the error is in rot /
+// kRotSub^2 where a corner goes by, and the translation is recovered
+// exactly when rot -> 0.
+struct RigidStep { std::vector<Rigid> toStart, toEnd; }; // per sub-interval
+inline RigidStep rigidStep(const Body& b) {
+    RigidStep R;
+    for (int k = 0; k < kRotSub; ++k) {
+        const Polygon& mid = b.sub[std::size_t(2 * k)];
+        const Polygon& n0 = k == 0 ? b.poly : b.sub[std::size_t(2 * k - 1)];
+        const Polygon& n1 =
+            k == kRotSub - 1 ? b.end : b.sub[std::size_t(2 * k + 1)];
+        R.toStart.push_back(rigidMap(mid, n0));
+        R.toEnd.push_back(rigidMap(mid, n1));
+    }
+    return R;
+}
+inline double edgeFluidRigidAvg(const Body& b, const RigidStep& R, int axis,
+                                double c, double t0, double t1) {
+    const auto pt = [&](double n, double t) {
+        return axis == 0 ? std::array<double, 2>{n, t}
+                         : std::array<double, 2>{t, n};
+    };
+    const auto f = pt(c, 0.5 * (t0 + t1));
+    const std::size_t ax = std::size_t(axis);
+    double cov = 0;
+    for (int k = 0; k < kRotSub; ++k) {
+        const Polygon& P = b.sub[std::size_t(2 * k)];
+        const auto s = R.toStart[std::size_t(k)](f[0], f[1]);
+        const auto e = R.toEnd[std::size_t(k)](f[0], f[1]);
+        const double mx = f[0] - s[0], my = f[1] - s[1]; // start -> middle
+        const double px = e[0] - f[0], py = e[1] - f[1]; // middle -> end
+        const double dn = (ax == 0 ? mx + px : my + py);
+        if (std::fabs(dn) < 1e-4 * (t1 - t0)) { // the face slides on itself
+            cov += 1.0 - edgeFluidPolygon(P, axis, c, t0, t1);
+            continue;
+        }
+        std::array<std::array<double, 2>, 4> q;
+        q[0] = pt(c, t0); q[0][0] += mx; q[0][1] += my;
+        q[1] = pt(c, t1); q[1][0] += mx; q[1][1] += my;
+        q[2] = pt(c, t1); q[2][0] -= px; q[2][1] -= py;
+        q[3] = pt(c, t0); q[3][0] -= px; q[3][1] -= py;
+        cov += std::clamp(polygonQuadArea(P, q) / (std::fabs(dn) * (t1 - t0)),
+                          0.0, 1.0);
+    }
+    return std::clamp(1.0 - cov / kRotSub, 0.0, 1.0);
+}
+
 // Geometry of one step for a set of bodies.
 struct MovingGeometry {
     Geometry g0, g1;   // cut-cell moments at t^n and t^{n+1}
@@ -813,26 +945,45 @@ struct MovingGeometry {
 // linear in it), over the cells alive during the step. Their sum is
 // (length) * n whatever the motion, so the injected mass does not depend on
 // where the pieces sit in the cells.
-// `disp[k]`: displacement of piece k over the step.
+// `disp[k]`: displacement over the step of the two ends of piece k. They
+// differ when the body rotates: the piece is then followed along the chords
+// of its ends, with the normal `edges[k]` carries (the one of mid-step:
+// movingInjEdges) and its true length, so the sum stays (length) * n.
+using InjDisp = std::array<double, 4>;
 inline std::vector<InjCell> buildInjectionMoving(
     const Grid& g, const std::vector<InjEdge>& edges,
-    const std::vector<std::array<double, 2>>& disp, const MovingGeometry& M,
+    const std::vector<InjDisp>& disp, const MovingGeometry& M,
     const Lattice& base) {
     if (edges.empty()) return {};
     std::vector<double> ax(M.g0.cell.size(), 0.0), ay(M.g0.cell.size(), 0.0);
     std::vector<std::size_t> hit;
+    std::vector<std::array<Real, 2>> rot;
     const std::size_t tx = std::size_t(M.g0.totx);
     const auto live = [&](std::size_t id) {
         return M.g0.cell[id].vol > Real(1e-9) || M.g1.cell[id].vol > Real(1e-9);
     };
     for (std::size_t e = 0; e < edges.size(); ++e) {
         const double dx = disp[e][0], dy = disp[e][1];
-        const int ns = (dx == 0 && dy == 0) ? 1 : 16;
-        const std::vector<InjEdge> one{edges[e]};
+        const bool turns = disp[e][2] != dx || disp[e][3] != dy;
+        const int ns = (dx == 0 && dy == 0 && !turns) ? 1 : 16;
+        std::vector<InjEdge> one{edges[e]};
+        const double len = std::hypot(edges[e].x1 - edges[e].x0,
+                                      edges[e].y1 - edges[e].y0);
         for (int k = 0; k < ns; ++k) {
             const double s = (k + 0.5) / ns;
+            double weight = 1.0 / ns;
+            if (turns) { // both ends on their chords, true length
+                InjEdge& m = one[0];
+                m.x0 = edges[e].x0 + s * dx;
+                m.y0 = edges[e].y0 + s * dy;
+                m.x1 = edges[e].x1 + s * disp[e][2];
+                m.y1 = edges[e].y1 + s * disp[e][3];
+                const double l = std::hypot(m.x1 - m.x0, m.y1 - m.y0);
+                if (l > 0) weight *= len / l;
+            }
             injdetail::accumulate(
-                g, one, base, s * dx, s * dy, 1.0 / ns, M.g0.totx,
+                g, one, base, turns ? 0.0 : s * dx, turns ? 0.0 : s * dy,
+                weight, M.g0.totx,
                 [&](std::size_t id) {
                     // alive, and its averaged wall (closure of the averaged
                     // apertures, as moving::rate) faces the way of the piece:
@@ -853,19 +1004,21 @@ inline std::vector<InjCell> buildInjectionMoving(
                     return sx * edges[e].nx + sy * edges[e].ny >
                            1e-7 * double(g.dx);
                 },
-                ax, ay, hit);
+                ax, ay, hit, &rot);
         }
     }
-    return injdetail::collect(M.g0.totx, ax, ay, hit);
+    return injdetail::collect(M.g0.totx, ax, ay, hit, rot);
 }
 
 // Injecting pieces of moving bodies at the start of a step: each piece of
 // `edges` (InjEdge::body / vert) placed on its body, with the displacement of
-// that body over the step.
+// its two ends over the step. A body that has turned from the outline
+// `edges` were given on: the piece gets its normal and the rotation of the
+// injected velocity (InjEdge::cr, sr), those of mid-step.
 inline void movingInjEdges(const std::vector<InjEdge>& edges,
                            const std::vector<Body>& bodies,
                            std::vector<InjEdge>& out,
-                           std::vector<std::array<double, 2>>& disp) {
+                           std::vector<InjDisp>& disp) {
     out.clear();
     disp.clear();
     for (const InjEdge& e : edges) {
@@ -877,8 +1030,26 @@ inline void movingInjEdges(const std::vector<InjEdge>& edges,
         const auto& c = b.poly[std::size_t(e.vert + 1) % b.poly.size()];
         InjEdge m = e;
         m.x0 = a[0]; m.y0 = a[1]; m.x1 = c[0]; m.y1 = c[1];
+        InjDisp d{b.dx, b.dy, b.dx, b.dy};
+        if (b.end.size() == b.poly.size() && b.rot != 0) {
+            const auto& a1 = b.end[std::size_t(e.vert) % b.poly.size()];
+            const auto& c1 = b.end[std::size_t(e.vert + 1) % b.poly.size()];
+            d = {a1[0] - a[0], a1[1] - a[1], c1[0] - c[0], c1[1] - c[1]};
+        }
+        // orientation at mid-step against the outline of `e`
+        const double rx = e.x1 - e.x0, ry = e.y1 - e.y0;
+        const double mx = c[0] - a[0] + 0.5 * (d[2] - d[0]);
+        const double my = c[1] - a[1] + 0.5 * (d[3] - d[1]);
+        const double cr = rx * mx + ry * my, sr = rx * my - ry * mx;
+        const double n = std::hypot(cr, sr);
+        if (n > 0 && (std::fabs(sr) > 1e-12 * n || cr < 0)) {
+            m.cr = cr / n;
+            m.sr = sr / n;
+            m.nx = m.cr * e.nx - m.sr * e.ny;
+            m.ny = m.sr * e.nx + m.cr * e.ny;
+        }
         out.push_back(m);
-        disp.push_back({b.dx, b.dy});
+        disp.push_back(d);
     }
 }
 
@@ -1037,27 +1208,65 @@ inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies
     // no boundary during the step, so it keeps its t^n moments throughout.
     std::vector<PolyBox> box0(nb), box1(nb), swept;
     std::vector<char> moves(nb, 0);
+    // rotating bodies (Body::rot): their maps over the sub-intervals, the
+    // maps from the middle of the step to its ends (wall velocity), and the
+    // largest speed of their vertices
+    std::vector<RigidStep> rstep(nb);
+    std::vector<Rigid> midToStart(nb), midToEnd(nb);
+    double wRot = 0;
     for (std::size_t k = 0; k < nb; ++k) {
         const Body& b = bodies[k];
-        half[k] = translated(b.poly, 0.5 * b.dx, 0.5 * b.dy);
+        const bool turns = b.rot != 0;
+        if (turns && (b.end.size() != b.poly.size() ||
+                      b.sub.size() != std::size_t(2 * kRotSub - 1)))
+            throw std::runtime_error(
+                "rotating body: its poses over the step are missing "
+                "(cutcell::stepBodies)");
+        half[k] = turns ? b.sub[std::size_t(kRotSub - 1)]
+                        : translated(b.poly, 0.5 * b.dx, 0.5 * b.dy);
         end[k] = b.end.empty() ? translated(b.poly, b.dx, b.dy) : b.end;
         box0[k] = PolyBox::of(b.poly);
         box1[k] = PolyBox::of(end[k]);
         moves[k] = b.dx != 0 || b.dy != 0 || end[k] != b.poly;
+        double pad = 0;
+        if (turns) {
+            rstep[k] = rigidStep(b);
+            midToStart[k] = rigidMap(half[k], b.poly);
+            midToEnd[k] = rigidMap(half[k], end[k]);
+            double dmax = 0;
+            for (std::size_t i = 0; i < b.poly.size(); ++i)
+                dmax = std::max(dmax, std::hypot(end[k][i][0] - b.poly[i][0],
+                                                 end[k][i][1] - b.poly[i][1]));
+            wRot = std::max(wRot, dmax / dt);
+            // a vertex leaves the chord of its path by less than that; the
+            // boxes of the body must hold every pose
+            pad = dmax * std::fabs(b.rot);
+            for (const Polygon& q : b.sub) {
+                box0[k].add(q);
+                box1[k].add(q);
+            }
+            for (PolyBox* bx : {&box0[k], &box1[k]}) {
+                bx->x0 -= pad; bx->x1 += pad; bx->y0 -= pad; bx->y1 += pad;
+            }
+        }
         if (moves[k]) {
             PolyBox all = PolyBox::empty();
             all.add(b.poly);
             all.add(end[k]);
-            const double e = 1e-9 * std::max(all.x1 - all.x0, all.y1 - all.y0);
+            const double e =
+                1e-9 * std::max(all.x1 - all.x0, all.y1 - all.y0) + pad;
             const std::size_t nv = b.poly.size();
             for (std::size_t i = 0; i < nv; ++i) {
                 const std::size_t j = (i + 1) % nv;
                 PolyBox s = PolyBox::empty();
-                for (const auto& v :
-                     {b.poly[i], b.poly[j], end[k][i], end[k][j]}) {
+                const auto grow = [&](const std::array<double, 2>& v) {
                     s.x0 = std::min(s.x0, v[0]); s.x1 = std::max(s.x1, v[0]);
                     s.y0 = std::min(s.y0, v[1]); s.y1 = std::max(s.y1, v[1]);
-                }
+                };
+                for (const auto& v :
+                     {b.poly[i], b.poly[j], end[k][i], end[k][j]})
+                    grow(v);
+                for (const Polygon& q : b.sub) { grow(q[i]); grow(q[j]); }
                 s.x0 -= e; s.x1 += e; s.y0 -= e; s.y1 += e;
                 swept.push_back(s);
             }
@@ -1107,10 +1316,31 @@ inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies
         if (still(x0, x1, y0, y1)) return M.g0.cell[id];
         CellMoments m;                       // closed fractions add up
         double cl[4] = {0, 0, 0, 0}, wsum = 0, wxs = 0, wys = 0;
+        bool turning = false;
         for (std::size_t k = 0; k < nb; ++k) {
             const Body& b = bodies[k];
             if (box0[k].apart(x0, x1, y0, y1) && box1[k].apart(x0, x1, y0, y1))
                 continue;
+            if (b.rot != 0) {
+                const RigidStep& R = rstep[k];
+                const double a[4] = {edgeFluidRigidAvg(b, R, 0, x0, y0, y1),
+                                     edgeFluidRigidAvg(b, R, 0, x1, y0, y1),
+                                     edgeFluidRigidAvg(b, R, 1, y0, x0, x1),
+                                     edgeFluidRigidAvg(b, R, 1, y1, x0, x1)};
+                for (int f = 0; f < 4; ++f) cl[f] += 1.0 - a[f];
+                const double w = std::hypot((a[1] - a[0]) * (y1 - y0),
+                                            (a[3] - a[2]) * (x1 - x0));
+                // mean velocity over the step of the point of the body that
+                // is at the cell centre at mid-step
+                const double xm = 0.5 * (x0 + x1), ym = 0.5 * (y0 + y1);
+                const auto ps = midToStart[k](xm, ym);
+                const auto pe = midToEnd[k](xm, ym);
+                wsum += w;
+                wxs += w * (pe[0] - ps[0]) / dt;
+                wys += w * (pe[1] - ps[1]) / dt;
+                turning = turning || w > 0;
+                continue;
+            }
             const double a[4] = {
                 edgeFluidPolygonAvg(b, half[k], end[k], 0, x0, y0, y1),
                 edgeFluidPolygonAvg(b, half[k], end[k], 0, x1, y0, y1),
@@ -1129,8 +1359,34 @@ inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies
         m.apYlo = Real(std::clamp(1.0 - cl[2], 0.0, 1.0));
         m.apYhi = Real(std::clamp(1.0 - cl[3], 0.0, 1.0));
         if (wsum > 0) {
-            M.wx[id] = Real(wxs / wsum);
-            M.wy[id] = Real(wys / wsum);
+            double wx = wxs / wsum, wy = wys / wsum;
+            if (turning) {
+                // Geometric conservation law of the cell, which the averages
+                // of a rotating body only meet approximately: the NORMAL
+                // wall velocity is the one that sweeps the volume the cell
+                // actually loses, (V^n - V^{n+1}) / dt = w . S (S: closure of
+                // the averaged apertures). The work of the wall on a gas at
+                // rest is then exactly p dV. The correction is bounded by the
+                // speed of the body.
+                const double sx =
+                    (double(m.apXhi) - double(m.apXlo)) * (y1 - y0);
+                const double sy =
+                    (double(m.apYhi) - double(m.apYlo)) * (x1 - x0);
+                const double s2 = sx * sx + sy * sy;
+                const double h = std::min(x1 - x0, y1 - y0);
+                if (s2 > 1e-6 * h * h) {
+                    const double V = (x1 - x0) * (y1 - y0);
+                    const double lost = (double(M.g0.cell[id].vol) -
+                                         double(M.g1.cell[id].vol)) * V / dt;
+                    double d = (lost - (wx * sx + wy * sy)) / s2;
+                    const double lim = wRot / std::sqrt(s2);
+                    d = std::clamp(d, -lim, lim);
+                    wx += d * sx;
+                    wy += d * sy;
+                }
+            }
+            M.wx[id] = Real(wx);
+            M.wy[id] = Real(wy);
         }
         return m;
     });

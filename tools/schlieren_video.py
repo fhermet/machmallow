@@ -373,10 +373,11 @@ def parse_solids(path):
     (circle cx cy r | halfplane a b c | polygon x1 y1 ... | rect | triangle)
     pour un rendu a la frontiere exacte. Un corps mobile (velocity.N, ramp.N)
     garde sa vitesse et sa rampe : apply_solids le place a l'instant de
-    l'image. Un corps LIBRE (mass.N) n'a pas de loi : sa vitesse vaut None et
-    sa rampe son rang (1, 2, ...) parmi les regions, que load_trajectories
-    remplace par la trajectoire lue dans <prefix>_body.csv. Les autres cles de
-    [solid] (inject.N, ...) sont ignorees. Retourne (solides, t_end du cas)."""
+    l'image, ainsi que sa rotation (spin.N autour de center.N, par defaut le
+    centroide). Un corps LIBRE (mass.N, inertia.N) n'a pas de loi :
+    load_trajectories lit sa trajectoire dans <prefix>_body.csv. Chaque solide
+    se termine par son mouvement (dict). Les autres cles de [solid]
+    (inject.N, ...) sont ignorees. Retourne (solides, t_end du cas)."""
     solids, in_solid, t_end = [], False, None
     motion, names = {}, []
     with open(path) as f:
@@ -401,6 +402,13 @@ def parse_solids(path):
                                                          float(rhs[1]))
             if key.startswith("mass."):
                 motion.setdefault(key[5:], {})["free"] = True
+            if key.startswith("inertia."):
+                motion.setdefault(key[8:], {})["free"] = True
+            if key.startswith("spin."):
+                motion.setdefault(key[5:], {})["spin"] = float(rhs[0])
+            if key.startswith("center.") and len(rhs) >= 2:
+                motion.setdefault(key[7:], {})["center"] = (float(rhs[0]),
+                                                            float(rhs[1]))
             if key.startswith("ramp."):
                 motion.setdefault(key[5:], {})["ramp"] = float(rhs[0])
             if not key.startswith("region."):
@@ -421,34 +429,51 @@ def parse_solids(path):
                 names.pop()
     out = []
     for rank, (name, sd) in enumerate(zip(names, solids)):
-        m = motion.get(name, {})
-        if m.get("free"):
-            out.append(sd + (None, rank + 1))
-        else:
-            out.append(sd + (m.get("vel", (0.0, 0.0)), m.get("ramp", 0.0)))
+        m = dict(motion.get(name, {}))
+        m.setdefault("vel", (0.0, 0.0))
+        m.setdefault("ramp", 0.0)
+        m.setdefault("spin", 0.0)
+        m["rank"] = rank + 1
+        if "center" not in m and sd[0] == "polygon":
+            m["center"] = polygon_centroid(sd[1])
+        out.append(sd + (m,))
     return out, t_end
 
 
+def polygon_centroid(xy):
+    """Centroide de l'aire d'un polygone [x1, y1, x2, y2, ...] (le centre de
+    rotation par defaut de CaseDef)."""
+    px, py = np.asarray(xy[0::2]), np.asarray(xy[1::2])
+    qx, qy = np.roll(px, -1), np.roll(py, -1)
+    w = px * qy - qx * py
+    a = w.sum()
+    if a == 0:
+        return (float(px.mean()), float(py.mean()))
+    return (float(((px + qx) * w).sum() / (3 * a)),
+            float(((py + qy) * w).sum() / (3 * a)))
+
+
 def load_trajectories(solids, prefix):
-    """Corps libres : remplace le rang par la trajectoire (t, x, y) du
-    journal <prefix>_body.csv ecrit par le runner (colonnes t, body, x, y)."""
-    if not any(s[-2] is None for s in solids):
+    """Corps libres : lit leur trajectoire (t, x, y, angle) dans le journal
+    <prefix>_body.csv ecrit par le runner (colonnes t, body, x, y, ...,
+    theta en colonne 11 ; absente d'un journal sans rotation)."""
+    if not any(s[-1].get("free") for s in solids):
         return solids
     path = prefix + "_body.csv"
     if not os.path.exists(path):
-        sys.exit(f"corps libre (mass.N) : journal de trajectoire {path} "
-                 "introuvable (relancer le cas)")
-    rows = np.loadtxt(path, delimiter=",", skiprows=1, usecols=(0, 1, 2, 3),
-                      ndmin=2)
-    out = []
+        sys.exit(f"corps libre (mass.N / inertia.N) : journal de trajectoire "
+                 f"{path} introuvable (relancer le cas)")
+    rows = np.loadtxt(path, delimiter=",", skiprows=1, ndmin=2)
     for s in solids:
-        if s[-2] is None:
-            r = rows[rows[:, 1] == s[-1]]
-            if not len(r):
-                sys.exit(f"{path} : pas de ligne pour le corps {s[-1]}")
-            s = s[:-1] + ((r[:, 0], r[:, 2], r[:, 3]),)
-        out.append(s)
-    return out
+        m = s[-1]
+        if not m.get("free"):
+            continue
+        r = rows[rows[:, 1] == m["rank"]]
+        if not len(r):
+            sys.exit(f"{path} : pas de ligne pour le corps {m['rank']}")
+        th = r[:, 10] if r.shape[1] > 10 else np.zeros(len(r))
+        m["traj"] = (r[:, 0], r[:, 2], r[:, 3], th)
+    return solids
 
 
 def body_travel(t, T):
@@ -478,23 +503,35 @@ def mask_polygon(rgb, bounds, v):
     return _blend_white(rgb, cov)
 
 
+def body_pose(m, t):
+    """Deplacement (ox, oy) et angle d'un corps a l'instant t : trajectoire
+    calculee d'un corps libre, sinon loi imposee (velocity.N, spin.N, ramp.N)."""
+    if "traj" in m:
+        tt, xx, yy, th = m["traj"]
+        return (float(np.interp(t, tt, xx)), float(np.interp(t, tt, yy)),
+                float(np.interp(t, tt, th)))
+    vx, vy = m["vel"]
+    k = body_travel(t, m["ramp"]) if (vx or vy or m["spin"]) else 0.0
+    return vx * k, vy * k, m["spin"] * k
+
+
 def apply_solids(rgb, bounds, solids, t=0.0):
-    """Dessine les corps a l'instant t (corps mobiles deplaces)."""
+    """Dessine les corps a l'instant t (corps mobiles deplaces et tournes
+    autour de leur centre)."""
     for s in solids:
-        if s[-2] is None:  # corps libre : trajectoire calculee
-            tt, xx, yy = s[-1]
-            ox, oy = float(np.interp(t, tt, xx)), float(np.interp(t, tt, yy))
-        else:
-            (vx, vy), ramp = s[-2], s[-1]
-            k = body_travel(t, ramp) if (vx or vy) else 0.0
-            ox, oy = vx * k, vy * k
+        m = s[-1]
+        ox, oy, ang = body_pose(m, t)
         if s[0] == "circle":
             mask_circle(rgb, bounds, s[1] + ox, s[2] + oy, s[3])
         elif s[0] == "halfplane":
             mask_halfplane(rgb, bounds, s[1], s[2], s[3])
         elif s[0] == "polygon":
-            v = np.asarray(s[1], float).reshape(-1, 2) + (ox, oy)
-            rgb = mask_polygon(rgb, bounds, v.ravel())
+            v = np.asarray(s[1], float).reshape(-1, 2)
+            if ang:
+                c = np.asarray(m["center"])
+                ca, sa = np.cos(ang), np.sin(ang)
+                v = c + (v - c) @ np.array([[ca, sa], [-sa, ca]])
+            rgb = mask_polygon(rgb, bounds, (v + (ox, oy)).ravel())
     return rgb
 
 

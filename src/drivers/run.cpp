@@ -180,7 +180,8 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
             throw std::runtime_error("solid mass.N: no restart");
         bodyLog = std::fopen((prefix + "_body.csv").c_str(), "w");
         if (bodyLog)
-            std::fprintf(bodyLog, "t,body,x,y,vx,vy,mass,fx,fy,mdot\n");
+            std::fprintf(bodyLog, "t,body,x,y,vx,vy,mass,fx,fy,mdot,theta,"
+                                  "omega,torque\n");
     }
     const double hWall = cfg.getBool("amr.subcycle", false)
         ? double(cd.lx) / cd.nx
@@ -234,12 +235,16 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
                 if (bodyLog)
                     for (std::size_t k = 0; k < dyn->bodies.size(); ++k) {
                         const auto& b = dyn->bodies[k];
-                        if (!b.free) continue;
+                        if (!b.free && !b.spinFree) continue;
+                        const auto o = dyn->offset(k, t);
+                        const auto v = dyn->velocity(k, t);
                         std::fprintf(bodyLog,
                                      "%.9g,%zu,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,"
-                                     "%.9g,%.9g\n",
-                                     t, k + 1, b.ox, b.oy, b.vx, b.vy, b.mass,
-                                     load[k].fx, load[k].fy, load[k].mdot);
+                                     "%.9g,%.9g,%.9g,%.9g,%.9g\n",
+                                     t, k + 1, o[0], o[1], v[0], v[1], b.mass,
+                                     load[k].fx, load[k].fy, load[k].mdot,
+                                     dyn->angle(k, t), dyn->spin(k, t),
+                                     load[k].tz);
                     }
             }
         }
@@ -443,6 +448,11 @@ int list() {
         "             velocity; body_gravity = gx gy acts on the free bodies;\n"
         "             hold.N = 1 keeps it at rest until the force beats that\n"
         "             gravity; trajectory log in <prefix>_body.csv\n"
+        "             spin.N = omega (cutcell only): region N turns about its\n"
+        "             centre (center.N = cx cy, default the centroid), with\n"
+        "             the ramp of ramp.N; inertia.N = I: FREE rotation, the\n"
+        "             torque of the fluid turns the body (spin.N: initial\n"
+        "             angular velocity)\n"
         "             inject_ramp.N = T [FROM] -> ignition ramp: the injected\n"
         "             state goes smoothly from FROM (default: the [ic] default\n"
         "             state) to STATE over [0, T]\n"
