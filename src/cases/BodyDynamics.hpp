@@ -1,0 +1,139 @@
+#pragma once
+// Rigid bodies in translation: prescribed motion, or FREE bodies driven by
+// the force of the fluid (bodyLoads: wall pressure + thrust of what they
+// blow) and a gravity.
+//
+// Explicit coupling, once per base step [t^n, t^{n+1}]:
+//   - during the step a free body moves at its velocity v^n: its outline is
+//     x^n + v^n (t - t^n), a function of time the AMR classes can ask for at
+//     any instant of the step (substeps, tagging horizon);
+//   - after the step, the force F^{n+1} of the new state gives
+//       v^{n+1} = v^n + dt (F^{n+1} / M + g) ,
+//     and the body loses the mass it blew, M -= mdot dt.
+// A body `held` stays at rest (and still loses mass) until that acceleration
+// first points against the gravity.
+// 1st order in time for the coupling.
+#include "amr/BodyForce.hpp"
+#include "geometry/CutCell.hpp"
+
+#include <array>
+#include <cmath>
+#include <functional>
+#include <stdexcept>
+#include <vector>
+
+namespace mm {
+
+class BodyDynamics {
+public:
+    struct Body {
+        cutcell::Polygon rest;      // outline at t = 0
+        bool free = false;
+        bool axisX = true, axisY = true; // degrees of freedom of a free body
+        // held on its pad: at rest until the force of the fluid lifts it
+        // against the gravity (a rocket waiting for its thrust to build up)
+        bool held = false;
+        double mass = 0;
+        double ox = 0, oy = 0;      // free: offset at tn
+        double vx = 0, vy = 0;      // free: velocity over the current step
+        // prescribed: offset at time t
+        std::function<std::array<double, 2>(double)> law;
+    };
+    std::vector<Body> bodies;
+    double gx = 0, gy = 0; // gravity on the free bodies
+    double tn = 0;         // start of the current step
+    double accel = 0;      // largest acceleration of the last update
+
+    bool anyFree() const {
+        for (const Body& b : bodies)
+            if (b.free) return true;
+        return false;
+    }
+    std::array<double, 2> offset(std::size_t k, double t) const {
+        const Body& b = bodies[k];
+        if (b.free) return {b.ox + b.vx * (t - tn), b.oy + b.vy * (t - tn)};
+        return b.law ? b.law(t) : std::array<double, 2>{0, 0};
+    }
+    std::array<double, 2> velocity(std::size_t k, double t) const {
+        const Body& b = bodies[k];
+        if (b.free) return {b.vx, b.vy};
+        const double h = 1e-6;
+        const auto p = offset(k, t + h), m = offset(k, t - h);
+        return {(p[0] - m[0]) / (2 * h), (p[1] - m[1]) / (2 * h)};
+    }
+    // outlines at time t, in order (what AmrML / AmrGpuMLCut::bodiesAt expect)
+    std::vector<cutcell::Polygon> at(double t) const {
+        std::vector<cutcell::Polygon> out;
+        out.reserve(bodies.size());
+        for (std::size_t k = 0; k < bodies.size(); ++k) {
+            const auto o = offset(k, t);
+            cutcell::Polygon P = bodies[k].rest;
+            for (auto& v : P) { v[0] += o[0]; v[1] += o[1]; }
+            out.push_back(std::move(P));
+        }
+        return out;
+    }
+    std::vector<std::array<double, 2>> velocities(double t) const {
+        std::vector<std::array<double, 2>> v(bodies.size());
+        for (std::size_t k = 0; k < bodies.size(); ++k) v[k] = velocity(k, t);
+        return v;
+    }
+    // largest wall speed over the step [t, t + dt] and the next one
+    // (time-step limit): the free bodies with the acceleration of their last
+    // update
+    double maxSpeed(double t, double dt) const {
+        double w = 0;
+        for (std::size_t k = 0; k < bodies.size(); ++k) {
+            const auto v = velocity(k, t + 0.5 * dt);
+            w = std::max(w, std::hypot(v[0], v[1]) +
+                                (bodies[k].free ? accel * dt : 0.0));
+        }
+        return w;
+    }
+
+    // Loads of the state of `amr` at time t (the injecting `edges` are given
+    // at rest, with their body: cf. CaseDef::injectEdges).
+    template <class AMR>
+    std::vector<BodyLoad> loads(const AMR& amr, double t,
+                                const std::vector<cutcell::InjEdge>& edges,
+                                const Prim& inj) const {
+        const std::vector<cutcell::Polygon> now = at(t);
+        std::vector<cutcell::Body> bs(now.size());
+        for (std::size_t k = 0; k < now.size(); ++k) bs[k].poly = now[k];
+        std::vector<cutcell::InjEdge> e;
+        std::vector<std::array<double, 2>> d;
+        if (!edges.empty()) cutcell::movingInjEdges(edges, bs, e, d);
+        return bodyLoads(amr, now, velocities(t), e, inj);
+    }
+
+    // End of the step [tn, t1]: the free bodies take the loads `L` of the
+    // state at t1.
+    void advance(double t1, const std::vector<BodyLoad>& L) {
+        const double dt = t1 - tn;
+        accel = 0;
+        for (std::size_t k = 0; k < bodies.size(); ++k) {
+            Body& b = bodies[k];
+            if (!b.free) continue;
+            b.ox += b.vx * dt; // = offset(k, t1), bit for bit
+            b.oy += b.vy * dt;
+            double ax = b.axisX ? L[k].fx / b.mass + gx : 0.0;
+            double ay = b.axisY ? L[k].fy / b.mass + gy : 0.0;
+            if (b.held) {
+                // lift-off (no gravity: nothing to hold against)
+                if (ax * gx + ay * gy < 0 || (gx == 0 && gy == 0))
+                    b.held = false;
+                else ax = ay = 0;
+            }
+            b.vx += dt * ax;
+            b.vy += dt * ay;
+            accel = std::max(accel, std::hypot(ax, ay));
+            b.mass -= L[k].mdot * dt;
+            if (!(b.mass > 0))
+                throw std::runtime_error(
+                    "free body: it has blown its whole mass");
+        }
+        tn = t1;
+    }
+};
+
+} // namespace mm
