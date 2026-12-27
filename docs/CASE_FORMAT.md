@@ -18,7 +18,7 @@ line**. Unknown keys are flagged by `./build/run --check`.
 | `mu` | 0 | dynamic viscosity; `> 0` → Navier–Stokes (incompatible with two-gas) |
 | `backend` | `hybrid` | `cpu` (reference) \| `hybrid` (Metal GPU) |
 | `scheme` | `muscl` | `muscl` (MUSCL-Hancock) \| `weno5` (WENO5 + RK3; single-gas) |
-| `restart` | — | path to a checkpoint to resume from |
+| `restart` | — | path to a checkpoint to resume from (cf. `[output]`) |
 
 ---
 
@@ -339,7 +339,9 @@ body_gravity = 0 -0.2       # gravity on the free bodies
   outline) drives its rotation. `spin.N` is then the initial angular
   velocity. Without `mass.N` the body only turns, about a centre that stays
   where `velocity.N` puts it (a vane, a rotor).
-- `backend = cpu` or `hybrid` multi-level classes, no restart.
+- `backend = cpu` or `hybrid` multi-level classes. A checkpoint holds the
+  position, velocity, angle, spin and mass of the free bodies: `restart`
+  takes the run up where it stopped (cf. `[output]`).
 
 The force is the pressure of the gas on the walls of the body plus the
 momentum flux through its injecting edges (`inject.N`): the thrust. The body
@@ -415,8 +417,21 @@ e.g. the bottom of the DMR: `analytic if x < 0.1667 else reflective`.
 | `frames` | 4 | number of VTK images spaced in time |
 | `every` | 0 | one image every K steps (takes precedence over `frames` if > 0) |
 | `prefix` | — | file prefix (`<prefix>_0001.vthb`…) |
-| `checkpoint` | — | checkpoint prefix |
+| `checkpoint` | — | checkpoint file, written at the end of the run |
+| `checkpoint_every` | 0 | also write it every K base steps (the same file, replaced; 0 = off) |
 | `max_steps` | 0 | stop after N steps (0 = unlimited) |
+
+**Restart.** `restart = <file>` (top level) takes a run up from a checkpoint
+of the same case — same grid, `amr.block`, `amr.levels`, same bodies — and
+gives the run made in one go, bit for bit (a larger `t_end` simply goes
+further). The file holds the state of every level, the patches, the regrid
+counters, the geometry of the moving bodies, the state of the free bodies
+and the number of steps and frames done: the frames go on from their last
+number, and `<prefix>_body.csv` goes on without the lines of a previous run
+past the checkpoint. With `checkpoint_every`, a long run that is stopped
+loses at most K steps; the file is replaced only once the new one is whole.
+Not available yet: two gases (`[species]`), and `backend = hybrid` without
+`solid_method = cutcell` beyond 2 levels (or with WENO5).
 
 ## `[render]` — real-time view (backend `hybrid`)
 

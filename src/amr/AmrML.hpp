@@ -17,6 +17,7 @@
 // forces the level-l blocks covering its region grown by one level-l
 // cell, so a fine patch never touches a level skip.
 
+#include "amr/TreeState.hpp"
 #include "core/Boundary.hpp"
 #include "core/Grid.hpp"
 #include "numerics/Limiter.hpp"
@@ -354,6 +355,71 @@ public:
         return patchRef(p); // grids are self-describing on the CPU side
     }
 
+    // ---- checkpoint (amr/TreeState.hpp), between two base steps ---------
+    TreeState snapshot() const {
+        if (cfg_.species)
+            throw std::runtime_error("checkpoint: no two-gas support yet");
+        TreeState s;
+        s.base = base.q;
+        s.stepCounts = stepCounts_;
+        if (movingOn_()) {
+            s.baseGeo = baseGeo_.cell;
+            s.tGeo = tGeo_;
+            s.horizon = horizon_;
+        }
+        s.levels.resize(lvls_.size());
+        for (std::size_t k = 0; k < lvls_.size(); ++k)
+            for (const Patch& p : lvls_[k].patches)
+                s.levels[k].push_back(
+                    {p.bi, p.bj, p.grid.q,
+                     movingOn_() ? p.geo.cell : std::vector<CellMoments>{}});
+        return s;
+    }
+    // On an object just constructed and wired (no init): the hierarchy and
+    // the state of `s`.
+    void restore(const TreeState& s) {
+        if (cfg_.species)
+            throw std::runtime_error("checkpoint: no two-gas support yet");
+        if (s.base.size() != base.q.size() ||
+            s.levels.size() != lvls_.size() ||
+            s.stepCounts.size() != stepCounts_.size())
+            throw std::runtime_error(
+                "checkpoint: grid or levels differ from the current case");
+        base.q = s.base;
+        stepCounts_ = s.stepCounts;
+        tGeo_ = s.tGeo;
+        horizon_ = s.horizon;
+        buildCoarseSolid_();
+        if (cutCellOn_()) {
+            baseGeo_ = buildGeo_(base);
+            if (movingOn_()) setGeo_(baseGeo_, s.baseGeo);
+            baseInj_ = buildInj_(base, baseGeo_);
+        }
+        for (Level& L : lvls_) {
+            L.patches.clear();
+            L.blockOf.assign(L.blockOf.size(), -1);
+        }
+        for (std::size_t k = 0; k < lvls_.size(); ++k) {
+            Level& L = lvls_[k];
+            for (const TreeState::Patch& sp : s.levels[k]) {
+                if (sp.bi < 0 || sp.bi >= L.nbx || sp.bj < 0 ||
+                    sp.bj >= L.nby)
+                    throw std::runtime_error("checkpoint: patch out of range");
+                Patch p = makePatch_(int(k) + 1, sp.bi, sp.bj);
+                if (sp.q.size() != p.grid.q.size())
+                    throw std::runtime_error(
+                        "checkpoint: amr.block differs from the current case");
+                p.grid.q = sp.q;
+                if (movingOn_()) setGeo_(p.geo, sp.geo);
+                L.blockOf[std::size_t(sp.bj) * L.nbx + sp.bi] =
+                    int(L.patches.size());
+                L.patches.push_back(std::move(p));
+            }
+        }
+        if (!checkNesting())
+            throw std::runtime_error("checkpoint: levels are not nested");
+    }
+
 private:
     // ---- immersed-solid mask helpers -----------------------------------
     // Geometric queries (the mask is a static function of position), used
@@ -437,6 +503,15 @@ private:
     }
     cutcell::Geometry geoAt_(const Grid& g, double t) const {
         return cutcell::buildPolygons(g, bodiesAt(t), lattice_());
+    }
+
+    static void setGeo_(cutcell::Geometry& geo,
+                        const std::vector<CellMoments>& cell) {
+        if (cell.size() != geo.cell.size())
+            throw std::runtime_error(
+                "checkpoint: no moving-body geometry (saved without moving "
+                "bodies?)");
+        geo.cell = cell;
     }
 
     cutcell::Geometry buildGeo_(const Grid& g) const {

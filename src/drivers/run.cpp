@@ -31,6 +31,7 @@
 #include <functional>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace {
@@ -98,6 +99,7 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
 
     const std::string restart = cfg.getString("restart", "");
     double t = 0;
+    int step0 = 0, frame0 = 0; // base steps done / frames written before
     const auto ic = [&](Real x, Real y) { return cd.state(x, y, 0); };
     if (restart.empty()) {
         if (cd.species()) {
@@ -123,10 +125,25 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
         t = loadCheckpoint(restart, amr);
         std::printf("restarted from %s at t = %.6f\n", restart.c_str(),
                     t);
+    } else if constexpr (requires { amr.snapshot(); }) {
+        // multi-level classes: hierarchy, step and frame counters, bodies.
+        // The bodies first: the geometry the patches are rebuilt with reads
+        // them.
+        const RunCheckpoint ck = readRunCheckpoint(restart);
+        if (dyn) dyn->setState(ck.bodies);
+        else if (!ck.bodies.empty())
+            throw std::runtime_error(
+                "checkpoint: it holds free bodies, the case has none");
+        amr.restore(ck.tree);
+        t = ck.t;
+        step0 = ck.steps;
+        frame0 = ck.frame;
+        std::printf("restarted from %s at t = %.6f (step %d, %d frames "
+                    "written)\n", restart.c_str(), t, step0, frame0);
     } else {
         throw std::runtime_error(
-            "restart requires amr.levels = 2 (multi-level checkpoint is "
-            "on the roadmap)");
+            "restart: not with this class yet (backend = hybrid, more than "
+            "2 levels or two gases, without solid_method = cutcell)");
     }
     const double m0 = amr.totalMass();
 
@@ -138,7 +155,7 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
 
     double nextFrame = frames > 0 ? tEnd / frames : 1e30;
     while (frames > 0 && nextFrame <= t) nextFrame += tEnd / frames;
-    int steps = 0, frame = 0;
+    int steps = 0, frame = frame0;
     std::size_t cellSteps = 0, maxPatches = 0;
     const auto t0 = Clock::now();
     // Live view (hybrid multi-level class only; headless-safe).
@@ -176,12 +193,26 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
     // step, from the force of the fluid; one line per step in <prefix>_body.csv
     std::FILE* bodyLog = nullptr;
     if (dyn) {
-        if (!restart.empty())
-            throw std::runtime_error("solid mass.N: no restart");
+        // restart: the log goes on, without the lines of a previous run
+        // past the checkpoint
+        std::vector<std::string> kept;
+        if (!restart.empty()) {
+            std::ifstream in(prefix + "_body.csv");
+            std::string line;
+            bool head = true;
+            while (std::getline(in, line)) {
+                if (head) { head = false; continue; }
+                if (std::strtod(line.c_str(), nullptr) <= t * (1 + 1e-12))
+                    kept.push_back(line);
+            }
+        }
         bodyLog = std::fopen((prefix + "_body.csv").c_str(), "w");
-        if (bodyLog)
+        if (bodyLog) {
             std::fprintf(bodyLog, "t,body,x,y,vx,vy,mass,fx,fy,mdot,theta,"
                                   "omega,torque\n");
+            for (const std::string& l : kept)
+                std::fprintf(bodyLog, "%s\n", l.c_str());
+        }
     }
     const double hWall = cfg.getBool("amr.subcycle", false)
         ? double(cd.lx) / cd.nx
@@ -191,7 +222,7 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
     if (movingBodies) { // the state of the first domain corner, at rest
         const Prim w0 = toPrim(cd.state(cd.x0, cd.y0, 0));
         bodyFill = toCons({w0.rho, 0, 0, w0.p});
-        paintCovered(amr, bodyFill);
+        if (restart.empty()) paintCovered(amr, bodyFill); // else: saved so
     }
 
     std::vector<Cons> prevBase; // base snapshot for the residuals
@@ -207,9 +238,44 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
                 wall > 0 ? cellSteps / wall / 1e6 : 0);
     };
     if (log.active()) logRow(0); // initial state
+    // Checkpoint: at the end of the run, and every `checkpoint_every` base
+    // steps (the same file, replaced).
+    const std::string ckPath = cfg.getString("output.checkpoint", "");
+    const int ckEvery =
+        ckPath.empty() ? 0 : cfg.getInt("output.checkpoint_every", 0);
+    const auto writeCk = [&](bool last) {
+        if (ckPath.empty()) return;
+        if constexpr (requires { amr.patches; }) {
+            saveCheckpoint(ckPath, amr, t);
+        } else if constexpr (requires { amr.snapshot(); }) {
+            if (cd.species()) {
+                if (last)
+                    std::printf("warning: no checkpoint with [species] yet "
+                                "— skipped\n");
+                return;
+            }
+            RunCheckpoint ck;
+            ck.t = t;
+            ck.steps = step0 + steps;
+            ck.frame = frame;
+            if (dyn) ck.bodies = dyn->state();
+            ck.tree = amr.snapshot();
+            writeRunCheckpoint(ckPath, ck);
+        } else {
+            if (last)
+                std::printf("warning: no checkpoint with this class yet "
+                            "(backend = hybrid, more than 2 levels or two "
+                            "gases, without solid_method = cutcell) — "
+                            "skipped\n");
+            return;
+        }
+        if (last)
+            std::printf("checkpoint: %s (restart = %s to resume)\n",
+                        ckPath.c_str(), ckPath.c_str());
+    };
     while (t < tEnd * (1 - 1e-9) && (maxSteps == 0 || steps < maxSteps)) {
         Real dt = std::min(amr.maxStableDtAll(cfl), Real(tEnd - t));
-        if (steps < 10) dt *= Real(0.3); // gentle start
+        if (step0 + steps < 10) dt *= Real(0.3); // gentle start
         // moving bodies: a wall crosses at most half a (finest) cell per
         // (finest) step
         if (movingBodies) {
@@ -272,7 +338,7 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
         const bool atEnd = t >= tEnd * (1 - 1e-9) ||
                            (maxSteps > 0 && steps >= maxSteps);
         const bool wantFrame =
-            every > 0 ? (steps % every == 0 || atEnd)
+            every > 0 ? ((step0 + steps) % every == 0 || atEnd)
                       : (frames > 0 && (t >= nextFrame - 1e-12 || atEnd));
         if (wantFrame) {
             char name[256];
@@ -281,6 +347,8 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
             writeFrame(name, amr);
             if (every <= 0) nextFrame += tEnd / frames;
         }
+        if (ckEvery > 0 && (step0 + steps) % ckEvery == 0 && !atEnd)
+            writeCk(false);
     }
     const double wall =
         std::chrono::duration<double>(Clock::now() - t0).count();
@@ -306,17 +374,7 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
         std::printf("output: %s_0001..%04d (.vthb, ParaView)\n",
                     prefix.c_str(), frame);
 
-    const std::string ckPath = cfg.getString("output.checkpoint", "");
-    if (!ckPath.empty()) {
-        if constexpr (requires { amr.patches; }) {
-            saveCheckpoint(ckPath, amr, t);
-            std::printf("checkpoint: %s (restart = %s to resume)\n",
-                        ckPath.c_str(), ckPath.c_str());
-        } else {
-            std::printf("warning: checkpoint requires amr.levels = 2 — "
-                        "skipped\n");
-        }
-    }
+    writeCk(true);
     if (rhoMin <= 0 || !std::isfinite(double(rhoMax))) {
         std::fprintf(stderr, "FAIL: unphysical density\n");
         return EXIT_FAILURE;
@@ -479,7 +537,7 @@ int list() {
         "  [amr]      enabled levels block tag_threshold tag_velocity\n"
         "             regrid_every subcycle max_patches (GPU pool cap ;\n"
         "             0 = auto from device memory)\n"
-        "  [output]   frames prefix checkpoint max_steps\n"
+        "  [output]   frames prefix checkpoint checkpoint_every max_steps\n"
         "             every (1 frame every K steps ; overrides frames,\n"
         "             e.g. every = 1 = every iteration)\n"
         "  [render]   live scale every grid rho_min rho_max (real-time\n"
@@ -615,6 +673,7 @@ int main(int argc, char** argv) {
             cfg.getString("solid_method", "");
             cfg.getString("output.prefix", "");
             cfg.getString("output.checkpoint", "");
+            cfg.getInt("output.checkpoint_every", 0);
             cfg.getInt("output.max_steps", 0);
             cfg.getInt("output.every", 0);
             cfg.getString("restart", "");

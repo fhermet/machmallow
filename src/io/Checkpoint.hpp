@@ -4,7 +4,10 @@
 // patch data + time + step counter). Restarting a run from a checkpoint
 // reproduces the straight-through run bit for bit: the dt sequence and
 // the regrid cadence are functions of the saved state.
+// Two formats: v2 for the 2-level classes (saveCheckpoint / loadCheckpoint),
+// v3 for the multi-level ones (RunCheckpoint, below).
 
+#include "amr/TreeState.hpp"
 #include "core/Grid.hpp"
 
 #include <algorithm>
@@ -104,6 +107,126 @@ double loadCheckpoint(const std::string& path, AMR& amr) {
         std::copy(data[k].begin(), data[k].end(), g.q);
     }
     return h.t;
+}
+
+// ---- multi-level classes (AmrML, AmrGpuMLCut) ---------------------------
+// The hierarchy (TreeState) and what the runner needs to go on: time, number
+// of base steps done, number of frames written, and the state of the free
+// bodies (BodyDynamics::state). Written to a temporary file first, so a run
+// stopped while it saves leaves the previous checkpoint whole.
+struct RunCheckpoint {
+    double t = 0;
+    std::int32_t steps = 0, frame = 0;
+    std::vector<double> bodies;
+    TreeState tree;
+};
+
+namespace ckdetail {
+
+inline constexpr std::uint32_t VERSION_TREE = 3;
+
+struct TreeHeader {
+    std::uint32_t magic, version;
+    std::int32_t baseCells, nlevels, steps, frame, ncounts, nbodies;
+    double t, tGeo, horizon;
+};
+
+template <class T>
+void wrVec(FILE* f, const std::vector<T>& v) {
+    const std::uint64_t n = v.size();
+    wr(f, &n, sizeof(n));
+    if (n) wr(f, v.data(), n * sizeof(T));
+}
+template <class T>
+void rdVec(FILE* f, std::vector<T>& v) {
+    std::uint64_t n = 0;
+    rd(f, &n, sizeof(n));
+    if (n > (std::uint64_t(1) << 32))
+        throw std::runtime_error("checkpoint read failed (corrupt size)");
+    v.resize(n);
+    if (n) rd(f, v.data(), n * sizeof(T));
+}
+
+} // namespace ckdetail
+
+inline void writeRunCheckpoint(const std::string& path,
+                               const RunCheckpoint& c) {
+    using namespace ckdetail;
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr)
+        throw std::runtime_error("cannot write checkpoint: " + path);
+    const TreeState& s = c.tree;
+    const TreeHeader h{MAGIC, VERSION_TREE, std::int32_t(s.base.size()),
+                       std::int32_t(s.levels.size()), c.steps, c.frame,
+                       std::int32_t(s.stepCounts.size()),
+                       std::int32_t(c.bodies.size()), c.t, s.tGeo, s.horizon};
+    wr(f, &h, sizeof(h));
+    wrVec(f, s.stepCounts);
+    wrVec(f, c.bodies);
+    wrVec(f, s.base);
+    wrVec(f, s.baseGeo);
+    for (const auto& L : s.levels) {
+        const std::uint64_t n = L.size();
+        wr(f, &n, sizeof(n));
+        for (const TreeState::Patch& p : L) {
+            const std::int32_t b[2] = {p.bi, p.bj};
+            wr(f, b, sizeof(b));
+            wrVec(f, p.q);
+            wrVec(f, p.geo);
+        }
+    }
+    if (std::fclose(f) != 0 || std::rename(tmp.c_str(), path.c_str()) != 0)
+        throw std::runtime_error("checkpoint write failed: " + path);
+}
+
+inline RunCheckpoint readRunCheckpoint(const std::string& path) {
+    using namespace ckdetail;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr)
+        throw std::runtime_error("cannot open checkpoint: " + path);
+    struct Close {
+        FILE* f;
+        ~Close() { std::fclose(f); }
+    } closer{f};
+    TreeHeader h{};
+    rd(f, &h, sizeof(h));
+    if (h.magic != MAGIC)
+        throw std::runtime_error("not a machmallow checkpoint: " + path);
+    if (h.version != VERSION_TREE)
+        throw std::runtime_error(
+            "checkpoint " + path + " was written by a 2-level run (or an "
+            "older version): it cannot restart this case");
+    RunCheckpoint c;
+    c.t = h.t;
+    c.steps = h.steps;
+    c.frame = h.frame;
+    TreeState& s = c.tree;
+    s.tGeo = h.tGeo;
+    s.horizon = h.horizon;
+    rdVec(f, s.stepCounts);
+    rdVec(f, c.bodies);
+    rdVec(f, s.base);
+    rdVec(f, s.baseGeo);
+    if (h.nlevels < 0 || h.nlevels > 64)
+        throw std::runtime_error("checkpoint read failed (corrupt header)");
+    s.levels.resize(h.nlevels);
+    for (auto& L : s.levels) {
+        std::uint64_t n = 0;
+        rd(f, &n, sizeof(n));
+        if (n > (std::uint64_t(1) << 24))
+            throw std::runtime_error("checkpoint read failed (corrupt size)");
+        L.resize(n);
+        for (TreeState::Patch& p : L) {
+            std::int32_t b[2];
+            rd(f, b, sizeof(b));
+            p.bi = b[0];
+            p.bj = b[1];
+            rdVec(f, p.q);
+            rdVec(f, p.geo);
+        }
+    }
+    return c;
 }
 
 } // namespace mm
