@@ -85,7 +85,8 @@ characteristic non-reflecting BC remains in the backlog.
   disabled under `-DNDEBUG`. Configurable pool cap (`amr.max_patches`), by
   default sized to the device memory (~1/8 of the working set). Remaining:
   generalize this style to all gates. Point probes; multi-level checkpoint
-  (resume any run).
+  (resume any run: done for `AmrML` and `AmrGpuMLCut`, cf. "Multi-level
+  checkpoint" below).
 - [x] ~~**Verification by manufactured solutions (MMS)**~~ — done. The
   convergence study (`convergence`) covered the smooth EULER order (entropy
   wave, isentropic vortex); no gate verified the order of the VISCOUS
@@ -1186,7 +1187,8 @@ normal velocity, slip). First brick laid:
   the first steps, 1.3 to 1.6 times the momentum the fluid actually receives.
   With an imposed lateral speed of 1e-6 and more the CPU and the GPU agree
   again. The gates free the box along y only and the oblique body in x and
-  y. Not done: rotation, wall state at 2nd order in the force, restart.
+  y. Not done then: rotation, wall state at 2nd order in the force, restart
+  (rotation and restart done since).
 - **Rotating bodies, prescribed or free** ✅ (`feature/body-rotation`; gates
   `body_rotation` CI CPU, `body_rotation_gpu` CI GPU, `casedef_test` gate
   10; case `cases/rocket_tilt.ini`). `[solid] spin.N = omega` turns region N
@@ -1235,8 +1237,8 @@ normal velocity, slip). First brick laid:
   sideways drift 0.065 at t = 3. 9404 steps in 439 s, against 236 s for
   `rocket_free.ini`: the geometry of a rotating step costs about as much as
   the rest of the step (16 poses, 8 clips per face).
-  Not done: several free bodies in contact, restart, a cheaper geometry for
-  the rotating steps.
+  Not done: several free bodies in contact, a cheaper geometry for the
+  rotating steps (restart: done since, cf. "Multi-level checkpoint").
 - **Lateral force of a symmetric body that blows, wherever it sits in the
   cells** ✅ (`fix/sliver-cells-jet-corner`; gate 5 of `body_dynamics`).
   Follow-up of the "known limit" of the free bodies above: box that blows,
@@ -1280,6 +1282,49 @@ normal velocity, slip). First brick laid:
     (-1.2e-3 on 32 cells, -1.7e-3 on 64): not understood, not kept.
   Not done: two states (or a closed face) for a cell cut in two by a corner
   of the body, which is what would remove the jump.
+- **Multi-level checkpoint, restart of free bodies** ✅
+  (`feature/free-body-restart`; gates `checkpoint_tree` CI CPU,
+  `checkpoint_tree_gpu` and `tools/restart_check.sh` CI GPU). `restart` was
+  limited to the 2-level classes; the moving and free bodies run on the
+  multi-level ones.
+  - `amr/TreeState.hpp`: snapshot of a hierarchy between two base steps,
+    taken and restored by `AmrML` and `AmrGpuMLCut` (`snapshot`, `restore`
+    on an object just constructed: no init). State of every grid with its
+    ghosts, patches of each level in order, regrid counters; with moving
+    bodies, the geometry of every grid plus the time and look-ahead of the
+    last regrid (a grid keeps the end geometry of its last step, which
+    cannot be built again from that time).
+  - `io/Checkpoint.hpp`: file format v3 (`RunCheckpoint`: hierarchy, time,
+    base steps done, frames written, state of the free bodies —
+    `BodyDynamics::state`: offset, velocity, angle, spin, mass, inertia,
+    held, and the accelerations of the last update that limit the time
+    step). Written to a temporary file, then renamed.
+  - Runner: `restart` on the multi-level classes; `output.checkpoint_every
+    = K` (the same file every K base steps); the gentle start of the first
+    10 steps and `output.every` count the steps from the start of the whole
+    run; frames numbered on; `_body.csv` continued without the lines past
+    the checkpoint.
+  - BUG found by the gate, GPU: the ghosts of a NEW patch held what the
+    last patch of its pool slot had left, until their first fill. Never
+    read before that fill (lock-step gates unchanged), but the content of
+    the buffers depended on the history of the pool: 264 values out of
+    1e5 differed after a restart. A new patch now starts from zeroed
+    ghosts, as on the CPU.
+  - Gates: 22 + 22 steps against 44 (restart between two regrids), numbers
+    that differ between the two final snapshots: 0, CPU (free body that
+    blows and turns, bar spinning at a prescribed rate, body at rest that
+    blows, blast without body in MUSCL and WENO5; 3 levels) and GPU (the
+    three with bodies); hierarchy changed after the restart. Sensitivity
+    checked by hand: without the regrid counters every case fails (266 to
+    32059 values), without the saved geometry the spinning bar fails (7737
+    values). Through the runner (`tools/restart_check.sh`): final
+    checkpoint files identical byte for byte and same end of `_body.csv`
+    for `rocket_tilt.ini` (cpu and hybrid, 30 + 30 steps),
+    `rocket_liftoff.ini` (30 + 30) and `rocket_free.ini` (150 + 150, past
+    the lift-off).
+  Not done: two gases; `AmrGpuML` (hybrid without cut cells, beyond 2
+  levels or WENO5); the diagnostics log (`[diagnostics]`) starts again at
+  a restart instead of going on.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
@@ -1287,7 +1332,7 @@ Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
 **characteristic non-reflecting outflow/inflow (NSCBC)** — demanded by both
 Blasius (ZPG top) AND the nozzle/jet (cf. lessons); Richardson tagging;
-multi-level checkpoint; perf (GPU pipelining, GPU ghost fill, multi-level
+multi-level checkpoint for `AmrGpuML` and two gases; perf (GPU pipelining, GPU ghost fill, multi-level
 syncs); point probes; ellipse/polygon regions; 4-quadrant 2D Riemann;
 refinement ratio 4; additional sources (Coriolis, heating); Metal System Trace
 (requires full Xcode).

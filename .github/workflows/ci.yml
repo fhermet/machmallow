@@ -46,6 +46,7 @@ jobs:
           ./build/cutcell_inject_moving
           ./build/body_dynamics
           ./build/body_rotation
+          ./build/checkpoint_tree
           ./build/reactor
           ./build/casedef_test
           for c in cases/*.ini; do ./build/run --check "$c"; done
@@ -78,6 +79,8 @@ jobs:
           ./build/cutcell_inject_moving_gpu
           ./build/body_dynamics_gpu
           ./build/body_rotation_gpu
+          ./build/checkpoint_tree_gpu
+          tools/restart_check.sh cases/rocket_tilt.ini 30
           ./build/run cases/piston_moving.ini
           ./build/immersed_gpu
           ./build/detonation

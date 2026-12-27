@@ -184,6 +184,12 @@ add_executable(body_dynamics_gpu src/drivers/body_dynamics_gpu.cpp)
 target_link_libraries(body_dynamics_gpu PRIVATE mm_metal)
 add_executable(body_rotation_gpu src/drivers/body_rotation_gpu.cpp)
 target_link_libraries(body_rotation_gpu PRIVATE mm_metal)
+# Multi-level checkpoint: restart against the run in one go, bit for bit.
+add_executable(checkpoint_tree src/drivers/checkpoint_tree.cpp)
+target_include_directories(checkpoint_tree PRIVATE src)
+add_executable(checkpoint_tree_gpu src/drivers/checkpoint_tree.cpp)
+target_compile_definitions(checkpoint_tree_gpu PRIVATE MM_CHECKPOINT_GPU)
+target_link_libraries(checkpoint_tree_gpu PRIVATE mm_metal)
 target_include_directories(cutcell_inject_moving_gpu PRIVATE src)
 
 add_executable(cutcell_gpu_ml src/drivers/cutcell_gpu_ml.cpp)

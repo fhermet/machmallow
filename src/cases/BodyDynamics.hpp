@@ -163,6 +163,37 @@ public:
         return bodyLoads(amr, now, motions(t), e, inj);
     }
 
+    // Checkpoint: what `advance` changes, in a fixed order (io/Checkpoint).
+    static constexpr int kStatePerBody = 10;
+    std::vector<double> state() const {
+        std::vector<double> s{tn, accel, alpha};
+        for (const Body& b : bodies)
+            for (double v : {b.ox, b.oy, b.vx, b.vy, b.mass, b.th, b.om,
+                             b.inertia, b.held ? 1.0 : 0.0,
+                             b.free ? 1.0 : 0.0})
+                s.push_back(v);
+        return s;
+    }
+    void setState(const std::vector<double>& s) {
+        if (s.size() != 3 + kStatePerBody * bodies.size())
+            throw std::runtime_error(
+                "checkpoint: its bodies are not those of the current case");
+        tn = s[0];
+        accel = s[1];
+        alpha = s[2];
+        for (std::size_t k = 0; k < bodies.size(); ++k) {
+            const double* v = &s[3 + kStatePerBody * k];
+            Body& b = bodies[k];
+            if ((v[9] != 0) != b.free)
+                throw std::runtime_error(
+                    "checkpoint: its bodies are not those of the current "
+                    "case");
+            b.ox = v[0]; b.oy = v[1]; b.vx = v[2]; b.vy = v[3];
+            b.mass = v[4]; b.th = v[5]; b.om = v[6]; b.inertia = v[7];
+            b.held = v[8] != 0;
+        }
+    }
+
     // End of the step [tn, t1]: the free bodies take the loads `L` of the
     // state at t1.
     void advance(double t1, const std::vector<BodyLoad>& L) {

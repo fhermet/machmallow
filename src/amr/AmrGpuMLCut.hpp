@@ -16,6 +16,7 @@
 // scatter path. Inviscid, single-gas (the cut path); no WENO / species / solid
 // mask (cut cells replace the staircase).
 
+#include "amr/TreeState.hpp"
 #include "amr/Amr2.hpp" // AmrConfig, cut helpers, limitedSlope, floorState
 #include "backend/metal/CutCell2DGpu.hpp"
 #include "core/Boundary.hpp"
@@ -250,7 +251,94 @@ public:
 
     void regrid() { regridFrom_(1); }
 
+    // ---- checkpoint (amr/TreeState.hpp), between two base steps ---------
+    TreeState snapshot() const {
+        TreeState s;
+        const GridRef b = coarseRef();
+        s.base.assign(b.q, b.q + std::size_t(b.totx()) * b.toty());
+        s.stepCounts = stepCounts_;
+        if (movingOn_()) {
+            s.baseGeo = baseGeo_.cell;
+            s.tGeo = tGeo_;
+            s.horizon = horizon_;
+        }
+        s.levels.resize(lvls_.size());
+        for (std::size_t k = 0; k < lvls_.size(); ++k)
+            for (const Patch& p : lvls_[k].patches) {
+                const GridRef g = patchRef(int(k) + 1, p);
+                s.levels[k].push_back(
+                    {p.bi, p.bj,
+                     std::vector<Cons>(g.q,
+                                       g.q + std::size_t(g.totx()) * g.toty()),
+                     movingOn_() ? p.geo.cell : std::vector<CellMoments>{}});
+            }
+        return s;
+    }
+    // On an object just constructed and wired (no init): the hierarchy and
+    // the state of `s`.
+    void restore(const TreeState& s) {
+        GridRef b = coarseRef();
+        if (s.base.size() != std::size_t(b.totx()) * b.toty() ||
+            s.levels.size() != lvls_.size() ||
+            s.stepCounts.size() != stepCounts_.size())
+            throw std::runtime_error(
+                "checkpoint: grid or levels differ from the current case");
+        std::copy(s.base.begin(), s.base.end(), b.q);
+        stepCounts_ = s.stepCounts;
+        tGeo_ = s.tGeo;
+        horizon_ = s.horizon;
+        buildBaseGeo_();
+        if (movingOn_()) {
+            setGeo_(baseGeo_, s.baseGeo);
+            coarse_.setGeometry(baseGeo_, x0_, y0_);
+        }
+        baseMvWin_ = MvWin{};
+        baseMvMaps_ = false;
+        for (Level& L : lvls_) {
+            L.patches.clear();
+            L.blockOf.assign(L.blockOf.size(), -1);
+            L.freeSlots.clear();
+            for (int sl = L.nbx * L.nby - 1; sl >= 0; --sl)
+                L.freeSlots.push_back(sl);
+            L.mvMaps = false;
+        }
+        for (std::size_t k = 0; k < lvls_.size(); ++k) {
+            Level& L = lvls_[k];
+            const int l = int(k) + 1;
+            for (const TreeState::Patch& sp : s.levels[k]) {
+                if (sp.bi < 0 || sp.bi >= L.nbx || sp.bj < 0 ||
+                    sp.bj >= L.nby)
+                    throw std::runtime_error("checkpoint: patch out of range");
+                if (sp.q.size() != std::size_t(ptx_) * ptx_)
+                    throw std::runtime_error(
+                        "checkpoint: amr.block differs from the current case");
+                Patch p = makePatch_(l, sp.bi, sp.bj);
+                const GridRef g = patchRef(l, p);
+                std::copy(sp.q.begin(), sp.q.end(), g.q);
+                if (movingOn_()) {
+                    setGeo_(p.geo, sp.geo);
+                    L.pool->setPoolGeometry(p.slot, p.geo,
+                                            x0_ + p.ci0 * dxAt_(l - 1),
+                                            y0_ + p.cj0 * dyAt_(l - 1));
+                }
+                L.blockOf[std::size_t(sp.bj) * L.nbx + sp.bi] =
+                    int(L.patches.size());
+                L.patches.push_back(std::move(p));
+            }
+        }
+        if (!checkNesting())
+            throw std::runtime_error("checkpoint: levels are not nested");
+    }
+
 private:
+    static void setGeo_(cutcell::Geometry& geo,
+                        const std::vector<CellMoments>& cell) {
+        if (cell.size() != geo.cell.size())
+            throw std::runtime_error(
+                "checkpoint: no moving-body geometry (saved without moving "
+                "bodies?)");
+        geo.cell = cell;
+    }
     Real dxAt_(int l) const { return dxc_ / Real(1 << l); }
     Real dyAt_(int l) const { return dyc_ / Real(1 << l); }
     int nxAt_(int l) const { return nx_ << l; }
@@ -1712,6 +1800,10 @@ private:
         Patch p{bi, bj, ci0, cj0, slot, {}, {}};
         const Patch* home = l >= 2 ? ownerAt_(l - 1, ci0, cj0) : nullptr;
         const GridRef g = patchRef(l, p);
+        // the slot holds what its last patch left: the ghosts start from
+        // zero, as on the CPU, so the content of a new patch does not depend
+        // on the history of the pool (checkpoint: bit-for-bit restart)
+        std::fill(g.q, g.q + std::size_t(ptx_) * ptx_, Cons{0, 0, 0, 0});
         for (int j = NG; j < NG + nf_; ++j)
             for (int i = NG; i < NG + nf_; ++i) {
                 const int gfi = 2 * ci0 + (i - NG);
