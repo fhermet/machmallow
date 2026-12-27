@@ -361,10 +361,12 @@ displacement of the centre from the case file; `theta`: angle the body has
 turned by). `tools/schlieren_video.py --solid-case` reads it to place and
 turn the body in each frame.
 
-Leave a symmetric body lying on grid lines free along its axis only (`mass.N
-= M y`): free sideways too, nothing but rounding decides which way it drifts,
-and the first cells its side walls uncover next to the jet push it further
-(cf. ROADMAP). Cases: `cases/rocket_free.ini`, `cases/rocket_tilt.ini` (the
+Leave a body that is exactly symmetric and lying on grid lines free along its
+axis only (`mass.N = M y`): free sideways too, nothing but rounding decides
+which way it leaves. The lateral force the cells at the lips of its outlet
+then give it is small (a first-order error: 0.2 % of the thrust with 8 cells
+across the outlet, 0.05 % with 32) but not reproducible from one machine or
+backend to the other (cf. ROADMAP). Cases: `cases/rocket_free.ini`, `cases/rocket_tilt.ini` (the
 same rocket with its centre of mass off the axis of the thrust: it tilts and
 veers); gates `body_dynamics`, `body_dynamics_gpu`, `body_rotation`,
 `body_rotation_gpu`, `casedef_test`.

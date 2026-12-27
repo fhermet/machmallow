@@ -616,7 +616,8 @@ struct InjCell {
 // and receives the injection (the flux redistribution spreads it).
 namespace injdetail {
 // Adds weight * (length of each piece inside each interior cell) * n to
-// (ax, ay), for the cells `accept(id)` keeps; pieces shifted by (sx, sy).
+// (ax, ay), for the cells `accept(id, piece)` keeps; pieces shifted by (sx,
+// sy).
 template <class Accept>
 inline void accumulate(const Grid& g, const std::vector<InjEdge>& edges,
                        const Lattice& base, double sx, double sy, double weight,
@@ -663,7 +664,7 @@ inline void accumulate(const Grid& g, const std::vector<InjEdge>& edges,
                 const double l = (t1 - t0) * len;
                 if (!(l > 1e-5 * dxl)) continue; // (a corner grazing a cell)
                 const std::size_t id = std::size_t(j) * totx + i;
-                if (!accept(id)) continue;
+                if (!accept(id, e)) continue;
                 if (ax[id] == 0 && ay[id] == 0) hit.push_back(id);
                 ax[id] += weight * l * e.nx;
                 ay[id] += weight * l * e.ny;
@@ -702,10 +703,18 @@ inline std::vector<InjCell> buildInjection(const Grid& g,
     std::vector<std::array<Real, 2>> rot;
     injdetail::accumulate(
         g, edges, base, 0, 0, 1, geo.totx,
-        [&](std::size_t id) {
-            // not a cut cell: the other side of a face
+        [&](std::size_t id, const InjEdge& e) {
+            // The cell must hold fluid and its wall (closure of its
+            // apertures) must face the way of the piece. A piece ON a cell
+            // face touches two cells: the one on the solid side has no
+            // fluid — or, at the end of the piece, it is a sliver along the
+            // NEXT wall of the body (alive, with a wall of its own, but not
+            // this one): taking it too would blow the end of the piece twice.
             const CellMoments& m = geo.cell[id];
-            return m.vol > Real(1e-9) && m.eb.area > Real(1e-9);
+            if (!(m.vol > Real(1e-9))) return false;
+            const double sx = (double(m.apXhi) - double(m.apXlo)) * double(g.dy);
+            const double sy = (double(m.apYhi) - double(m.apYlo)) * double(g.dx);
+            return sx * e.nx + sy * e.ny > 1e-7 * double(g.dx);
         },
         ax, ay, hit, &rot);
     return injdetail::collect(geo.totx, ax, ay, hit, rot);
@@ -984,7 +993,7 @@ inline std::vector<InjCell> buildInjectionMoving(
             injdetail::accumulate(
                 g, one, base, turns ? 0.0 : s * dx, turns ? 0.0 : s * dy,
                 weight, M.g0.totx,
-                [&](std::size_t id) {
+                [&](std::size_t id, const InjEdge&) {
                     // alive, and its averaged wall (closure of the averaged
                     // apertures, as moving::rate) faces the way of the piece:
                     // a piece ON a cell face touches two cells, and the one

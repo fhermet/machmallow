@@ -1237,6 +1237,49 @@ normal velocity, slip). First brick laid:
   the rest of the step (16 poses, 8 clips per face).
   Not done: several free bodies in contact, restart, a cheaper geometry for
   the rotating steps.
+- **Lateral force of a symmetric body that blows, wherever it sits in the
+  cells** ✅ (`fix/sliver-cells-jet-corner`; gate 5 of `body_dynamics`).
+  Follow-up of the "known limit" of the free bodies above: box that blows,
+  shifted by a fraction of a cell in x and y, lateral force / thrust and
+  mass rate.
+  - BUG, static injection (`cutcell::buildInjection`, since `inject.N`): an
+    outlet lying ON a grid line whose side walls are not on one. A piece on
+    a cell face touches two cells; the one on the solid side was taken for
+    dead, but at each end of the piece it is a sliver along the next wall of
+    the body — alive, with a wall of its own — and the end of the piece was
+    blown twice: mass rate + h / L (+12 % with 8 cells across the outlet),
+    lateral force 8 % of the thrust (asymmetric: the two ends are not cut
+    alike), and as much momentum given sideways to the gas. The cell must
+    now have its wall FACING the piece (closure of its apertures . n > 0),
+    as the moving path already asked. The force integral of the free bodies
+    uses that function: it was off the same way while the outlet was on its
+    grid line. `rocket_ignition.ini` was not concerned (its nozzle walls
+    lean over the cells above the lips, whose face on the exit plane is
+    closed): its mass rate is 0.423 for 0.42 before and after.
+  - What is left is a 1st-order error of the two cells at the lips of the
+    outlet: lateral force 2.2e-3 of the thrust with 8 cells across the
+    outlet, 9e-4 with 16, 4e-4 with 32; mass rate to 9e-7. Such a cell holds
+    two pieces of fluid that only meet at the corner of the body — the thin
+    layer under the outlet, full of jet, and the sliver along the side wall
+    — with ONE state: the side wall takes the pressure of the jet over one
+    cell face, and the jet leaks through the face of the sliver. The force
+    jumps from 0 to that value as soon as a side wall leaves its grid line
+    (hence the sign decided by rounding for a body exactly on the grid), and
+    changes sign with the position in the cell: it holds the body near its
+    grid lines, with 5e-4 of the thrust at the resolution of
+    `rocket_free.ini` (32 fine cells across the nozzle).
+  - Symmetric box free in x and y (gate case of `body_dynamics_gpu`): the
+    CPU and the GPU still leave on opposite sides, lateral speed +-3e-4 for
+    an axial 0.65. The state gap of 0.5 noted above compares sliver cells
+    that exist on one side only; it says nothing of the flow. Lock-step
+    gates keep the box free along its axis.
+  - Tried and dropped: wall state of the neighbour for what is left of the
+    wall in a lip cell (injection and force integral). The momentum given
+    sideways to the gas falls from 4.0e-3 to 3e-4 of the thrust, but the
+    force on the body changes sign and does not fall with the cell size
+    (-1.2e-3 on 32 cells, -1.7e-3 on 64): not understood, not kept.
+  Not done: two states (or a closed face) for a cell cut in two by a corner
+  of the body, which is what would remove the jump.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
