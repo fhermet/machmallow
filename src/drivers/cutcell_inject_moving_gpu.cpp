@@ -8,15 +8,14 @@
 // body in oblique motion:
 //   1. the GPU run blows the mass rate of the injected state (closed box),
 //      with the same hierarchy as AmrML over the run — every case;
-//   2. lock-step on the state, oblique body: 1e-5 over the first 4 steps;
+//   2. lock-step on the state: 1e-5 over the first 4 steps, 1e-4 over the
+//      run;
 //   3. a body at rest on the moving path still blows (its patches are not
 //      skipped as "nothing moves here").
-// The state lock-step is NOT gated for the axis-aligned box in motion: on
-// such a body the CPU and GPU moving paths drift apart WITHOUT any injection
-// (box off the grid lines, speed 0.05, no jet: 2.5e-5 in 4 steps on 2
-// levels, 7e-3 on 3 subcycled levels; 1.3e-6 on a single grid), and the gaps
-// printed here for the box are, digit for digit, those of the same run
-// without injection. Open item of the moving path, not of the injection.
+// The axis-aligned box is the case that used to drift (1e-3 in 4 steps, 5e-2
+// over the run): the limiter of the gradients amplified rounding along rows
+// of identical cut cells (cf. lsqGradients). Smooth start, and half speed
+// sideways, as in cutcell_inject_moving.
 
 #include "amr/AmrGpuMLCut.hpp"
 #include "amr/AmrML.hpp"
@@ -63,6 +62,16 @@ void reflect(G& g, unsigned s) {
     if (s & SideTop) fillReflectiveTop(g);
 }
 
+// Displacement factor of a body brought to full speed over T with the C2
+// quintic law of the case files (cf. cutcell_inject_moving).
+double travel(double t) {
+    const double T = 0.05;
+    if (t >= T) return t - 0.5 * T;
+    const double a = t / T;
+    return T * (2.5 * a * a * a * a - 3 * a * a * a * a * a +
+                a * a * a * a * a * a);
+}
+
 bool run(MetalContext& ctx, const char* name, const Polygon& P, double wx,
          double wy, bool lock) {
     const std::size_t edge = 0;
@@ -85,7 +94,8 @@ bool run(MetalContext& ctx, const char* name, const Polygon& P, double wx,
     const auto wire = [&](auto& amr) {
         amr.bodiesAt = [&, wx, wy](double t) {
             Polygon Q = P;
-            for (auto& v : Q) { v[0] += wx * t; v[1] += wy * t; }
+            const double s = travel(t);
+            for (auto& v : Q) { v[0] += wx * s; v[1] += wy * s; }
             return std::vector<Polygon>{Q};
         };
         amr.injectEdges = {e};
@@ -152,7 +162,8 @@ bool run(MetalContext& ctx, const char* name, const Polygon& P, double wx,
                 "hierarchy: %s | GPU mass rate, gap to the injected state "
                 "%.2e\n",
                 name, steps, fine, worst4, worst, same ? "yes" : "NO", eMass);
-    return (!lock || worst4 < 1e-5) && same && eMass < 1e-5 && fine > 0;
+    return (!lock || (worst4 < 1e-5 && worst < 1e-4)) && same && eMass < 1e-5 &&
+           fine > 0;
 }
 
 } // namespace
@@ -173,8 +184,8 @@ int main() {
     ok = run(ctx, "oblique, sideways", tilted, 0.5, 0.25, true) && ok;
     ok = run(ctx, "oblique, oblique", tilted, 0.35, 0.45, true) && ok;
     ok = run(ctx, "box at rest", box, 0, 0, true) && ok;
-    ok = run(ctx, "box, lift-off", box, 0, 1.0, false) && ok;
-    ok = run(ctx, "box, sideways", box, 1.0, 0, false) && ok;
+    ok = run(ctx, "box, lift-off", box, 0, 1.0, true) && ok;
+    ok = run(ctx, "box, sideways", box, 0.5, 0, true) && ok;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

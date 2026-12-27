@@ -1116,23 +1116,36 @@ normal velocity, slip). First brick laid:
   levels, 7e-3 on 3 subcycled levels (oblique body: 5e-7). Not the GPU ghost
   fill (same with `mvCpuGhosts`), not the regrid. Each path stays
   conservative; the lock-step of the gate is therefore on the oblique body.
-  CAUSE FOUND (`fix/moving-aligned-lockstep`), not fixed yet: the
-  Barth-Jespersen limiter of `lsqGradients` / `ccGradBody` applies ONE
-  factor to both components of the gradient. A cell along an aligned wall
-  is a local extremum (no neighbour across the wall), so any lateral slope
-  beyond the tolerance (2e-6) cancels the whole gradient, its wall-normal
-  part included, with a factor tol/|d|: rounding in the lateral slope moves
-  it by several percent. Limiter off on both sides: gap over 8 steps 1.3e-3
-  -> 5e-7. It is also a defect of the scheme itself, CPU and GPU alike: the
-  uniform row under the flat face grows a 4e-4 density oscillation in two
-  steps. Trial fix (one factor per direction against the axis neighbours,
-  then one factor at the diagonal neighbours): gap 3e-7, oscillation gone,
-  lock-step of the aligned box with injection 4e-7 (2e-6 over the run) —
-  but the wall-normal gradient it keeps feeds the UNBOUNDED extrapolation
-  to the EB centroid, which the old limiter was hiding: negative pressures
-  in the injecting cells of a body moving into its jet (mass rate off by
-  1e-2), tunnel gate 10 times worse (mass 2.3e-5 -> 2.8e-4, enthalpy
-  9.6e-4 -> 4.3e-3). Needs a bound on the wall extrapolation as well.
+  FIXED (`fix/moving-aligned-lockstep`). Cause: the Barth-Jespersen
+  limiter of `lsqGradients` / `ccGradBody` applies ONE factor to both
+  components of the gradient. A cell along an aligned wall is a local
+  extremum (no neighbour across the wall), so any lateral slope beyond the
+  tolerance (2e-6) cancelled the whole gradient, its wall-normal part
+  included, with a factor tol/|d|: rounding in the lateral slope moved it by
+  several percent. It was also a defect of the scheme itself, CPU and GPU
+  alike: the uniform row under a flat face grew a 4e-4 density oscillation
+  in two steps. Fix, on both sides:
+  - the tolerance gets a part proportional to the variation over the
+    neighbourhood (2 %), capped at 0.5 % of the local scale so the limiter
+    stays strict across a strong shock (uncapped: the Mach 2 cylinder gates
+    fail; capped at 0.04 %: the drift is back);
+  - an injecting cell is reconstructed at 1st order (static and moving
+    paths): its upstream neighbour is the injected state, and the one-sided
+    slope towards the jet and its shock, which the old limiter happened to
+    cancel, drains the cell.
+  Lock-step of the aligned box with injection: 1.5e-3 -> 3e-7 over 4 steps,
+  5e-2 -> 3e-6 over the run; now gated on every case of
+  `cutcell_inject_moving_gpu` (1e-5 / 1e-4). Tunnel gate unchanged (mass
+  3.1e-5, enthalpy 9.7e-4).
+  Tried and dropped: one factor per direction (lock-step fine, but mass lost
+  at the floors in the jet cases and tunnel gate 10 times worse), with or
+  without a one-sided minmod bound next to the walls.
+  The old limiter made the aligned walls 1st order by accident, and one gate
+  case relied on it: a box sliding sideways at Mach 0.85 with its jet. The
+  wall cells in the wake of its trailing face, next to the corner the jet
+  leaves from, are close to a vacuum (p = 0.04) and end at the floors, even
+  with a smooth start. The gates now start the bodies with the quintic ramp
+  and that case runs at half speed (0.75 still fails on 2 levels).
   (2) A sharp body started AT ONCE near Mach 1 digs to the density floor at
   its lee corner (mass loss 2e-3, single grid included): use `ramp.N`.
   (3) While the nozzle exit plane leaves its grid line (first 1e-6 of

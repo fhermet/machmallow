@@ -314,6 +314,13 @@ private:
             cutcell::Lattice{double(x0_), double(y0_), double(dxc_),
                              double(dyc_)});
     }
+    // an injecting cell is reconstructed at 1st order (cf. AmrML)
+    static void noInjSlope_(const GridRef& g,
+                            const std::vector<cutcell::InjCell>& cells,
+                            Cons* gx, Cons* gy) {
+        for (const cutcell::InjCell& c : cells)
+            gx[g.idx(c.i, c.j)] = gy[g.idx(c.i, c.j)] = Cons{0, 0, 0, 0};
+    }
     // D^c of grid `g` (shared buffer `Dc`) += the injection of its cells
     void inject_(const GridRef& g, const cutcell::Geometry& geo,
                  const Cons* gx, const Cons* gy,
@@ -546,6 +553,10 @@ private:
                 }
             dev->packMoving(u.M, g.x0, g.y0, u.own.data(), u.sides,
                             dev->mvMom(u.slot), pk.i0, pk.i1, pk.j0, pk.j1);
+            // injecting cells: no slope (mv_grad reads the mark; the cells
+            // that stop blowing are in the window just packed, mark cleared)
+            for (const cutcell::InjCell& c : u.inj)
+                dev->mvMom(u.slot)[g.idx(c.i, c.j)].pad0 = 1.0f;
         }
 
         const auto refill = [&](double tt, Real th) {
@@ -1028,9 +1039,12 @@ private:
     // (one synchronisation) only where it changes something.
     void baseDivO2_() {
         std::function<void()> afterGrad, afterDc;
-        if (cfg_.mu > 0)
+        if (cfg_.mu > 0 || !baseInj_.empty())
             afterGrad = [&] {
-                fillBaseGradGhosts_(coarse_.gdxData(), coarse_.gdyData());
+                noInjSlope_(coarseRef(), baseInj_, coarse_.gdxData(),
+                            coarse_.gdyData());
+                if (cfg_.mu > 0)
+                    fillBaseGradGhosts_(coarse_.gdxData(), coarse_.gdyData());
             };
         if (cfg_.periodicX || !baseInj_.empty())
             afterDc = [&] {
@@ -1134,6 +1148,9 @@ private:
     void fineDivergenceO2_(int l, const std::vector<int>& active) {
         Level& L = lvls_[l - 1];
         L.pool->gradPhasePool(active);
+        for (const Patch& p : L.patches)
+            noInjSlope_(patchRef(l, p), p.inj, L.pool->poolGdx(p.slot),
+                        L.pool->poolGdy(p.slot));
         for (const Patch& p : L.patches) fillPatchGradGhosts_(l, p);
         L.pool->dcO2PhasePool(active);
         for (const Patch& p : L.patches)

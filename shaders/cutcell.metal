@@ -252,11 +252,13 @@ inline void ccGradBody(device const float4* q, device const float* vol, int vs,
             const float gy = (Sxx * by[c] - Sxy * bx[c]) / det;
             // tolerance of a few tens of ulp: an exact bound flips the
             // limiter on rounding (cf. lsqGradients)
-            const float tol =
+            // + 2 % of the local variation, capped (cf. lsqGradients)
+            const float scale =
                 (c == 1 || c == 2)
-                    ? 2e-6f * (fabs(wc.y) + fabs(wc.z) +
-                               sqrt(GAMMA * wc.w / wc.x))
-                    : 2e-6f * min(whi[c], wlo[c]);
+                    ? fabs(wc.y) + fabs(wc.z) + sqrt(GAMMA * wc.w / wc.x)
+                    : min(whi[c], wlo[c]);
+            const float tol = 2e-6f * scale +
+                              0.02f * min(whi[c] - wlo[c], 0.25f * scale);
             float phi = 1.0f;
             for (int dj = -1; dj <= 1; ++dj)
                 for (int di = -1; di <= 1; ++di) {
@@ -596,7 +598,7 @@ struct MVMom {
     float wx, wy;              // wall velocity
     float cx0, cy0, cx1, cy1;  // EB centroid - cell centre, on g0 / g1
     int flags;                 // MV_* bits
-    float pad0, pad1;
+    float pad0, pad1;          // pad0 != 0: injecting cell, no gradient
 };
 constant int MV_OWN = 1;     // interior or sibling-owned ghost
 constant int MV_ALIVE = 2;   // holds fluid at t^n or t^{n+1}
@@ -783,6 +785,10 @@ kernel void mv_grad(device const float4* q [[buffer(0)]],
                     uint2 g [[thread_position_in_grid]]) {
     ccGradBody(q, M, 16, P.stage, Gdx, Gdy, P.tx, P.dx, P.dy, 0,
                int(g.x) + NG, int(g.y) + NG);
+    const int id = (int(g.y) + NG) * P.tx + int(g.x) + NG;
+    if (M[id * 16 + 14] != 0.0f) { // injecting cell: no slope
+        Gdx[id] = float4(0.0f); Gdy[id] = float4(0.0f);
+    }
 }
 kernel void mv_flux_x(device const float4* q [[buffer(0)]],
                       device const MVMom* M [[buffer(1)]],
@@ -880,6 +886,11 @@ kernel void mv_grad_pool(device const float4* q [[buffer(0)]],
                          uint3 g [[thread_position_in_grid]]) {
     ccGradBody(q, M, 16, P.stage, Gdx, Gdy, P.tx, P.dx, P.dy,
                int(slots[g.z]) * P.stride, int(g.x) + NG, int(g.y) + NG);
+    const int id = int(slots[g.z]) * P.stride + (int(g.y) + NG) * P.tx +
+                   int(g.x) + NG;
+    if (M[id * 16 + 14] != 0.0f) { // injecting cell: no slope
+        Gdx[id] = float4(0.0f); Gdy[id] = float4(0.0f);
+    }
 }
 kernel void mv_flux_x_pool(device const float4* q [[buffer(0)]],
                            device const MVMom* M [[buffer(1)]],

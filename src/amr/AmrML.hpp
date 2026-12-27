@@ -579,7 +579,10 @@ private:
     // true domain walls), Dc ghosts from siblings, hybrid + FRD scatter.
     void cutFineDivergenceO2_(int l) {
         std::vector<Patch>& ps = lvls_[l - 1].patches;
-        for (Patch& p : ps) p.cutGrad = lsqGradients(p.grid, p.geo);
+        for (Patch& p : ps) {
+            p.cutGrad = lsqGradients(p.grid, p.geo);
+            noInjSlope_(p.grid, p.inj, p.cutGrad);
+        }
         for (Patch& p : ps) fillPatchGradGhosts_(l, p);
         for (Patch& p : ps) {
             p.cutDc = cutCellDcO2(p.grid, p.geo, p.cutGrad, p.Fx, p.Fy,
@@ -596,6 +599,16 @@ private:
     // parent-interpolation fraction at the end of this level's step. Leaves the
     // TIME-AVERAGED extensive fluxes (0.5*(F1+F2)) in the flux registers, so the
     // existing refluxBackOut_/refluxFineApply_ stay conservative.
+    // An injecting cell is reconstructed at 1st order: its upstream neighbour
+    // is the injected state, which it holds once the piece blows, and its
+    // only fluid neighbour across is downstream (the jet, its shock) — a
+    // one-sided slope towards it drains the cell.
+    static void noInjSlope_(const Grid& g,
+                            const std::vector<cutcell::InjCell>& cells,
+                            std::vector<PrimGrad>& grad) {
+        for (const cutcell::InjCell& c : cells)
+            grad[g.idx(c.i, c.j)] = PrimGrad{};
+    }
     std::vector<Cons> baseDcO2_(const std::vector<PrimGrad>& grad) {
         std::vector<Cons> Dc =
             cutCellDcO2(base, baseGeo_, grad, baseFx_, baseFy_,
@@ -606,6 +619,7 @@ private:
     void advanceCutLevelO2_(int l, Real dt, double tS2, Real thetaS2) {
         if (l == 0) {
             auto grad = lsqGradients(base, baseGeo_);
+            noInjSlope_(base, baseInj_, grad);
             fillBaseGradGhosts_(grad);
             const std::vector<Cons> D1 = baseHybridD_(baseDcO2_(grad));
             std::vector<Cons> F1x = baseFx_, F1y = baseFy_;
@@ -613,6 +627,7 @@ private:
             applyCutUpdate(base, baseGeo_, D1, dt);
             fillPhysicalGhosts(base, tS2);
             grad = lsqGradients(base, baseGeo_);
+            noInjSlope_(base, baseInj_, grad);
             fillBaseGradGhosts_(grad);
             const std::vector<Cons> D2 = baseHybridD_(baseDcO2_(grad));
             rk2Combine_(base, baseGeo_, rkB0_, D2, dt);
@@ -719,8 +734,10 @@ private:
         };
         const auto gradients = [&](bool end) {
             if (!o2) return;
-            for (Unit& u : us)
+            for (Unit& u : us) {
                 *u.grad = lsqGradients(*u.g, end ? u.s->M.g1 : u.s->M.g0);
+                noInjSlope_(*u.g, u.s->inj, *u.grad);
+            }
             for (Unit& u : us) {
                 if (u.p) fillPatchGradGhosts_(l, *u.p);
                 else fillBaseGradGhosts_(*u.grad);

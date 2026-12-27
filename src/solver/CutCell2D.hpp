@@ -117,13 +117,30 @@ inline std::vector<PrimGrad> lsqGradients(const Grid& g,
                     // relative to the smaller bound, so the reconstruction
                     // stays positive next to a vacuum; velocities: relative
                     // to the signal speed.
-                    const double tol =
+                    //
+                    // The tolerance also has a part proportional to the
+                    // variation over the neighbourhood (2 %): a cell along an
+                    // axis-aligned wall is a local extremum (no neighbour
+                    // across the wall), so the least lateral slope beyond the
+                    // tolerance cancels the whole gradient, its wall-normal
+                    // part included, with a factor tol/|d|. With a tolerance
+                    // of a few ulp that factor moves by several percent on
+                    // rounding (CPU and GPU drift apart: 1e-3 in 8 steps) and
+                    // a uniform row under a flat wall grows 4e-4 wiggles in
+                    // two steps. That part is capped at 0.5 % of the scale of
+                    // the first one, so the limiter stays strict next to a
+                    // vacuum and across a strong shock (uncapped, the Mach 2
+                    // cylinder gates fail; capped at 0.04 %, the drift comes
+                    // back: 1.6e-2 over a run).
+                    const double scale =
                         (c == 1 || c == 2)
-                            ? 2e-6 * (std::fabs(double(wc.u)) +
-                                      std::fabs(double(wc.v)) +
-                                      double(soundSpeed(wc)))
-                            : 2e-6 * std::min(double(whip[c]),
-                                              double(wlop[c]));
+                            ? std::fabs(double(wc.u)) + std::fabs(double(wc.v)) +
+                                  double(soundSpeed(wc))
+                            : std::min(double(whip[c]), double(wlop[c]));
+                    const double tol =
+                        2e-6 * scale +
+                        0.02 * std::min(double(whip[c]) - double(wlop[c]),
+                                        0.25 * scale);
                     double phi = 1.0;
                     for (int dj = -1; dj <= 1 && limited; ++dj)
                         for (int di = -1; di <= 1; ++di) {
