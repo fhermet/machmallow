@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 
 namespace {
@@ -388,6 +389,15 @@ AmrConfig amrConfigFrom(const Config& cfg) {
     a.maxLevels = cfg.getInt("amr.levels", 2);
     a.tagThreshold = Real(cfg.getReal("amr.tag_threshold", 0.08));
     a.tagVelocity = Real(cfg.getReal("amr.tag_velocity", 0));
+    if (cfg.has("amr.refine_box")) {
+        std::istringstream is(cfg.requireString("amr.refine_box"));
+        double b[4], extra;
+        if (!(is >> b[0] >> b[1] >> b[2] >> b[3]) || (is >> extra) ||
+            !(b[1] > b[0]) || !(b[3] > b[2]))
+            throw std::runtime_error(
+                "[amr] refine_box = x0 x1 y0 y1 (x1 > x0, y1 > y0)");
+        for (int k = 0; k < 4; ++k) a.tagBox[k] = Real(b[k]);
+    }
     a.regridEvery = cfg.getInt("amr.regrid_every", 4);
     a.maxPatches = cfg.getInt("amr.max_patches", 0); // 0 = auto (hybrid)
     a.subcycle = cfg.getBool("amr.subcycle", false);
@@ -551,6 +561,8 @@ int list() {
         "  [physics]  gravity = gx gy (split source ; reflective walls\n"
         "             become hydrostatic)\n"
         "  [amr]      enabled levels block tag_threshold tag_velocity\n"
+        "             refine_box = x0 x1 y0 y1 (no gradient tagging outside:\n"
+        "             the rest of the domain is a coarse buffer)\n"
         "             regrid_every subcycle max_patches (GPU pool cap ;\n"
         "             0 = auto from device memory)\n"
         "  [output]   frames prefix checkpoint checkpoint_every max_steps\n"

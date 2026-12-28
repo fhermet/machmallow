@@ -33,6 +33,16 @@ struct AmrConfig {
     int maxLevels = 2;          // total levels incl. base (AmrML only)
     Real tagThreshold = Real(0.03); // relative density gradient
     Real tagVelocity = 0;       // velocity jump / sound speed (0 = off)
+    // Refinement box (x0, x1, y0, y1): outside it the gradient criteria
+    // tag nothing (the bodies are still followed). The part of the domain
+    // outside the box stays at the base resolution: a cheap buffer between
+    // the region of interest and the sides. x1 <= x0: no box.
+    Real tagBox[4] = {0, 0, 0, 0};
+    bool inTagBox(Real x, Real y) const {
+        return tagBox[1] <= tagBox[0] ||
+               (x >= tagBox[0] && x <= tagBox[1] && y >= tagBox[2] &&
+                y <= tagBox[3]);
+    }
     int regridEvery = 4;
     int maxPatches = 0;         // GPU slot-pool capacity (0 = auto from
                                 // device memory; AmrGpuML only)
@@ -250,8 +260,11 @@ public:
                                           coarse.at(NG + im, NG + j).rho);
                 const Real ey = std::fabs(coarse.at(NG + i, NG + jp).rho -
                                           coarse.at(NG + i, NG + jm).rho);
-                bool t = std::max(ex, ey) / r0 > cfg_.tagThreshold;
-                if (!t && cfg_.tagVelocity > 0) {
+                // (gradient criteria: inside the refinement box only)
+                const bool inBox =
+                    cfg_.inTagBox(coarse.xc(NG + i), coarse.yc(NG + j));
+                bool t = inBox && std::max(ex, ey) / r0 > cfg_.tagThreshold;
+                if (inBox && !t && cfg_.tagVelocity > 0) {
                     const auto uOf = [&](int a, int b) {
                         const Cons& q = coarse.at(NG + a, NG + b);
                         return q.mx / std::max(q.rho, RHO_FLOOR);

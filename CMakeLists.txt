@@ -130,6 +130,10 @@ target_include_directories(bc_open PRIVATE src)
 # and conduction solutions.
 add_executable(bc_wall src/drivers/bc_wall.cpp)
 target_include_directories(bc_wall PRIVATE src)
+# Refinement box ([amr] refine_box): coarse buffer around the region of
+# interest, for a blast that is still leaving.
+add_executable(refine_box src/drivers/refine_box.cpp)
+target_include_directories(refine_box PRIVATE src)
 add_executable(body_rotation src/drivers/body_rotation.cpp)
 target_include_directories(body_rotation PRIVATE src)
 
@@ -196,6 +200,8 @@ add_executable(bc_open_gpu src/drivers/bc_open_gpu.cpp)
 target_link_libraries(bc_open_gpu PRIVATE mm_metal)
 add_executable(bc_wall_gpu src/drivers/bc_wall_gpu.cpp)
 target_link_libraries(bc_wall_gpu PRIVATE mm_metal)
+add_executable(refine_box_gpu src/drivers/refine_box_gpu.cpp)
+target_link_libraries(refine_box_gpu PRIVATE mm_metal)
 add_executable(body_species_gpu src/drivers/body_species_gpu.cpp)
 target_link_libraries(body_species_gpu PRIVATE mm_metal)
 add_executable(body_rotation_gpu src/drivers/body_rotation_gpu.cpp)

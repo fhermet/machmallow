@@ -1170,7 +1170,8 @@ private:
                           im = std::max(i - 1, 0);
                 const int jp = std::min(j + 1, base.ny - 1),
                           jm = std::max(j - 1, 0);
-                if (tagCell_(at, i, j, ip, im, jp, jm) ||
+                if ((cfg_.inTagBox(base.xc(NG + i), base.yc(NG + j)) &&
+                     tagCell_(at, i, j, ip, im, jp, jm)) ||
                     solBound_(base, i, j, ip, im, jp, jm) ||
                     cutBand_(baseGeo_, i, j) ||
                     movedBand_(baseGeo_, fut, i, j))
@@ -1192,7 +1193,8 @@ private:
                     // the +-1 stencil reads the ghost ring at patch
                     // edges — clamping there would blind the tagging to
                     // gradients straddling a patch seam
-                    if (tagCell_(at, i, j, i + 1, i - 1, j + 1, j - 1) ||
+                    if ((cfg_.inTagBox(p.grid.xc(NG + i), p.grid.yc(NG + j)) &&
+                         tagCell_(at, i, j, i + 1, i - 1, j + 1, j - 1)) ||
                         solBound_(p.grid, i, j, i + 1, i - 1, j + 1, j - 1) ||
                         cutBand_(p.geo, i, j) ||
                         movedBand_(p.geo, fut, i, j))

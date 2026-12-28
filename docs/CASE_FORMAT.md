@@ -433,6 +433,33 @@ over 61000 steps (rounding). Limits:
   law in time, no profile); one gas only (`mu > 0` excludes `[species]`);
 - on `backend = hybrid` these ghosts are filled on the CPU.
 
+**A blast that is still leaving: put the sides far away.** Once the front
+of a blast is out of the domain, the waves that follow it come back in
+from outside. A condition on a side cannot know them, whatever it is: on
+`rocket_twogas.ini` (half resolution, t = 3, against a domain 3 times as
+wide) `transmissive` is 0.038 off on the pressure, `outflow` 0.056, and an
+exterior that follows the interior in velocity and in pressure (tried, not
+kept) 0.064 to 0.110. Only more domain knows them, and it is affordable if
+it stays coarse: enlarge `[domain]` and give `[amr] refine_box` the region
+of interest. Measured on the same case:
+
+| domain | error on p | run time |
+|---|---|---|
+| the case alone, `transmissive` | 0.038 | 46 s |
+| buffer of 1 on each side, base twice as coarse, one more level | 0.0087 | 63 s |
+| buffer of 2 (`cases/rocket_far.ini`) | 0.0042 | 66 s |
+| buffer of 4 | 0.0026 | 73 s |
+| buffer of 4 at the resolution of the base of the case | 0.0013 | 97 s |
+
+Take the buffer wide enough for a wave to cross it twice during what is
+left of the run after the front has reached the side. To keep the buffer
+cheap, make the base grid coarser and add a level: inside the box the
+finest resolutions are the same. The jet under such a rocket is sensitive
+(two domains of different sizes with the same cells are 0.016 apart next
+to it at t = 3, before their sides can matter): these numbers are means
+over the domain, dominated by the sides. Gate `refine_box`: on a blast in a square, a buffer of half the
+square cuts the error by 120 for 1.3 times the patches.
+
 **Which inlet?** `inflow` pins the whole state in the ghosts: right for a
 supersonic inlet, and for a subsonic one only if the pressure downstream
 happens to be that of the state. `inlet` and `massflow` let the pressure
@@ -479,13 +506,15 @@ Limits, to know before choosing:
   is still piling gas up outside the domain it is not: on the lift-off of
   `rocket_twogas.ini` (to t = 3, against a domain 3 times as wide) the
   pressure field is 0.038 off with `transmissive` sides, 0.056 with
-  `outflow`, 0.083 with `outflow 1 relax 1`. Keep `transmissive` for such
-  a transient;
+  `outflow`, 0.083 with `outflow 1 relax 1`. For such a transient use a
+  buffer (below);
 - a vortex or an interface crossing the side sends back a small pressure
   wave (the side reads its velocity as a wave);
 - on `backend = hybrid` the ghosts of these sides are filled on the CPU
-  (as those of `reservoir` and `backpressure`): about 15% slower on a
-  moving-body case than with sides the GPU fills itself.
+  (as those of `reservoir` and `backpressure`): about 10% slower on a
+  moving-body case than with sides the GPU fills itself (52 s for 46 s on
+  `rocket_twogas.ini` at half resolution); the other cases are not
+  concerned (their physical ghosts are always filled on the CPU).
 
 ---
 
@@ -498,6 +527,7 @@ Limits, to know before choosing:
 | `levels` | 2 | total number of levels (base + refinements) |
 | `tag_threshold` | 0.08 | refinement threshold on relative `|grad rho|` |
 | `tag_velocity` | 0 | threshold on velocity jump / sound speed (0 = off) |
+| `refine_box` | none | `x0 x1 y0 y1`: outside this box the two gradient criteria tag nothing (bodies are still followed). The rest of the domain stays at the base resolution: a cheap **buffer** between the region of interest and the sides (see "Which open side?") |
 | `regrid_every` | 4 | re-tag every K base steps |
 | `subcycle` | false | true = Berger–Colella subcycling (fine at dt/2) |
 | `max_patches` | 0 | GPU slot-pool cap (0 = auto ~1/8 of the working set) |

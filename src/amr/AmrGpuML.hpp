@@ -768,7 +768,8 @@ private:
                           im = std::max(i - 1, 0);
                 const int jp = std::min(j + 1, b.ny - 1),
                           jm = std::max(j - 1, 0);
-                if (tagCell_(at, i, j, ip, im, jp, jm) ||
+                if ((cfg_.inTagBox(b.xc(NG + i), b.yc(NG + j)) &&
+                     tagCell_(at, i, j, ip, im, jp, jm)) ||
                     solBound_(b, i, j, ip, im, jp, jm))
                     markDilated_(want, lv, b.nx, b.ny, i, j);
             }
@@ -784,7 +785,8 @@ private:
             };
             for (int j = 0; j < nf_; ++j)
                 for (int i = 0; i < nf_; ++i)
-                    if (tagCell_(at, i, j, i + 1, i - 1, j + 1, j - 1) ||
+                    if ((cfg_.inTagBox(g.xc(NG + i), g.yc(NG + j)) &&
+                         tagCell_(at, i, j, i + 1, i - 1, j + 1, j - 1)) ||
                         solBound_(g, i, j, i + 1, i - 1, j + 1, j - 1))
                         markDilated_(want, kid, nx, ny, 2 * p.ci0 + i,
                                      2 * p.cj0 + j);
