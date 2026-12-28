@@ -120,6 +120,9 @@ public:
     // When set together with cfg.cutCell, the solver uses aperture-weighted
     // cut-cell fluxes + flux redistribution instead of the staircase mask.
     std::function<CellMoments(double, double, double, double)> momentFn;
+    // Thermal option of the walls of the cut-cell bodies ([solid] wall.N),
+    // cf. cutCellDcO2. Unset: adiabatic walls.
+    BodyWallFn bodyWallAt;
 
     Amr2(int nx, int ny, Real x0, Real y0, Real lx, Real ly, AmrConfig cfg)
         : coarse(nx, ny, x0, y0, lx, ly), cfg_(cfg), nbx_(nx / cfg.blockC),
@@ -531,7 +534,7 @@ private:
                                       pGrad_[k], pFx_[k], pFy_[k],
                                       withTightSides(domainSides(patches[k]),
                                                      cfg_.tightSides),
-                                      cfg_.mu);
+                                      cfg_.mu, &bodyWallAt);
         } else {
             for (std::size_t k = 0; k < np; ++k)
                 pDc_[k] = cutCellDc(patches[k].grid, patches[k].geo, pFx_[k],
@@ -567,7 +570,7 @@ private:
             cutCellDcO2(coarse, coarseGeo_, grad, cutFxC_, cutFyC_,
                         withTightSides(SideLeft | SideRight | SideBottom |
                                            SideTop, cfg_.tightSides),
-                        cfg_.mu);
+                        cfg_.mu, &bodyWallAt);
         if (!cfg_.periodicX) return cutCellHybridD(coarse, coarseGeo_, Dc);
         for (int j = NG; j < NG + ny; ++j)
             for (int k = 0; k < NG; ++k) {

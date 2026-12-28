@@ -48,6 +48,7 @@ jobs:
           ./build/body_species
           ./build/bc_open
           ./build/bc_wall
+          ./build/body_wall
           ./build/refine_box
           ./build/body_rotation
           ./build/checkpoint_tree

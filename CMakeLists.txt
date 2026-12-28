@@ -130,6 +130,9 @@ target_include_directories(bc_open PRIVATE src)
 # and conduction solutions.
 add_executable(bc_wall src/drivers/bc_wall.cpp)
 target_include_directories(bc_wall PRIVATE src)
+# Thermal options of the walls of the bodies ([solid] wall.N), cut cells
+add_executable(body_wall src/drivers/body_wall.cpp)
+target_include_directories(body_wall PRIVATE src)
 # Refinement box ([amr] refine_box): coarse buffer around the region of
 # interest, for a blast that is still leaving.
 add_executable(refine_box src/drivers/refine_box.cpp)

@@ -280,6 +280,25 @@ public:
                 throw std::runtime_error("solid hold." + n +
                                          " without mass." + n);
             }
+            // Thermal option of the wall of region N (viscous cases):
+            //   wall.N = T TW      held at the temperature TW (T = p / rho)
+            //   wall.N = flux Q    lets the heat flux Q into the gas
+            // Without it the wall is adiabatic.
+            if (cfg.has("solid.wall." + n)) {
+                const auto v = tokens_(cfg.requireString("solid.wall." + n));
+                const bool isT = v.size() == 2 && v[0] == "T";
+                if (!isT && !(v.size() == 2 && v[0] == "flux"))
+                    throw std::runtime_error(
+                        "solid wall." + n + ": expected 'T TW' or 'flux Q'");
+                r.wall.kind = isT ? 1 : 2;
+                r.wall.value = Real(std::stod(v[1]));
+                if (isT && r.wall.value <= 0)
+                    throw std::runtime_error("solid wall." + n +
+                                             ": the temperature must be > 0");
+                if (c.mu <= 0)
+                    throw std::runtime_error(
+                        "solid wall." + n + " needs a viscous case (mu > 0)");
+            }
             // Injection through edges of region N (static cut cells):
             //   inject.N = EDGE [EDGE ...] STATE
             // EDGE k (from 1) joins vertex k to vertex k+1 of the region (a
@@ -462,6 +481,21 @@ public:
 
     // ---- moving bodies (rigid translation and rotation, cut cells) --------
     // Any [solid] region that moves?
+    // True if a body has a thermal wall option ([solid] wall.N).
+    bool hasBodyWalls() const {
+        for (const Region& r : solids_)
+            if (r.wall.kind != 0) return true;
+        return false;
+    }
+    // Wall option of the body whose boundary passes at (x, y), of normal
+    // (nx, ny) from the solid to the fluid: that of the region holding a
+    // point just behind the wall. `h`: cell size of the caller.
+    WallHeat bodyWallAt(Real x, Real y, Real nx, Real ny, Real h) const {
+        for (const Real f : {Real(1e-3), Real(1e-2), Real(1e-1)})
+            for (const Region& r : solids_)
+                if (r.inside(x - f * h * nx, y - f * h * ny, 0)) return r.wall;
+        return WallHeat{};
+    }
     bool hasMovingSolids() const {
         for (const Region& r : solids_)
             if (r.vel[0] != 0 || r.vel[1] != 0 || r.mass > 0 || r.spin != 0 ||
@@ -899,6 +933,7 @@ private:
         bool hasCenter = false;   // (else: centroid of the outline)
         Prim st{};
         Real Y = 0; // mass fraction of gas 2 (two-gas cases)
+        WallHeat wall; // [solid] wall.N: thermal option of its wall
 
         // Centre of rotation: center.N, else the centroid of the outline.
         std::array<double, 2> pivot() const {

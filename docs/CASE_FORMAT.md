@@ -263,6 +263,34 @@ With cut cells the `mass` / energy columns of the diagnostics log are fluid
 integrals (weighted by the fluid volume of the cut cells), so `mass` grows at
 exactly `rho un L` while nothing leaves the domain.
 
+### Heated bodies: `wall.N`
+
+In a viscous case (`mu > 0`) the wall of a body is adherent and, by default,
+adiabatic. A region can take a thermal option, body by body:
+
+```ini
+[solid]
+region.1 = circle 0.5 0.5 0.2
+wall.1 = T 1.5        # held at the temperature 1.5 (T = p/rho)
+region.2 = rect 2 3 0 0.1
+wall.2 = flux 0.05    # lets the heat flux 0.05 into the gas
+```
+
+- `wall.N = T TW`: the wall takes from the gas the heat k (T − TW) / d, T
+  being the temperature at the point where the scheme already probes the
+  velocity for the wall shear, a distance d from the wall;
+- `wall.N = flux Q`: the wall gives the gas the heat flux Q (Q < 0 cools).
+
+Measured (gate `body_wall`): conduction between two bodies whose walls fall
+inside the cells, error on the temperature 1.3e-4 with 32 cells, order 1.8;
+imposed flux, 8e-5; a disk at T = 1.5 in a square with sides at T = 1 gives
+the heat rate of the shape-factor formula to 0.2 %. Case
+`cases/hot_disk.ini`.
+
+**For now**: `solid_method = cutcell`, `backend = cpu`, bodies at rest, a
+single gas. The runner refuses the other cases with this key rather than
+running them adiabatic.
+
 ### Moving bodies: `velocity.N`
 
 With `solid_method = cutcell`, a region becomes a **body in prescribed
