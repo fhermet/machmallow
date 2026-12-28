@@ -1393,6 +1393,59 @@ normal velocity, slip). First brick laid:
     the logs): 33 identical out of 33;
     `train_tunnel.ini` also over 60 + 60 steps. CI GPU runs
     `rocket_tilt.ini`, `bubble.ini` and `train_tunnel.ini`.
+- **Two gases with cut-cell bodies, fixed or moving (CPU)** ✅
+  (`feature/two-gas-moving-bodies`; gate `body_species`, CI CPU; case
+  `cases/rocket_twogas.ini`). A body can now sit, move and blow in a
+  mixture of two gases: the exhaust of a rocket is no longer air.
+  - `solver/CutCellSpecies.hpp`: the two-gas model (phi = rho Y conserved,
+    pressure closed on an advected Gamma) on the moving cut-cell balance,
+    Euler. phi follows the mass everywhere (HLLC mass flux times the
+    upwinded Y, nothing through a wall, the composition of the jet through
+    an injecting piece, same redistribution, same hand-over of the covered
+    cells, cut-aware reflux, kappa-weighted restriction). Gamma is carried
+    as the balance of kappa Gamma it is equivalent to and goes through
+    every linear operation the energy goes through, so E = p Gamma +
+    kinetic keeps its p. Wall pressure, HLLC and least-squares gradients
+    take the Gamma of each cell; Y and Gamma are reconstructed with MC
+    slopes over the fluid cells. `bodyLoads` (force on a free body) too.
+  - `AmrML`: the moving path takes `cfg.species` (one level to N,
+    subcycling, regrid, checkpoint); `injectY` = composition of what is
+    blown. Runner: `[species]` + `solid_method = cutcell` (bodies at rest
+    go through the same path), the gas blown is the `gas` of the injected
+    state; `backend = cpu`, no `mu`, no `[reaction]`.
+  - Two things found on the way. (1) The Gamma equation is not a balance,
+    and written as a plain rate R / (kappa V) the two stages of the
+    2nd-order step did not see the volume change of a swept cell as the
+    energy does; and a covered cell handed its energy over but not its
+    Gamma. (2) Clipping Gamma between the two gases broke the pressure:
+    the redistribution of the small cells is not monotone (for the density
+    either), a small cell next to an interface ends a little outside the
+    two gases, and clipped there E and Gamma no longer match — 5 to 8 % on
+    the pressure of a uniform flow. Gamma and Y are now only guarded (half
+    the gap between the gases beyond each), face values included: a
+    clipped face value fed the excursion instead of carrying it away.
+  - Gates (`body_species`): two gases of the same gamma against the single
+    gas, moving box blowing a supersonic jet on 3 subcycled levels, max
+    |dU| 5.7e-6, species mass in = mass in to 4e-7; uniform composition
+    kept to 7e-7; piston in gas 2 (gamma 5/3) whose shock goes through the
+    interface into gas 1, L1(rho) against the exact solution 7.3e-3 on 200
+    cells, 4.4e-3 on 400, pressure on the piston to 4e-5 (air would give
+    4.5 % less); interface carried with a box it goes through, 3 subcycled
+    levels: pressure and velocity uniform to 2e-6, species mass drift
+    2e-7; box blowing gas 2 (gamma 1.25) in gas 1, moving or at rest:
+    species mass in = rho vn L t to 2e-7.
+  - Limit, measured: Y leaves [0, 1] in small cells next to an interface,
+    by 6e-2 at most in these gates (-6.1e-2 for the carried interface,
+    +2.7e-2 at the lips of the jet). The species mass is exact and the
+    pressure is not affected (it closes on Gamma); the output clips Y.
+  - `rocket_twogas.ini` (rocket of `rocket_free.ini`, exhaust of gamma
+    1.25, 160 x 200 on 2 levels, CPU, 150 s): at t = 3 the rocket is at
+    1.093 with a speed of 0.783 (single gas, twice finer: 1.089 and
+    0.777); at t = 1 the species mass in the domain is the fluid mass
+    gained, 0.41163. Restart identical byte for byte (20 + 20 steps).
+  - Not done: the GPU port (`AmrGpuMLCut` + kernels, with its lock-step
+    gate), the viscous wall and the reaction with two gases around a body,
+    circle / half-plane regions with two gases (static cut path).
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 

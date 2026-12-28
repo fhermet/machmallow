@@ -582,10 +582,12 @@ int main(int argc, char** argv) {
         // (2 levels, lock-step). Bi-gas/WENO and GPU multi-level are not
         // ported yet — guard explicitly. The body boundary auto-refines.
         if (cd.hasSolids()) {
-            if (acfg.species || acfg.weno)
+            if (acfg.weno ||
+                (acfg.species &&
+                 cfg.getString("solid_method", "staircase") != "cutcell"))
                 throw std::runtime_error(
-                    "immersed solids: scheme = muscl single-gas required "
-                    "(two-gas / WENO coming)");
+                    "immersed solids: scheme = muscl required, and "
+                    "solid_method = cutcell with two gases");
         }
 
         // Cut-cell embedded boundary (solid_method = cutcell): exact geometry
@@ -615,9 +617,27 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(
                     "moving solids: every [solid] region must be a rect, a "
                     "triangle or a polygon");
-            if (acfg.species || acfg.weno)
+            if (acfg.weno)
+                throw std::runtime_error("moving solids: scheme = muscl only");
+        }
+        // Two gases with cut-cell bodies ([species] + solid_method =
+        // cutcell): the two-gas model on the moving cut-cell scheme
+        // (solver/CutCellSpecies.hpp), bodies at rest included — they go
+        // through the same path. CPU class (AmrML) for now.
+        const bool cutSpecies = cutCell && acfg.species;
+        if (cutSpecies) {
+            if (!cd.movingSupported())
                 throw std::runtime_error(
-                    "moving solids: single gas, scheme = muscl only");
+                    "two gases with cut-cell bodies: every [solid] region "
+                    "must be a rect, a triangle or a polygon");
+            if (acfg.mu > 0 || acfg.react)
+                throw std::runtime_error(
+                    "two gases with cut-cell bodies: Euler only (no mu, no "
+                    "[reaction])");
+            if (backend != "cpu")
+                throw std::runtime_error(
+                    "two gases with cut-cell bodies: backend = cpu (GPU port "
+                    "to come)");
         }
         // free bodies (solid mass.N): driven by the force of the fluid
         BodyDynamics dynamics = cd.bodyDynamics();
@@ -694,14 +714,16 @@ int main(int argc, char** argv) {
             if (!cutCell)
                 throw std::runtime_error(
                     "solid inject.N needs solid_method = cutcell");
-            if (acfg.species || acfg.weno)
+            if (acfg.weno)
                 throw std::runtime_error(
-                    "solid inject.N: single gas and scheme = muscl only");
+                    "solid inject.N: scheme = muscl only");
         }
         const auto wireInject = [&cd, inject](auto& amr) {
             if (!inject) return;
             amr.injectEdges = cd.injectEdges();
             amr.injectState = cd.injectState();
+            if constexpr (requires { amr.injectY; })
+                amr.injectY = cd.injectY(); // two gases: the gas blown
         };
         const bool twoLevel = acfg.maxLevels == 2 && !acfg.species &&
                               !acfg.weno && !moving && !inject;
@@ -719,7 +741,7 @@ int main(int argc, char** argv) {
                 AmrML amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, acfg);
                 wireCpu(amr);
                 wireInject(amr);
-                if (moving) amr.bodiesAt = bodiesAt;
+                if (moving || cutSpecies) amr.bodiesAt = bodiesAt;
                 else if (cutCell) amr.momentFn = momentFn;
                 else if (cd.hasSolids())
                     amr.solidAt = [&cd](Real x, Real y) { return cd.solidAt(x, y); };

@@ -23,6 +23,7 @@
 #include "numerics/Limiter.hpp"
 #include "solver/CutCellMoving.hpp"
 #include "solver/Muscl2D.hpp"
+#include "solver/CutCellSpecies.hpp"
 #include "solver/Muscl2DSpecies.hpp"
 #include "solver/Weno2D.hpp"
 
@@ -45,6 +46,9 @@ public:
         std::vector<Cons> dU, extra, ref;
         std::vector<cutcell::InjCell> inj; // injecting cells of the step
         std::vector<std::uint8_t> own; // interior + sibling-owned ghosts
+        // two gases: scalar rates {phi, Gamma, 0, 0}, start of the step
+        std::vector<Cons> dS, extraS;
+        std::vector<Real> refPhi, refGm;
     };
 
     struct Patch {
@@ -67,6 +71,7 @@ public:
         std::vector<Real> phi, Gmf, oldPhi, oldGm, Fpx, Fpy;
         std::vector<Real> nwPhi, nwGm; // end-of-step copies (see nw)
         std::vector<Real> rkPhi0, rkGm0; // RK start (WENO two-gas)
+        std::vector<Cons> cutDcS, cutDS; // moving cut cells, two gases
     };
 
     struct Level { // level l >= 1; stored at lvls_[l-1]
@@ -95,14 +100,16 @@ public:
     // injectDcO2). Static 2nd-order cut cells only.
     std::vector<cutcell::InjEdge> injectEdges;
     Prim injectState{};
+    Real injectY = 0; // two gases: mass fraction of gas 2 in what is blown
 
     // Moving cut cells (rigid motion: translation and rotation): the body
     // polygons at time t, always in the same order and vertex for vertex (a static body
     // just returns the same polygon). With cfg.cutCell this replaces momentFn:
     // every level rebuilds its geometry over each of its own (sub)steps and
     // advances with the moving scheme of solver/CutCellMoving.hpp, 1st order
-    // or 2nd order with cfg.cutCellO2. Euler only (no viscous wall, species or
-    // WENO); a body must not cross a periodic seam.
+    // or 2nd order with cfg.cutCellO2. No WENO; with cfg.species (two gases,
+    // solver/CutCellSpecies.hpp) Euler only. A body must not cross a periodic
+    // seam.
     std::function<std::vector<cutcell::Polygon>(double)> bodiesAt;
 
     AmrML(int nx, int ny, Real x0, Real y0, Real lx, Real ly,
@@ -128,6 +135,7 @@ public:
     int numLevels() const { return cfg_.maxLevels; }
     bool species() const { return cfg_.species; }
     std::vector<Real>& basePhi() { return basePhi_; }
+    Real injectGm() const { return gas_.Gamma(injectY); } // Gamma of the jet
     std::vector<Real>& baseGm() { return baseGm_; }
     const std::vector<Real>& basePhi() const { return basePhi_; }
     const std::vector<Real>& baseGm() const { return baseGm_; }
@@ -203,6 +211,10 @@ public:
     }
 
     void step(Real dt, double t) {
+        if (cfg_.species && cutCellOn_() && !movingOn_())
+            throw std::runtime_error(
+                "two gases with cut cells: give the bodies through bodiesAt "
+                "(the static cut path is single gas)");
         if (movingOn_() && baseGeo_.cell.empty()) tGeo_ = t;
         if (cutCellOn_() && baseGeo_.cell.empty()) {
             baseGeo_ = buildGeo_(base);
@@ -214,13 +226,16 @@ public:
     }
 
     double totalSpeciesMass() const {
+        // cut cells: weighted by the fluid fraction of the current geometry
+        const bool cut = cutCellOn_() && !baseGeo_.cell.empty();
         double m = 0;
         const double a0 = double(base.dx) * base.dy;
         for (int j = 0; j < base.ny; ++j)
             for (int i = 0; i < base.nx; ++i)
                 if (cfg_.maxLevels < 2 ||
                     !covered(1, i / cfg_.blockC, j / cfg_.blockC))
-                    m += double(basePhi_[base.idx(NG + i, NG + j)]) * a0;
+                    m += double(basePhi_[base.idx(NG + i, NG + j)]) * a0 *
+                         (cut ? double(baseGeo_.at(NG + i, NG + j).vol) : 1.0);
         for (std::size_t k = 0; k < lvls_.size(); ++k) {
             const int l = int(k) + 1;
             for (const Patch& p : lvls_[k].patches) {
@@ -234,7 +249,9 @@ public:
                                     gj / cfg_.blockC))
                             continue;
                         m += double(p.phi[p.grid.idx(NG + i, NG + j)]) *
-                             al;
+                             al *
+                             (cut ? double(p.geo.at(NG + i, NG + j).vol)
+                                  : 1.0);
                     }
             }
         }
@@ -770,17 +787,24 @@ private:
             std::vector<PrimGrad>* grad;
             unsigned sides;
             Patch* p;
+            // two gases
+            std::vector<Real>*phi, *Gm, *Fpx, *Fpy;
+            std::vector<Cons>*DcS, *DS;
         };
+        const bool sp = cfg_.species;
         std::vector<Unit> us;
         if (l == 0) {
             us.push_back({&base, &baseMv_, &baseGeo_, &baseFx_, &baseFy_,
                           &baseDc_, &baseD_, &baseGrad_,
                           SideLeft | SideRight | SideBottom | SideTop,
-                          nullptr});
+                          nullptr, &basePhi_, &baseGm_, &baseFpx_, &baseFpy_,
+                          &baseDcS_, &baseDS_});
         } else {
             for (Patch& p : lvls_[l - 1].patches)
                 us.push_back({&p.grid, &p.mv, &p.geo, &p.Fx, &p.Fy, &p.cutDc,
-                              &p.cutD, &p.cutGrad, domainSides_(l, p), &p});
+                              &p.cutD, &p.cutGrad, domainSides_(l, p), &p,
+                              &p.phi, &p.Gmf, &p.Fpx, &p.Fpy, &p.cutDcS,
+                              &p.cutDS});
         }
         if (us.empty()) return;
 
@@ -815,13 +839,18 @@ private:
         }
 
         const auto refill = [&](double tt, Real th) {
-            if (l == 0) fillPhysicalGhosts(base, tt);
-            else fillLevelGhosts_(l, tt, th);
+            if (l == 0) {
+                fillPhysicalGhosts(base, tt);
+                if (sp) baseScalarGhosts_();
+            } else {
+                fillLevelGhosts_(l, tt, th);
+            }
         };
         const auto gradients = [&](bool end) {
             if (!o2) return;
             for (Unit& u : us) {
-                *u.grad = lsqGradients(*u.g, end ? u.s->M.g1 : u.s->M.g0);
+                *u.grad = lsqGradients(*u.g, end ? u.s->M.g1 : u.s->M.g0, true,
+                                       sp ? u.Gm : nullptr);
                 noInjSlope_(*u.g, u.s->inj, *u.grad);
             }
             for (Unit& u : us) {
@@ -834,10 +863,19 @@ private:
         const auto prepare = [&](bool end, double tt, Real th) {
             gradients(end);
             bool any = false;
-            for (Unit& u : us)
-                any = moving::extend(*u.g, u.s->M,
-                                     end ? u.s->M.g1 : u.s->M.g0,
-                                     o2 ? u.grad : nullptr) || any;
+            for (Unit& u : us) {
+                const cutcell::Geometry& geo = end ? u.s->M.g1 : u.s->M.g0;
+                if (sp)
+                    any = moving::extendG(
+                              *u.g, *u.phi, *u.Gm, u.s->M, geo,
+                              o2 ? u.grad : nullptr, [&](int i, int j) {
+                                  return i >= NG && i < NG + u.g->nx &&
+                                         j >= NG && j < NG + u.g->ny;
+                              }) || any;
+                else
+                    any = moving::extend(*u.g, u.s->M, geo,
+                                         o2 ? u.grad : nullptr) || any;
+            }
             if (any) {
                 refill(tt, th);
                 gradients(end);
@@ -846,11 +884,31 @@ private:
         const auto rates = [&](bool end, bool second) {
             for (Unit& u : us) {
                 double pw = 0;
-                std::vector<Cons> d = moving::rate(
-                    *u.g, u.s->M, end ? u.s->M.g1 : u.s->M.g0,
-                    o2 ? u.grad : nullptr, u.sides, u.Fx, u.Fy, pw, cfg_.mu);
-                moving::inject(*u.g, u.s->M, end ? u.s->M.g1 : u.s->M.g0,
-                               o2 ? u.grad : nullptr, u.s->inj, injectState, d);
+                std::vector<Cons> d;
+                if (sp) {
+                    const cutcell::Geometry& geo = end ? u.s->M.g1 : u.s->M.g0;
+                    std::vector<Cons> dS;
+                    d = moving::rateG(*u.g, *u.phi, *u.Gm, gas_, u.s->M, geo,
+                                      o2 ? u.grad : nullptr, u.sides, u.Fx,
+                                      u.Fy, u.Fpx, u.Fpy, dS, pw);
+                    moving::injectG(*u.g, *u.phi, *u.Gm, gas_, u.s->M, geo,
+                                    o2 ? u.grad : nullptr, u.s->inj,
+                                    injectState, injectY, d, dS);
+                    if (!second) {
+                        u.s->dS = std::move(dS);
+                    } else {
+                        for (std::size_t k = 0; k < dS.size(); ++k)
+                            u.s->dS[k] = Real(0.5) * (u.s->dS[k] + dS[k]);
+                    }
+                } else {
+                    d = moving::rate(
+                        *u.g, u.s->M, end ? u.s->M.g1 : u.s->M.g0,
+                        o2 ? u.grad : nullptr, u.sides, u.Fx, u.Fy, pw,
+                        cfg_.mu);
+                    moving::inject(*u.g, u.s->M, end ? u.s->M.g1 : u.s->M.g0,
+                                   o2 ? u.grad : nullptr, u.s->inj,
+                                   injectState, d);
+                }
                 if (!second) {
                     u.s->dU = std::move(d);
                 } else {
@@ -886,36 +944,66 @@ private:
                 };
                 moving::conservative(*u.g, u.s->M, u.s->dU, dt, own, *u.Dc,
                                      u.s->extra);
+                if (sp)
+                    moving::conservativeS(*u.g, *u.phi, *u.Gm, u.s->M,
+                                          u.s->dS, dt, own, *u.DcS,
+                                          u.s->extraS);
             }
             for (Unit& u : us) {
-                if (u.p) fillPatchDcGhosts_(l, *u.p);
-                else if (cfg_.periodicX) baseWrapX_(*u.Dc);
+                if (u.p) {
+                    fillPatchDcGhosts_(l, *u.p);
+                    if (sp) fillPatchDcGhosts_(l, *u.p, &Patch::cutDcS);
+                } else if (cfg_.periodicX) {
+                    baseWrapX_(*u.Dc);
+                    if (sp) baseWrapX_(*u.DcS);
+                }
             }
             for (Unit& u : us) {
                 const auto own = [&](int i, int j) {
                     return u.s->own[u.g->idx(i, j)] != 0;
                 };
                 moving::hybrid(*u.g, u.s->M, *u.Dc, own, *u.D);
+                if (sp) moving::hybrid(*u.g, u.s->M, *u.DcS, own, *u.DS);
             }
             scatter(&Patch::cutD, nullptr);
             scatter(nullptr, &MovingScratch::extra);
+            if (sp) {
+                scatter(&Patch::cutDS, nullptr);
+                scatter(nullptr, &MovingScratch::extraS);
+            }
             for (Unit& u : us)
                 if (!u.p && cfg_.periodicX) {
                     baseFoldX_(*u.D);
                     baseFoldX_(u.s->extra);
+                    if (sp) {
+                        baseFoldX_(*u.DS);
+                        baseFoldX_(u.s->extraS);
+                    }
                 }
-            for (Unit& u : us)
-                moving::apply(*u.g, *u.g, u.s->M, *u.D, u.s->extra, dt);
+            for (Unit& u : us) {
+                if (sp)
+                    moving::applyG(*u.g, *u.phi, *u.Gm, gas_, u.s->M, *u.D,
+                                   u.s->extra, *u.DS, u.s->extraS, dt);
+                else
+                    moving::apply(*u.g, *u.g, u.s->M, *u.D, u.s->extra, dt);
+            }
         };
 
         prepare(false, t, thBase);               // caller filled the ghosts
         rates(false, false);
         if (o2) {
             std::vector<std::vector<Cons>> F1x(us.size()), F1y(us.size());
+            std::vector<std::vector<Real>> F1px(us.size()), F1py(us.size());
             for (std::size_t k = 0; k < us.size(); ++k) {
                 F1x[k] = *us[k].Fx;
                 F1y[k] = *us[k].Fy;
                 us[k].s->ref = us[k].g->q;       // U^n (extended, with ghosts)
+                if (sp) {
+                    F1px[k] = *us[k].Fpx;
+                    F1py[k] = *us[k].Fpy;
+                    us[k].s->refPhi = *us[k].phi;
+                    us[k].s->refGm = *us[k].Gm;
+                }
             }
             composite();                         // predictor U*
             refill(t1, thBase + thSpan);
@@ -925,6 +1013,16 @@ private:
                 avgFlux_(*us[k].Fx, F1x[k]);
                 avgFlux_(*us[k].Fy, F1y[k]);
                 us[k].g->q = us[k].s->ref;
+                if (sp) {
+                    for (std::size_t n = 0; n < F1px[k].size(); ++n) {
+                        (*us[k].Fpx)[n] =
+                            Real(0.5) * ((*us[k].Fpx)[n] + F1px[k][n]);
+                        (*us[k].Fpy)[n] =
+                            Real(0.5) * ((*us[k].Fpy)[n] + F1py[k][n]);
+                    }
+                    *us[k].phi = us[k].s->refPhi;
+                    *us[k].Gm = us[k].s->refGm;
+                }
             }
         }
         composite();
@@ -962,14 +1060,15 @@ private:
     }
 
     // Fill patch p's Dc ghosts from the sibling that owns each ghost cell.
-    void fillPatchDcGhosts_(int l, Patch& p) {
+    void fillPatchDcGhosts_(int l, Patch& p,
+                            std::vector<Cons> Patch::*f = &Patch::cutDc) {
         for (int j = 0; j < p.grid.toty(); ++j)
             for (int i = 0; i < p.grid.totx(); ++i) {
                 if (i >= NG && i < NG + nf_ && j >= NG && j < NG + nf_)
                     continue;
                 int si, sj;
                 if (Patch* s = siblingCell_(l, p, i, j, si, sj))
-                    p.cutDc[p.grid.idx(i, j)] = s->cutDc[s->grid.idx(si, sj)];
+                    (p.*f)[p.grid.idx(i, j)] = (s->*f)[s->grid.idx(si, sj)];
             }
     }
 
@@ -1658,8 +1757,10 @@ private:
                 pc.Gm = &baseGm_;
                 // WENO accumulates the base species flux into wFpxB_/
                 // wFpyB_; MUSCL leaves it in the scratch
-                pc.Fpx = cfg_.weno ? &wFpxB_ : &scratchYB_.Fpx;
-                pc.Fpy = cfg_.weno ? &wFpyB_ : &scratchYB_.Fpy;
+                pc.Fpx = cutCellOn_() ? &baseFpx_
+                         : cfg_.weno  ? &wFpxB_ : &scratchYB_.Fpx;
+                pc.Fpy = cutCellOn_() ? &baseFpy_
+                         : cfg_.weno  ? &wFpyB_ : &scratchYB_.Fpy;
             }
             return pc;
         }
@@ -1710,6 +1811,36 @@ private:
                 if (double(geo.at(i + di, j + dj).vol) > 1e-9)
                     g.at(i + di, j + dj) =
                         floorState(g.at(i + di, j + dj) + dt * dD);
+    }
+
+    // The same for the species mass phi (two gases): it is redistributed as
+    // the mass is.
+    void cutRefluxCorrPhi_(ParentCell& pc, const cutcell::Geometry& geo,
+                           Real dflux, Real dt) {
+        const Grid& g = *pc.g;
+        std::vector<Real>& phi = *pc.phi;
+        const int i = pc.li, j = pc.lj;
+        const double V = double(g.dx) * double(g.dy);
+        const double kc = double(geo.at(i, j).vol);
+        if (kc <= 1e-9) return;
+        const Real Dc = Real(1.0 / (kc * V)) * dflux;
+        if (kc >= 1.0 - 1e-9) {
+            phi[g.idx(i, j)] += dt * Dc;
+            return;
+        }
+        double S = 0;
+        for (int dj = -1; dj <= 1; ++dj)
+            for (int di = -1; di <= 1; ++di) {
+                const double kk = double(geo.at(i + di, j + dj).vol);
+                if (kk > 1e-9) S += kk;
+            }
+        const Real Dnc = Real(kc / S) * Dc;
+        const Real dD = Real(kc * (1 - kc) / S) * (Dc - Dnc);
+        phi[g.idx(i, j)] += dt * (Real(kc) * Dc + Real(1 - kc) * Dnc);
+        for (int dj = -1; dj <= 1; ++dj)
+            for (int di = -1; di <= 1; ++di)
+                if (double(geo.at(i + di, j + dj).vol) > 1e-9)
+                    phi[g.idx(i + di, j + dj)] += dt * dD;
     }
 
     struct SideNb {
@@ -1783,6 +1914,15 @@ private:
                             d = Real(-1) *
                                 (*pc.Fy)[pc.g->idx(pc.li, pc.lj - 1)];
                         cutRefluxCorr_(pc, geo, d, dtParent);
+                        if (pc.phi) {
+                            const Real dp =
+                                dir == 0 ? (*pc.Fpx)[pc.g->idx(pc.li, pc.lj)]
+                                : dir == 1
+                                    ? -(*pc.Fpx)[pc.g->idx(pc.li - 1, pc.lj)]
+                                : dir == 2 ? (*pc.Fpy)[pc.g->idx(pc.li, pc.lj)]
+                                    : -(*pc.Fpy)[pc.g->idx(pc.li, pc.lj - 1)];
+                            cutRefluxCorrPhi_(pc, geo, dp, dtParent);
+                        }
                         continue;
                     }
                     if (solCell_(*pc.g, pc.li, pc.lj)) continue; // solid
@@ -1857,6 +1997,13 @@ private:
                                        (dir == 0 || dir == 2) ? Real(-1) * sf
                                                               : sf,
                                        dtChild);
+                        if (pc.phi) {
+                            const Real sp = (dir < 2) ? p.Fpx[a] + p.Fpx[b]
+                                                      : p.Fpy[a] + p.Fpy[b];
+                            cutRefluxCorrPhi_(
+                                pc, geo, (dir == 0 || dir == 2) ? -sp : sp,
+                                dtChild);
+                        }
                         continue;
                     }
                     if (solCell_(*pc.g, pc.li, pc.lj)) continue; // solid
@@ -1913,6 +2060,7 @@ private:
                             *parentGeo_(l - 1, p.ci0 + a, p.cj0 + b);
                         if (double(geo.at(pc.li, pc.lj).vol) <= 1e-9) continue;
                         double nr = 0, nmx = 0, nmy = 0, nE = 0, den = 0;
+                        double np = 0, ng = 0;
                         for (int dj = 0; dj < 2; ++dj)
                             for (int di = 0; di < 2; ++di) {
                                 const double kk =
@@ -1924,11 +2072,24 @@ private:
                                 nmy += kk * double(q.my);
                                 nE += kk * double(q.E);
                                 den += kk;
+                                if (cfg_.species) {
+                                    const std::size_t f =
+                                        p.grid.idx(fi + di, fj + dj);
+                                    np += kk * double(p.phi[f]);
+                                    ng += kk * double(p.Gmf[f]);
+                                }
                             }
-                        if (den > 1e-12)
+                        if (den > 1e-12) {
                             pc.g->at(pc.li, pc.lj) =
                                 Cons{Real(nr / den), Real(nmx / den),
                                      Real(nmy / den), Real(nE / den)};
+                            if (cfg_.species) {
+                                const std::size_t pid =
+                                    pc.g->idx(pc.li, pc.lj);
+                                (*pc.phi)[pid] = Real(np / den);
+                                (*pc.Gm)[pid] = Real(ng / den);
+                            }
+                        }
                         continue;
                     }
                     // Solid parent stays frozen; otherwise average only the
@@ -2114,6 +2275,8 @@ private:
     std::vector<Cons> baseFx_, baseFy_;      // base extensive cut fluxes
     MovingScratch baseMv_;                   // moving cut cells: base scratch
     std::vector<Cons> baseDc_, baseD_;
+    std::vector<Cons> baseDcS_, baseDS_;     // two gases: {phi, Gamma, 0, 0}
+    std::vector<Real> baseFpx_, baseFpy_;    // base extensive species fluxes
     std::vector<PrimGrad> baseGrad_;
     double tGeo_ = 0;    // time of the stored geometry outside a level step
     double horizon_ = 0; // time to the next regrid (tagging look-ahead)

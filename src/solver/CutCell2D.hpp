@@ -57,12 +57,23 @@ inline Real wallProbeDistance(Real ox, Real oy, Real nx, Real ny, Real dx) {
 // least-squares gradients (fluid 3x3 neighbourhood), Barth-Jespersen limited.
 // `limited=false` returns the raw LSQ gradients (for smooth order verification;
 // the limiter clips smooth extrema down to ~1st order, the usual TVD 4/3 cap).
+// `Gm` (two gases): Gamma = 1/(gamma-1) of each cell, the primitives are
+// taken with it.
 inline std::vector<PrimGrad> lsqGradients(const Grid& g,
                                           const cutcell::Geometry& geo,
-                                          bool limited = true) {
+                                          bool limited = true,
+                                          const std::vector<Real>* Gm = nullptr) {
     const Real tiny = Real(1e-9);
     std::vector<PrimGrad> grad(g.q.size());
     const auto kap = [&](int i, int j) { return double(geo.at(i, j).vol); };
+    const auto toPrim = [&](const Cons& q) {
+        if (!Gm) return mm::toPrim(q);
+        const Real G = (*Gm)[std::size_t(&q - g.q.data())];
+        const Real rho = std::max(q.rho, RHO_FLOOR);
+        const Real u = q.mx / rho, v = q.my / rho;
+        const Real ke = Real(0.5) * rho * (u * u + v * v);
+        return Prim{rho, u, v, std::max((q.E - ke) / G, P_FLOOR)};
+    };
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i) {
             if (kap(i, j) <= double(tiny)) continue;

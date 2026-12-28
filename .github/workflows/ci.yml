@@ -45,6 +45,7 @@ jobs:
           ./build/cutcell_inject
           ./build/cutcell_inject_moving
           ./build/body_dynamics
+          ./build/body_species
           ./build/body_rotation
           ./build/checkpoint_tree
           ./build/reactor

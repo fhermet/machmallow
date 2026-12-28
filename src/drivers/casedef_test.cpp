@@ -409,6 +409,13 @@ bool gate8_inject() {
         ok = std::fabs(double(w.rho) - 0.5) < 1e-7 &&
              std::fabs(double(w.v) + 3) < 1e-7 && std::fabs(double(w.p) - 2) < 1e-7;
     }
+    // two gases: the gas blown is the `gas` of the injected state
+    const CaseDef hot = parse(
+        "region.1 = rect 0.4 0.6 0.3 0.6\ninject.1 = 1 hot\n"
+        "[species]\ngamma1 = 1.4\ngamma2 = 1.25\n"
+        "[state.hot]\nrho = 0.5\nu = 0\nv = -3\np = 2\ngas = 2\n");
+    ok = ok && ccw.injectY() == Real(0) && hot.injectY() == Real(1) &&
+         hot.species();
     const auto throws = [&](const char* solid) {
         try { parse(solid); } catch (const std::exception&) { return true; }
         return false;

@@ -121,6 +121,8 @@ add_executable(cutcell_inject_moving src/drivers/cutcell_inject_moving.cpp)
 target_include_directories(cutcell_inject_moving PRIVATE src)
 add_executable(body_dynamics src/drivers/body_dynamics.cpp)
 target_include_directories(body_dynamics PRIVATE src)
+add_executable(body_species src/drivers/body_species.cpp)
+target_include_directories(body_species PRIVATE src)
 add_executable(body_rotation src/drivers/body_rotation.cpp)
 target_include_directories(body_rotation PRIVATE src)
 
