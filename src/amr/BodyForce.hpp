@@ -28,6 +28,7 @@
 // hybrid class, in the shared buffers, outside a GPU batch).
 #include "core/Grid.hpp"
 #include "geometry/CutCell.hpp"
+#include "solver/CutCellSpecies.hpp"
 #include "solver/CutCell2D.hpp"
 #include "solver/CutCellMoving.hpp"
 
@@ -74,13 +75,21 @@ inline double dist2(const cutcell::Polygon& P, double x, double y) {
 
 // One grid: `covered(i, j)` (interior indices) masks the cells a finer level
 // refines.
+template <class P>
+inline const Real* patchGm(const P& p) {
+    if constexpr (requires { p.Gmf; }) return p.Gmf.data();
+    else return nullptr;
+}
+
 template <class Covered>
 inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
                     const cutcell::Geometry& geo, Covered&& covered,
                     const std::vector<cutcell::Polygon>& bodies,
                     const std::vector<BodyMotion>& vel,
                     const std::vector<cutcell::InjEdge>& edges,
-                    const Prim& inj, const cutcell::Lattice& lat) {
+                    const Prim& inj, const cutcell::Lattice& lat,
+                    const Real* Gm = nullptr, Real Ginj = 0) {
+    // (two gases: `Gm` = Gamma of each cell, `Ginj` = the one of what blows)
     const Real tiny = Real(1e-9);
     // injecting vector of the cells the pieces go through (none: skipped)
     std::vector<cutcell::InjCell> cells;
@@ -144,7 +153,8 @@ inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
             const double ry = (cut ? double(m.eb.cy) : py) - bm.cy;
             const Real wx = Real(bm.vx - bm.omega * ry);
             const Real wy = Real(bm.vy + bm.omega * rx);
-            const Prim w = toPrim(g.at(i, j));
+            const Real Gc = Gm ? Gm[std::size_t(j) * geo.totx + i] : Real(0);
+            const Prim w = Gm ? toPrimG(g.at(i, j), Gc) : toPrim(g.at(i, j));
             double fx = 0, fy = 0, md = 0;
             if (!a.empty()) { // minus the injecting part
                 const auto& ac = a[std::size_t(j) * geo.totx + i];
@@ -155,7 +165,10 @@ inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
                     const Prim rel{w.rho, w.u - wx, w.v - wy, w.p};
                     const Prim ij{inj.rho, ac[2] * inj.u - ac[3] * inj.v,
                                   ac[3] * inj.u + ac[2] * inj.v, inj.p};
-                    const Cons f = hllcFluxN(rel, ij, -ac[0] / L, -ac[1] / L);
+                    const Cons f =
+                        Gm ? hllcFluxNG(rel, 1 + 1 / Gc, ij, 1 + 1 / Ginj,
+                                        -ac[0] / L, -ac[1] / L)
+                           : hllcFluxN(rel, ij, -ac[0] / L, -ac[1] / L);
                     fx += double(L) * double(f.mx);
                     fy += double(L) * double(f.my);
                     md -= double(L) * double(f.rho);
@@ -164,7 +177,9 @@ inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
             const Real sl = std::hypot(sx, sy);
             if (sl > Real(1e-5) * g.dx) {
                 const Cons f =
-                    ebMovingWallFlux(w, -sx / sl, -sy / sl, wx, wy);
+                    Gm ? ebMovingWallFluxG(w, -sx / sl, -sy / sl, wx, wy,
+                                           1 + 1 / Gc)
+                       : ebMovingWallFlux(w, -sx / sl, -sy / sl, wx, wy);
                 fx += double(sl) * double(f.mx);
                 fy += double(sl) * double(f.my);
             }
@@ -197,12 +212,20 @@ std::vector<BodyLoad> bodyLoads(
     const GridRef b = amr.coarseRef();
     const cutcell::Lattice lat{double(b.x0), double(b.y0), double(b.dx),
                                double(b.dy)};
+    // two gases: the pressure of each cell closes on its own Gamma
+    const Real* baseGm = nullptr;
+    Real Ginj = 0;
+    if constexpr (requires { amr.baseGm(); amr.injectGm(); })
+        if (amr.species()) {
+            baseGm = amr.baseGm().data();
+            Ginj = amr.injectGm();
+        }
     bodydetail::addGrid(
         out, b, amr.baseGeo(),
         [&](int i, int j) {
             return amr.numLevels() > 1 && amr.covered(1, i / bC, j / bC);
         },
-        bodies, vel, edges, inj, lat);
+        bodies, vel, edges, inj, lat, baseGm, Ginj);
     for (int l = 1; l < amr.numLevels(); ++l)
         for (const auto& p : amr.level(l).patches) {
             const int ci0 = p.ci0, cj0 = p.cj0;
@@ -213,7 +236,8 @@ std::vector<BodyLoad> bodyLoads(
                     return amr.covered(l + 1, (2 * ci0 + i) / bC,
                                        (2 * cj0 + j) / bC);
                 },
-                bodies, vel, edges, inj, lat);
+                bodies, vel, edges, inj, lat,
+                baseGm ? bodydetail::patchGm(p) : nullptr, Ginj);
         }
     return out;
 }

@@ -302,6 +302,7 @@ public:
                         "solid inject." + n +
                         ": one injected state per case (for now)");
                 c.injState_ = st.w;
+                c.injY_ = st.gas == 2 ? Real(1) : Real(0); // gas blown
                 // Ignition ramp: inject_ramp.N = T [FROM]. The injected
                 // state goes smoothly from FROM (default: the [ic] default
                 // state) to STATE over [0, T].
@@ -431,6 +432,8 @@ public:
         return injEdges_;
     }
     Prim injectState() const { return injState_; }
+    // two gases: mass fraction of gas 2 in what is blown (`gas` of STATE)
+    Real injectY() const { return injY_; }
     // the injected state at time t (inject_ramp.N: ignition ramp)
     Prim injectStateAt(double t) const {
         return injectRamp(injFrom_, injState_, t, injRamp_);
@@ -1335,6 +1338,7 @@ private:
     std::vector<Region> solids_; // immersed solid regions ([solid])
     std::vector<cutcell::InjEdge> injEdges_; // [solid] inject.N
     Prim injState_{};
+    Real injY_ = 0;
     double injRamp_ = 0; // [solid] inject_ramp.N: duration (0 = impulsive)
     Prim injFrom_{};     //                        start state
     std::vector<Perturb> perturbs_;
