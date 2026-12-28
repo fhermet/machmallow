@@ -669,6 +669,13 @@ def main():
     ap.add_argument("--schlieren-overlay", type=float, default=0.0,
                     help="superpose les chocs (|grad rho|) en blanc, poids "
                          "0..1 (ex 0.85) — p.ex. sur --style vorticity")
+    ap.add_argument("--overlay-field", default="rho",
+                    help="champ dont le gradient fait l'overlay (defaut rho). "
+                         "p : les ONDES seules (chocs, fronts de souffle, "
+                         "acoustique), sans les interfaces de contact ni les "
+                         "bords du panache ; baisser alors --overlay-floor "
+                         "(ex 0.03) et --gamma (ex 0.4) pour faire ressortir "
+                         "les ondes faibles.")
     ap.add_argument("--overlay-floor", type=float, default=0.45,
                     help="seuil de l'overlay schlieren (haut = seuls les "
                          "chocs ; défaut 0.45)")
@@ -833,7 +840,7 @@ def main():
         rgb = colorize(rho, scale, args.style, args.gamma, args.k,
                        args.floor, sigma, args.cmap)
         if args.schlieren_overlay > 0:
-            dens = resample(amr0, bounds_of(idx), dims)
+            dens = resample(amr0, bounds_of(idx), dims, args.overlay_field)
             ssc = float(np.percentile(schlieren(dens, sigma), 99.5))
             rgb = overlay_schlieren(rgb, dens, ssc, args.overlay_floor,
                                     args.gamma, sigma, args.schlieren_overlay)
@@ -890,10 +897,11 @@ def main():
     if args.schlieren_overlay > 0:
         ps = []
         for f, i in zip(sub, subi):
-            r = resample(read_amr(f), bounds_of(i), (W // 4, H // 4))
+            r = resample(read_amr(f), bounds_of(i), (W // 4, H // 4),
+                         args.overlay_field)
             ps.append(np.percentile(schlieren(r, sigma / 4), 99.5))
         schscale = float(np.median(ps))
-        print(f"  overlay chocs |grad rho| = {schscale:.4f}")
+        print(f"  overlay chocs |grad {args.overlay_field}| = {schscale:.4f}")
 
     # --- passe 2 : rendu plein resolution (ralenti --hold + fige --freeze) ---
     tmp = args.frames_dir or tempfile.mkdtemp(prefix="schlieren_")
@@ -910,7 +918,7 @@ def main():
         top = colorize(rho, scale, args.style, args.gamma, args.k,
                        args.floor, sigma, args.cmap)
         if args.schlieren_overlay > 0:              # chocs en blanc par-dessus
-            dens = resample(amr, bounds_of(i), dims)
+            dens = resample(amr, bounds_of(i), dims, args.overlay_field)
             top = overlay_schlieren(top, dens, schscale, args.overlay_floor,
                                     args.gamma, sigma, args.schlieren_overlay)
         if args.amr_boxes:                          # maillage AMR sur le champ
