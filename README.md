@@ -127,7 +127,8 @@ from here by adding what you need:
 - **AMR**: an `[amr]` block (`levels`, `block`, `tag_threshold`,
   `tag_velocity`, `subcycle`, `regrid_every`).
 - **Boundaries**: `transmissive`, `reflective`, `inflow <state>`, `periodic`
-  (per axis), segmentable, and `analytic` — which re-evaluates the regions at
+  (per axis), open sides built from the waves (`outflow <p>`,
+  `farfield <state>`), segmentable, and `analytic` — which re-evaluates the regions at
   time *t* in the ghosts (an exact moving-shock inflow in one line).
 
 **3. Check the config** — prints the effective settings and flags unknown keys:

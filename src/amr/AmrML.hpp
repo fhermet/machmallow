@@ -84,6 +84,13 @@ public:
 
     std::function<void(Grid&, double)> fillPhysicalGhosts;
     std::function<void(Grid&, double, unsigned)> fillPatchPhysical;
+    // Two gases: ghosts of the physical sides that depend on the state AND
+    // on the gas (cf. CaseDef::fillGhostSidesSpecies), state and scalars
+    // together. Called after the two fills above, with the scalars of the
+    // cells of the grid: phi and Gamma, one value every `stride` Reals.
+    std::function<void(Grid&, Real* phi, Real* Gm, int stride, double,
+                       unsigned)>
+        fillSpeciesPhysical;
 
     // Optional immersed-solid mask: 1 where (x, y) is solid. Threaded
     // through every level — base + patch steps, restriction, refluxing,
@@ -177,7 +184,7 @@ public:
             baseInj_ = buildInj_(base, baseGeo_);
         }
         fillPhysicalGhosts(base, 0);
-        if (cfg_.species) baseScalarGhosts_();
+        if (cfg_.species) baseScalarGhosts_(0);
         // Repeated regrids let each new level tag from real (IC) data.
         for (int pass = 1; pass < cfg_.maxLevels; ++pass) {
             regrid();
@@ -225,7 +232,7 @@ public:
             baseInj_ = buildInj_(base, baseGeo_);
         }
         fillPhysicalGhosts(base, t);
-        if (cfg_.species) baseScalarGhosts_();
+        if (cfg_.species) baseScalarGhosts_(t);
         advanceTree_(0, dt, t, 0, 1);
     }
 
@@ -845,7 +852,7 @@ private:
         const auto refill = [&](double tt, Real th) {
             if (l == 0) {
                 fillPhysicalGhosts(base, tt);
-                if (sp) baseScalarGhosts_();
+                if (sp) baseScalarGhosts_(tt);
             } else {
                 fillLevelGhosts_(l, tt, th);
             }
@@ -1376,7 +1383,7 @@ private:
     }
     // Base scalar ghosts: periodic wrap on periodic axes (matching the
     // conserved fields), transmissive on physical sides.
-    void baseScalarGhosts_() {
+    void baseScalarGhosts_(double t) {
         for (auto* f : {&basePhi_, &baseGm_}) {
             if (cfg_.periodicX)
                 for (int j = 0; j < base.toty(); ++j)
@@ -1400,6 +1407,9 @@ private:
             (cfg_.periodicY ? 0u : (SideBottom | SideTop));
         if (sides)
             scalarPhysicalSides_(base, basePhi_, baseGm_, sides);
+        if (sides && fillSpeciesPhysical)
+            fillSpeciesPhysical(base, basePhi_.data(), baseGm_.data(), 1, t,
+                                sides);
     }
 
     static void scalarPhysical_(const Grid& g, std::vector<Real>& a,
@@ -1459,8 +1469,12 @@ private:
                 if (const unsigned sides = domainSides_(l, p))
                     fillPatchPhysical(p.grid, t, sides);
             if (cfg_.species)
-                if (const unsigned sides = domainSides_(l, p))
+                if (const unsigned sides = domainSides_(l, p)) {
                     scalarPhysicalSides_(p.grid, p.phi, p.Gmf, sides);
+                    if (fillSpeciesPhysical)
+                        fillSpeciesPhysical(p.grid, p.phi.data(),
+                                            p.Gmf.data(), 1, t, sides);
+                }
         }
     }
 
@@ -1660,7 +1674,8 @@ private:
             if (s > 0) {
                 if (l == 0) {
                     fillPhysicalGhosts(base, t + double(st.c) * dt);
-                    if (cfg_.species) baseScalarGhosts_();
+                    if (cfg_.species)
+                        baseScalarGhosts_(t + double(st.c) * dt);
                 } else {
                     fillLevelGhosts_(l, t + double(st.c) * dt,
                                      thBase + st.c * thSpan);
@@ -1724,7 +1739,11 @@ private:
         // cells per own-level regrid period at every depth).
         if (l + 1 < cfg_.maxLevels &&
             ++stepCounts_[l] % cfg_.regridEvery == 0) {
-            if (l == 0) fillPhysicalGhosts(base, t + dt);
+            if (l == 0) {
+                fillPhysicalGhosts(base, t + dt);
+                if (cfg_.species && fillSpeciesPhysical)
+                    baseScalarGhosts_(t + double(dt));
+            }
             if (movingOn_()) { // band where the bodies will be at next regrid
                 tGeo_ = t + double(dt);
                 horizon_ = cfg_.regridEvery < 4096

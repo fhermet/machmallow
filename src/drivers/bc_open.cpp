@@ -1,0 +1,477 @@
+// Gate of the open boundary conditions built from the waves
+// (numerics/CharBC.hpp): `outflow P` and `farfield NAME`, through the same
+// path as the runner (CaseDef -> AmrML).
+//
+//   1. an acoustic pulse leaves through the right side: what comes back,
+//      over the amplitude of the pulse (reflection coefficient), on one
+//      level and on 3 subcycled levels (the fine patches fill their own
+//      physical ghosts);
+//   2. the boundary as the interface of a Riemann problem with the exterior
+//      medium: an expansion and a shock entering the domain, against the
+//      exact solution, and against the same scheme computing the problem
+//      with the exterior inside a domain twice as long;
+//   3. a uniform oblique flow, subsonic or supersonic, entering through two
+//      sides and leaving through the two others, stays uniform;
+//   4. a blast in an open square: the field once the waves are out, against
+//      the same blast in a domain five times as large (waves at every
+//      incidence).
+//
+//   5. two gases: the pulse in a gas whose gamma is not the default one, and
+//      interfaces entering and leaving through far-field sides.
+//
+// The older types (`transmissive`, `inflow`, `backpressure`) run the same
+// tests, for the record: the numbers printed are the measured ones.
+
+#include "amr/AmrML.hpp"
+#include "cases/CaseDef.hpp"
+#include "core/Config.hpp"
+#include "numerics/ExactRiemann.hpp"
+#include "physics/Euler.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <vector>
+
+using namespace mm;
+
+namespace {
+
+Config fromText(const std::string& text) {
+    const std::string path =
+        (std::filesystem::temp_directory_path() / "mm_bc_open.ini").string();
+    std::ofstream(path) << text;
+    return Config::load(path);
+}
+
+struct Box {
+    double x0, x1, y0, y1;
+    int nx, ny;
+};
+struct Out {
+    std::vector<Prim> w; // interior cells of the base grid, row by row
+    std::vector<Real> Y; // two gases: their mass fraction of gas 2
+    double pDev = 0;     // largest |p - 1| seen at the end of a step
+    int nx = 0, ny = 0, steps = 0;
+    std::size_t maxPatches = 0, fineFills = 0;
+    const Prim& at(int i, int j) const {
+        return w[std::size_t(j) * nx + i];
+    }
+};
+
+// One run: domain `b`, named states + [bc] lines in `ini`, initial state
+// `ic(x, y)`, up to time T, on `levels` levels.
+// Two gases ([species] in `ini`): `icY(x, y)` is the mass fraction of gas 2
+// and `ic` is closed on the Gamma of that mixture; `hook` = false leaves
+// out the species-aware fill of the wave-based sides (sensitivity).
+Out run(const Box& b, const std::string& ini,
+        const std::function<Prim(Real, Real)>& ic, double T, int levels = 1,
+        Real tag = Real(0.01),
+        const std::function<Real(Real, Real)>& icY = nullptr,
+        bool hook = true) {
+    char head[256];
+    std::snprintf(head, sizeof head,
+                  "[domain]\nx0 = %.9g\nx1 = %.9g\ny0 = %.9g\ny1 = %.9g\n"
+                  "[grid]\nnx = %d\nny = %d\n",
+                  b.x0, b.x1, b.y0, b.y1, b.nx, b.ny);
+    const Config cfg = fromText(std::string(head) + ini);
+    const CaseDef cd = CaseDef::parse(cfg);
+
+    AmrConfig a;
+    a.blockC = 8;
+    a.maxLevels = levels;
+    a.tagThreshold = levels > 1 ? tag : Real(1e30);
+    a.regridEvery = 2;
+    a.subcycle = levels > 1;
+    a.periodicX = cd.periodicX;
+    a.periodicY = cd.periodicY;
+    const bool sp = cd.species();
+    const GasPair gas = cd.gases();
+    a.species = sp;
+    a.gamma1 = gas.gamma1;
+    a.gamma2 = gas.gamma2;
+    AmrML amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, a);
+    Out o;
+    amr.fillPhysicalGhosts = [&cd](Grid& g, double t) {
+        cd.fillGhosts(g, t);
+    };
+    amr.fillPatchPhysical = [&](Grid& g, double t, unsigned s) {
+        ++o.fineFills;
+        cd.fillGhostSides(g, t, s);
+    };
+    if (sp && hook)
+        amr.fillSpeciesPhysical = [&cd](Grid& g, Real* phi, Real* Gm, int st,
+                                        double t, unsigned s) {
+            cd.fillGhostSidesSpecies(
+                g, t, s,
+                [&](int i, int j) -> Real& {
+                    return phi[std::size_t(st) * g.idx(i, j)];
+                },
+                [&](int i, int j) -> Real& {
+                    return Gm[std::size_t(st) * g.idx(i, j)];
+                });
+        };
+    if (sp)
+        amr.init([&](Real x, Real y) {
+                     return toConsG(ic(x, y), gas.Gamma(icY(x, y)));
+                 },
+                 icY);
+    else
+        amr.init([&](Real x, Real y) { return toCons(ic(x, y)); });
+    const auto prim = [&](int i, int j) {
+        const Grid& g = amr.base;
+        return sp ? toPrimG(g.at(i, j), amr.baseGm()[g.idx(i, j)])
+                  : toPrim(g.at(i, j));
+    };
+
+    double t = 0;
+    while (t < T * (1 - 1e-9)) {
+        const Real dt = std::min(amr.maxStableDtAll(Real(0.4)), Real(T - t));
+        amr.step(dt, t);
+        t += double(dt);
+        ++o.steps;
+        std::size_t n = 0;
+        for (int l = 1; l < levels; ++l) n += amr.patchCount(l);
+        o.maxPatches = std::max(o.maxPatches, n);
+        for (int j = 0; j < amr.base.ny; ++j)
+            for (int i = 0; i < amr.base.nx; ++i)
+                o.pDev = std::max(
+                    o.pDev, std::fabs(double(prim(NG + i, NG + j).p) - 1));
+    }
+    const Grid& g = amr.base;
+    o.nx = g.nx;
+    o.ny = g.ny;
+    for (int j = 0; j < g.ny; ++j)
+        for (int i = 0; i < g.nx; ++i) {
+            o.w.push_back(prim(NG + i, NG + j));
+            if (sp)
+                o.Y.push_back(amr.basePhi()[g.idx(NG + i, NG + j)] /
+                              g.at(NG + i, NG + j).rho);
+        }
+    return o;
+}
+
+const char* kAmb = "[state.amb]\nrho = 1\nu = 0\nv = 0\np = 1\n"
+                   "[ic]\ndefault = amb\n";
+
+// ---- 1. acoustic pulse leaving through the right side ----------------------
+bool pulse() {
+    const double g = double(GAMMA), c0 = std::sqrt(g);
+    const auto ic = [&](double amp) {
+        return [=](Real x, Real) {
+            // simple wave running to the right: R- and the entropy uniform
+            const double e = (double(x) - 0.6) / 0.04;
+            const double c = c0 * (1 + amp * std::exp(-e * e));
+            return Prim{Real(std::pow(c / c0, 2 / (g - 1))),
+                        Real(2 * (c - c0) / (g - 1)), 0,
+                        Real(std::pow(c / c0, 2 * g / (g - 1)))};
+        };
+    };
+    const Box b{0, 1, 0, 0.04, 200, 8};
+    const auto back = [&](const char* right, double amp, int levels,
+                          Out* out = nullptr) {
+        const std::string ini = std::string(kAmb) +
+                                "[bc]\ny = periodic\nleft = transmissive\n"
+                                "right = " + right + "\n";
+        // amplitude of the pulse: the pressure of the initial state
+        double p0 = 0;
+        for (int i = 0; i < b.nx; ++i) {
+            const Real x = Real((i + 0.5) / b.nx);
+            p0 = std::max(p0, std::fabs(double(ic(amp)(x, 0).p) - 1));
+        }
+        // the pulse is out at t ~ 0.45; what the side sent back is then
+        // around x = 0.6
+        const Out o = run(b, ini, ic(amp), 0.75, levels, Real(0.002));
+        double r = 0;
+        for (const Prim& w : o.w) r = std::max(r, std::fabs(double(w.p) - 1));
+        if (out) *out = o;
+        return r / p0;
+    };
+    std::printf("1. acoustic pulse leaving through the right side (200 "
+                "cells, what comes back / amplitude)\n");
+    bool ok = true;
+    for (const double amp : {0.01, 0.05}) {
+        const double rT = back("transmissive", amp, 1);
+        const double rO = back("outflow 1", amp, 1);
+        const double rF = back("farfield amb", amp, 1);
+        const double rI = back("inflow amb", amp, 1);
+        const double rB = back("backpressure 0 1 1 1", amp, 1);
+        std::printf("   pressure amplitude %4.1f%%: outflow %.2e | farfield "
+                    "%.2e | transmissive %.2e | inflow %.2e | backpressure "
+                    "%.2e\n",
+                    100 * (std::pow(1 + amp, 2 * g / (g - 1)) - 1), rO, rF,
+                    rT, rI, rB);
+        ok = ok && rO < 5e-3 && rF < 5e-3 && rB > 0.5;
+    }
+    Out oa;
+    const double rA = back("outflow 1", 0.01, 3, &oa);
+    Out fa;
+    const double rFa = back("farfield amb", 0.01, 3, &fa);
+    std::printf("   3 subcycled levels: outflow %.2e | farfield %.2e (up to "
+                "%zu patches, %zu fills of fine physical ghosts)\n",
+                rA, rFa, oa.maxPatches, oa.fineFills);
+    ok = ok && rA < 5e-3 && rFa < 5e-3 && oa.fineFills > 0;
+    std::printf("   gates: outflow and farfield < 5e-3, backpressure "
+                "(reflecting by design) > 0.5: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
+
+// ---- 2. Riemann problem with the exterior medium ---------------------------
+bool riemann() {
+    const double g = double(GAMMA), T = 0.25;
+    struct Ext {
+        const char* name;
+        const char* bc;       // right side of the open domain
+        const char* dirichlet; // older equivalent, for the record (or null)
+        double rho, p;
+    };
+    const double pLow = 0.4;
+    const Ext cases[] = {
+        {"expansion entering, gas leaving (farfield)", "farfield ext",
+         "inflow ext", 0.5, pLow},
+        {"shock entering, gas entering (farfield)", "farfield ext",
+         "inflow ext", 2.0, 2.5},
+        {"expansion entering (outflow 0.4)", "outflow 0.4", nullptr,
+         std::pow(pLow, 1 / g), pLow},
+    };
+    std::printf("2. Riemann problem with the exterior medium, L1 error on "
+                "the density at t = %.2f (200 cells)\n", T);
+    bool ok = true;
+    for (const Ext& e : cases) {
+        char st[256];
+        std::snprintf(st, sizeof st,
+                      "[state.ext]\nrho = %.9g\nu = 0\nv = 0\np = %.9g\n",
+                      e.rho, e.p);
+        const auto ini = [&](const char* right) {
+            return std::string(kAmb) + st +
+                   "[bc]\ny = periodic\nleft = transmissive\nright = " +
+                   right + "\n";
+        };
+        const auto amb = [](Real, Real) { return Prim{1, 0, 0, 1}; };
+        const exact::State L{1, 0, 1}, R{e.rho, 0, e.p};
+        const auto err = [&](const Out& o, double dx) {
+            double s = 0;
+            for (int i = 0; i < 200; ++i) {
+                const double x = (i + 0.5) * dx;
+                s += std::fabs(double(o.at(i, 0).rho) -
+                               exact::sample(L, R, (x - 1) / T).rho);
+            }
+            return s / 200;
+        };
+        const Out open = run({0, 1, 0, 0.04, 200, 8}, ini(e.bc), amb, T);
+        // the exterior inside the domain: twice as long, same cells
+        const Out wide = run(
+            {0, 2, 0, 0.04, 400, 8}, ini("transmissive"),
+            [&](Real x, Real) {
+                return x < 1 ? Prim{1, 0, 0, 1}
+                             : Prim{Real(e.rho), 0, 0, Real(e.p)};
+            },
+            T);
+        const double eo = err(open, 1.0 / 200), ew = err(wide, 1.0 / 200);
+        std::printf("   %-44s: open boundary %.2e | exterior inside the "
+                    "domain %.2e", e.name, eo, ew);
+        if (e.dirichlet) {
+            const Out d = run({0, 1, 0, 0.04, 200, 8}, ini(e.dirichlet), amb,
+                              T);
+            std::printf(" | %s %.2e", e.dirichlet, err(d, 1.0 / 200));
+        }
+        std::printf("\n");
+        ok = ok && eo < 1.5 * ew + 2e-4;
+    }
+    std::printf("   gate: open boundary < 1.5 x (exterior inside the domain)"
+                " + 2e-4: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
+
+// ---- 3. uniform flow -------------------------------------------------------
+bool uniform() {
+    struct Flow {
+        const char* name;
+        const char* bc;
+        double u, v;
+    };
+    const Flow flows[] = {
+        {"subsonic oblique, farfield", "farfield f", 0.5, 0.3},
+        {"supersonic oblique, farfield", "farfield f", 2.0, 1.5},
+        {"at rest, outflow 1", "outflow 1", 0, 0},
+    };
+    std::printf("3. uniform flow through four open sides, 64 x 64, 200 "
+                "steps: largest deviation of rho, u, v, p\n");
+    bool ok = true;
+    for (const Flow& f : flows) {
+        char st[512];
+        std::snprintf(st, sizeof st,
+                      "[state.f]\nrho = 1\nu = %.9g\nv = %.9g\np = 1\n"
+                      "[ic]\ndefault = f\n[bc]\nleft = %s\nright = %s\n"
+                      "bottom = %s\ntop = %s\n",
+                      f.u, f.v, f.bc, f.bc, f.bc, f.bc);
+        const Prim w0{1, Real(f.u), Real(f.v), 1};
+        // 200 steps at CFL 0.4
+        const double T = 200 * 0.4 / 64 /
+                         (std::max(std::fabs(f.u), std::fabs(f.v)) +
+                          std::sqrt(double(GAMMA)));
+        const Out o = run({0, 1, 0, 1, 64, 64}, st,
+                          [&](Real, Real) { return w0; }, T);
+        double d = 0;
+        for (const Prim& w : o.w)
+            d = std::max({d, std::fabs(double(w.rho - w0.rho)),
+                          std::fabs(double(w.u - w0.u)),
+                          std::fabs(double(w.v - w0.v)),
+                          std::fabs(double(w.p - w0.p))});
+        std::printf("   %-30s: %.2e (%d steps)\n", f.name, d, o.steps);
+        ok = ok && d < 2e-5;
+    }
+    std::printf("   gate: < 2e-5: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
+
+// ---- 4. blast in an open square --------------------------------------------
+// The waves of a blast leave a square through its four sides, at every
+// incidence. In two dimensions a wave has a tail: behind the front the
+// pressure of the unbounded problem stays under the ambient one for a
+// while. A boundary that only knows the ambient state cannot carry that
+// tail (it would take the solution outside): while it lasts, every type is
+// off by its size. What separates them is the end: the open sides bring the
+// square back to the ambient state, as the unbounded problem does, when
+// `transmissive` keeps the pressure where the waves left it.
+bool blast() {
+    const int N = 96, R = 5; // reference: R times as large, same cells
+    const auto ic = [](Real x, Real y) {
+        const double r = std::hypot(double(x) - 0.4, double(y) - 0.55);
+        return r < 0.12 ? Prim{2, 0, 0, 3} : Prim{1, 0, 0, 1};
+    };
+    const auto ini = [&](const char* bc) {
+        return std::string(kAmb) + "[bc]\nleft = " + bc + "\nright = " + bc +
+               "\nbottom = " + bc + "\ntop = " + bc + "\n";
+    };
+    std::printf("4. blast in an open square (%d x %d), against the same in "
+                "a domain %d times as large: mean |p - p_ref| / p_amb\n", N,
+                N, R);
+    const double times[] = {1.2, 2.4};
+    const char* bcs[] = {"outflow 1", "farfield amb", "transmissive",
+                         "inflow amb"};
+    const int o0 = (R - 1) / 2 * N; // the square inside the reference
+    double e[2][4], tail[2];
+    for (int k = 0; k < 2; ++k) {
+        const Out ref = run({-2, 3, -2, 3, R * N, R * N},
+                            ini("transmissive"), ic, times[k]);
+        tail[k] = 0;
+        for (int j = 0; j < N; ++j)
+            for (int i = 0; i < N; ++i)
+                tail[k] += double(ref.at(o0 + i, o0 + j).p) - 1;
+        tail[k] /= N * N;
+        for (int m = 0; m < 4; ++m) {
+            const Out o = run({0, 1, 0, 1, N, N}, ini(bcs[m]), ic, times[k]);
+            double s = 0;
+            for (int j = 0; j < N; ++j)
+                for (int i = 0; i < N; ++i)
+                    s += std::fabs(double(o.at(i, j).p) -
+                                   double(ref.at(o0 + i, o0 + j).p));
+            e[k][m] = s / (N * N);
+        }
+        std::printf("   t = %.1f (tail of the unbounded problem: mean p - "
+                    "p_amb = %+.2e): outflow %.2e | farfield %.2e | "
+                    "transmissive %.2e | inflow %.2e\n",
+                    times[k], tail[k], e[k][0], e[k][1], e[k][2], e[k][3]);
+    }
+    const bool ok = e[1][0] < 3e-3 && e[1][1] < 3e-3 &&
+                    e[1][2] > 3 * std::max(e[1][0], e[1][1]);
+    std::printf("   gates at t = 2.4: outflow and farfield < 3e-3, "
+                "transmissive more than 3 times as far: %s\n",
+                ok ? "ok" : "FAIL");
+    return ok;
+}
+
+// ---- 5. two gases ----------------------------------------------------------
+// The wave-based sides take the gamma of the cell next to the boundary and
+// set the composition of their ghosts.
+bool twoGas() {
+    const double g2 = 1.25, c0 = std::sqrt(g2);
+    const std::string sp = "[species]\ngamma1 = 1.4\ngamma2 = 1.25\n";
+    const Box b{0, 1, 0, 0.04, 200, 8};
+    std::printf("5. two gases (gamma 1.4 and 1.25)\n");
+
+    // (a) the pulse of test 1 in gas 2
+    const auto ic = [&](Real x, Real) {
+        const double e = (double(x) - 0.6) / 0.04;
+        const double c = c0 * (1 + 0.01 * std::exp(-e * e));
+        return Prim{Real(std::pow(c / c0, 2 / (g2 - 1))),
+                    Real(2 * (c - c0) / (g2 - 1)), 0,
+                    Real(std::pow(c / c0, 2 * g2 / (g2 - 1)))};
+    };
+    const auto one = [](Real, Real) { return Real(1); };
+    double p0 = 0;
+    for (int i = 0; i < b.nx; ++i)
+        p0 = std::max(p0, std::fabs(double(ic(Real((i + 0.5) / b.nx), 0).p) -
+                                    1));
+    const auto back = [&](const char* right, bool hook) {
+        const std::string ini =
+            sp + "[state.amb]\nrho = 1\nu = 0\nv = 0\np = 1\ngas = 2\n"
+                 "[ic]\ndefault = amb\n[bc]\ny = periodic\n"
+                 "left = transmissive\nright = " + right + "\n";
+        const Out o = run(b, ini, ic, 0.75, 1, Real(0.01), one, hook);
+        double r = 0;
+        for (const Prim& w : o.w) r = std::max(r, std::fabs(double(w.p) - 1));
+        return r / p0;
+    };
+    const double rO = back("outflow 1", true), rF = back("farfield amb", true);
+    const double rN = back("outflow 1", false);
+    std::printf("   pulse leaving in gas 2, what comes back / amplitude: "
+                "outflow %.2e | farfield %.2e | outflow closed on gamma 1.4 "
+                "(no species fill) %.2e\n", rO, rF, rN);
+
+    // (b) gas 1 then gas 2 carried at u = 0.5 through the right side while
+    // gas 2 enters through the left one: the domain ends up filled with
+    // what the left side lets in, and the pressure is disturbed no more
+    // than by the same interface inside the domain (the scheme itself
+    // leaves a blip on a sharp interface: measured with transmissive sides
+    // before the interface reaches one)
+    const auto flow = [&](const char* left, const char* right) {
+        return sp + "[state.g1]\nrho = 1\nu = 0.5\nv = 0\np = 1\n"
+                    "[state.g2]\nrho = 0.5\nu = 0.5\nv = 0\np = 1\n"
+                    "gas = 2\n[ic]\ndefault = g1\n[bc]\ny = periodic\n"
+                    "left = " + left + "\nright = " + right + "\n";
+    };
+    const auto icY = [](Real x, Real) { return x < 0.5 ? Real(0) : Real(1); };
+    const auto icW = [](Real x, Real) {
+        return Prim{x < 0.5 ? Real(1) : Real(0.5), 0.5, 0, 1};
+    };
+    const Out in = run(b, flow("transmissive", "transmissive"), icW, 0.2, 1,
+                       Real(0.01), icY);
+    const Out o = run(b, flow("farfield g2", "farfield g1"), icW, 2.6, 1,
+                      Real(0.01), icY);
+    double dY = 0, dR = 0, dU = 0;
+    for (std::size_t k = 0; k < o.w.size(); ++k) {
+        dY = std::max(dY, std::fabs(double(o.Y[k]) - 1));
+        dR = std::max(dR, std::fabs(double(o.w[k].rho) - 0.5));
+        dU = std::max(dU, std::fabs(double(o.w[k].u) - 0.5));
+    }
+    std::printf("   interfaces entering and leaving at u = 0.5: largest "
+                "|p - 1| over the run %.2e (interface inside the domain: "
+                "%.2e) | at the end |Y - 1| %.2e, |rho - 0.5| %.2e, |u - "
+                "0.5| %.2e\n", o.pDev, in.pDev, dY, dR, dU);
+    const bool ok = rO < 5e-3 && rF < 5e-3 && rN > 10 * rO &&
+                    o.pDev < 1.2 * in.pDev && dY < 1e-3 && dR < 1e-3 &&
+                    dU < 2e-3;
+    std::printf("   gates: reflection < 5e-3 (10 times more without the "
+                "species fill), pressure < 1.2 x the interface inside, "
+                "composition and density 1e-3, velocity 2e-3: %s\n",
+                ok ? "ok" : "FAIL");
+    return ok;
+}
+
+} // namespace
+
+int main() {
+    bool ok = pulse();
+    ok = riemann() && ok;
+    ok = uniform() && ok;
+    ok = blast() && ok;
+    ok = twoGas() && ok;
+    std::printf("%s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}

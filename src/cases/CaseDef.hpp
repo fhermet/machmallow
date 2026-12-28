@@ -29,6 +29,7 @@
 #include "core/Boundary.hpp"
 #include "physics/Reaction.hpp"
 #include "physics/TwoGas.hpp"
+#include "numerics/CharBC.hpp"
 #include "core/Config.hpp"
 #include "core/Grid.hpp"
 #include "geometry/CutCell.hpp"
@@ -612,6 +613,31 @@ public:
         if (mask & SideTop) side_(g, t, 3);
     }
 
+    // Two gases: the ghosts of the sides whose state is built from the
+    // waves (outflow, farfield, reservoir, backpressure), state AND scalars
+    // together, with the Gamma of the interior cell. To call after
+    // fillGhostSides and the transmissive fill of the scalars, which it
+    // overrides on those sides and leaves alone on the others. `phiAt(i, j)`
+    // and `gmAt(i, j)` give phi = rho Y and Gamma = 1/(gamma - 1) of a cell
+    // of `g`, ghosts included, by reference.
+    template <class G, class PhiAt, class GmAt>
+    void fillGhostSidesSpecies(G& g, double t, unsigned mask, PhiAt&& phiAt,
+                               GmAt&& gmAt) const {
+        for (int d = 0; d < 4; ++d)
+            if (mask & (1u << d))
+                waveSide_(g, t, d, &phiAt, &gmAt);
+    }
+    // True if a side is built from the waves (cf. fillGhostSidesSpecies).
+    bool hasWaveSides() const {
+        for (int d = 0; d < 4; ++d) {
+            if (d < 2 ? periodicX : periodicY) continue;
+            if (wave_(sides_[d].a.type) ||
+                (sides_[d].split && wave_(sides_[d].b.type)))
+                return true;
+        }
+        return false;
+    }
+
     // True if every ghost cell written by fillGhosts / fillGhostSides is the
     // copy of a cell up to component signs, whatever the state, or a value
     // independent of the grid content (cf. AmrGpuMLCut::ghostsCopyOrData).
@@ -629,7 +655,7 @@ public:
                 case Bc::Reflective: // hydrostatic extrapolation under gravity
                     if ((d < 2 ? gx : gy) != 0) return false;
                     break;
-                default: // back pressure, reservoir: depend on the state
+                default: // built from the waves: depend on the state
                     return false;
                 }
             }
@@ -662,12 +688,19 @@ public:
 private:
     enum class Bc {
         Transmissive, Reflective, NoSlip, Analytic, Inflow, BackPressure,
-        Reservoir
+        Reservoir, Outflow, Farfield
     };
+    // Sides whose ghost state comes from numerics/CharBC.hpp.
+    static bool wave_(Bc b) {
+        return b == Bc::BackPressure || b == Bc::Reservoir ||
+               b == Bc::Outflow || b == Bc::Farfield;
+    }
     struct Spec {
         Bc type = Bc::Transmissive;
         Prim inflow{};
         Real inflowG = 1 / (GAMMA - 1); // EOS closure of the inflow gas
+        Real inflowY = 0;               // its mass fraction of gas 2
+        Real pAmb = 0;                  // outflow: ambient pressure
         // backpressure : schedule (t0,p0, t1,p1, ...) linéaire par morceaux,
         // maintenu avant t0 / après le dernier (plateaux = pauses de régime)
         std::vector<Real> bp;
@@ -1153,6 +1186,27 @@ private:
             const NamedState& ns = lookupState_(toks[i + 1]);
             s.inflow = ns.w;
             s.inflowG = 1 / (gammaOf_(ns.gas) - 1);
+        } else if (t == "farfield") {
+            // farfield NAME: open boundary on a medium in the state NAME
+            // (entering or leaving flow, decided cell by cell by the waves).
+            s.type = Bc::Farfield;
+            if (i + 1 >= end)
+                throw std::runtime_error("farfield needs a state name");
+            const NamedState& ns = lookupState_(toks[i + 1]);
+            s.inflow = ns.w;
+            s.inflowG = 1 / (gammaOf_(ns.gas) - 1);
+            s.inflowY = ns.gas == 2 ? Real(1) : Real(0);
+        } else if (t == "outflow") {
+            // outflow P: non-reflecting outflow towards an ambient medium
+            // at rest at the pressure P.
+            s.type = Bc::Outflow;
+            if (i + 2 != end)
+                throw std::runtime_error(
+                    "outflow needs the ambient pressure: outflow P");
+            s.pAmb = num_(toks[i + 1]);
+            if (!(s.pAmb > 0))
+                throw std::runtime_error(
+                    "outflow: the ambient pressure must be > 0");
         } else if (t == "reservoir") {
             // reservoir NOM : entrée subsonique à conditions d'arrêt
             // (NOM donne rho0, p0 ; la vitesse est déduite de la pression
@@ -1162,6 +1216,8 @@ private:
                 throw std::runtime_error("reservoir needs a state name");
             const NamedState& ns = lookupState_(toks[i + 1]);
             s.inflow = ns.w; // rho = rho0, p = p0 (état d'arrêt)
+            s.inflowG = 1 / (gammaOf_(ns.gas) - 1);
+            s.inflowY = ns.gas == 2 ? Real(1) : Real(0);
         } else if (t == "backpressure") {
             // backpressure t0 p0 t1 p1 ... : pression statique de sortie,
             // schedule linéaire par morceaux (plateaux = pauses de régime).
@@ -1275,49 +1331,108 @@ private:
                 case Bc::Inflow:
                     g.at(i, j) = toConsG(sp.inflow, sp.inflowG);
                     break;
-                case Bc::Reservoir: {
-                    // entrée à conditions d'arrêt (p0, rho0) : pression
-                    // statique = pression intérieure, état isentropique,
-                    // vitesse normale = M(p0/p) * a, dirigée vers l'intérieur.
-                    const Real p0 = sp.inflow.p, rho0 = sp.inflow.rho;
+                case Bc::Reservoir:    // entrée à conditions d'arrêt
+                case Bc::BackPressure: // pression de sortie imposée
+                case Bc::Outflow:      // sortie non réfléchissante
+                case Bc::Farfield: {   // champ lointain
+                    // état de bord par les ondes (numerics/CharBC.hpp),
+                    // à partir de la maille intérieure la plus proche
                     const int ci = xSide ? (dir == 0 ? NG : NG + g.nx - 1)
                                          : mi;
                     const int cj = xSide ? mj
                                          : (dir == 2 ? NG : NG + g.ny - 1);
-                    Real pi = std::min(toPrim(g.at(ci, cj)).p, p0);
-                    const Real e = (GAMMA - 1) / GAMMA;
-                    Real M2 = 2 / (GAMMA - 1) *
-                              (std::pow(p0 / std::max(pi, P_FLOOR), e) - 1);
-                    const Real M = std::min(std::sqrt(std::max(M2, Real(0))),
-                                            Real(0.999));
-                    const Real rho = rho0 * std::pow(pi / p0, 1 / GAMMA);
-                    const Real un = M * std::sqrt(GAMMA * pi / rho);
-                    Prim w{rho, 0, 0, pi};
-                    if (dir == 0) w.u = un;
-                    else if (dir == 1) w.u = -un;
-                    else if (dir == 2) w.v = un;
-                    else w.v = -un;
-                    g.at(i, j) = toCons(w);
-                    break;
-                }
-                case Bc::BackPressure: {
-                    // pression de sortie imposée (subsonique) / transmissif
-                    // (supersonique). rho, u, v extrapolés de l'intérieur.
-                    const int ci = xSide ? (dir == 0 ? NG : NG + g.nx - 1)
-                                         : mi;
-                    const int cj = xSide ? mj
-                                         : (dir == 2 ? NG : NG + g.ny - 1);
-                    Prim w = toPrim(g.at(ci, cj));
-                    const Real un = xSide ? w.u : w.v;
-                    if (std::fabs(un) < soundSpeedG(w, GAMMA)) {
-                        w.p = std::max(schedEval_(sp.bp, Real(t)), P_FLOOR);
-                        g.at(i, j) = toCons(w);
-                    } else {
-                        g.at(i, j) = g.at(ci, cj); // supersonique : sortie libre
-                    }
+                    const Wave wv =
+                        waveState_(sp, dir, t, toPrim(g.at(ci, cj)), GAMMA);
+                    if (wv.copy) g.at(i, j) = g.at(ci, cj);
+                    else g.at(i, j) = toCons(wv.w);
                     break;
                 }
                 }
+            }
+        }
+    }
+
+    // Ghost state of a wave-based spec on side `dir`, from the primitive
+    // state `wi` of the interior cell and its gamma. `ext`: the gas at the
+    // boundary is the exterior one; `copy`: the state is the interior one
+    // (supersonic outflow), to copy as it is.
+    struct Wave {
+        Prim w;
+        bool ext, copy;
+    };
+    Wave waveState_(const Spec& sp, int dir, double t, const Prim& wi,
+                    Real gi) const {
+        const bool xS = dir < 2;
+        const Real sg = (dir & 1) ? Real(1) : Real(-1); // outward normal
+        const auto toN = [&](const Prim& w) {
+            return charbc::NState{w.rho, sg * (xS ? w.u : w.v),
+                                  xS ? w.v : w.u, w.p};
+        };
+        const charbc::NState n = toN(wi);
+        charbc::Result r;
+        switch (sp.type) {
+        case Bc::Outflow:
+            r = charbc::outflow(n, gi, sp.pAmb);
+            break;
+        case Bc::Farfield:
+            r = charbc::farfield(n, gi, toN(sp.inflow),
+                                 1 + 1 / sp.inflowG);
+            break;
+        case Bc::BackPressure:
+            r = charbc::pressure(n, gi, schedEval_(sp.bp, Real(t)));
+            break;
+        default: // Reservoir
+            r = charbc::stagnation(n, gi, sp.inflow.p, sp.inflow.rho);
+            break;
+        }
+        Prim w{r.w.rho, 0, 0, r.w.p};
+        (xS ? w.u : w.v) = sg * r.w.un;
+        (xS ? w.v : w.u) = r.w.ut;
+        return {w, r.fromExterior, r.interior};
+    }
+
+    // Two gases: wave-based ghosts of side `dir`, state and scalars (cf.
+    // fillGhostSidesSpecies). Same cells and same nearest interior cell as
+    // side_.
+    template <class G, class PhiAt, class GmAt>
+    void waveSide_(G& g, double t, int dir, PhiAt* phiAt, GmAt* gmAt) const {
+        const Side& sd = sides_[dir];
+        if (!wave_(sd.a.type) && !(sd.split && wave_(sd.b.type))) return;
+        const bool xSide = dir < 2;
+        const int n1 = xSide ? g.toty() : g.totx();
+        for (int s = 0; s < n1; ++s) {
+            const Real coord = xSide ? g.yc(s) : g.xc(s);
+            const Spec& sp =
+                (sd.split && coord < sd.splitAt) ? sd.a
+                : sd.split                       ? sd.b
+                                                 : sd.a;
+            if (!wave_(sp.type)) continue;
+            const int ci = xSide ? (dir == 0 ? NG : NG + g.nx - 1) : s;
+            const int cj = xSide ? s : (dir == 2 ? NG : NG + g.ny - 1);
+            const Cons qi = g.at(ci, cj);
+            const Real Gi = (*gmAt)(ci, cj);
+            const Real phi = (*phiAt)(ci, cj);
+            const Wave wv =
+                waveState_(sp, dir, t, toPrimG(qi, Gi), 1 + 1 / Gi);
+            Cons qb = qi;
+            Real phib = phi, Gb = Gi;
+            if (!wv.copy) {
+                if (wv.ext) Gb = sp.inflowG;
+                const Real Y = wv.ext ? sp.inflowY
+                                      : phi / std::max(qi.rho, RHO_FLOOR);
+                qb = toConsG(wv.w, Gb);
+                phib = wv.w.rho * Y;
+            }
+            for (int k = 0; k < NG; ++k) {
+                const int i = xSide ? (dir == 0 ? NG - 1 - k
+                                                : NG + g.nx + k)
+                                    : s;
+                const int j = xSide ? s
+                                    : (dir == 2 ? NG - 1 - k
+                                                : NG + g.ny + k);
+                g.at(i, j) = qb;
+                (*phiAt)(i, j) = phib;
+                (*gmAt)(i, j) = Gb;
             }
         }
     }

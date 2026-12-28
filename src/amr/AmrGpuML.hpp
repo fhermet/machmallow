@@ -53,6 +53,13 @@ public:
 
     std::function<void(GridRef&, double)> fillPhysicalGhosts;
     std::function<void(GridRef&, double, unsigned)> fillPatchPhysical;
+    // Two gases: ghosts of the physical sides that depend on the state AND
+    // on the gas (cf. CaseDef::fillGhostSidesSpecies), state and scalars
+    // together. Called after the two fills above, with the scalars of the
+    // cells of the grid: phi and Gamma, one value every `stride` Reals.
+    std::function<void(GridRef&, Real* phi, Real* Gm, int stride, double,
+                       unsigned)>
+        fillSpeciesPhysical;
 
     // Optional immersed-solid mask: 1 where (x, y) is solid. Threaded
     // through every level (base + pooled patches), the GPU multi-level
@@ -419,7 +426,7 @@ public:
     void step(Real dt, double t) {
         GridRef b = coarseRef();
         fillPhysicalGhosts(b, t);
-        if (cfg_.species) baseScalarGhosts_();
+        if (cfg_.species) baseScalarGhosts_(t);
         advanceTree_(0, dt, t, 0, 1);
     }
 
@@ -894,8 +901,8 @@ private:
 
     // Base scalar ghosts: periodic wrap on periodic axes (matching the
     // conserved fields), transmissive on physical sides.
-    void baseScalarGhosts_() const {
-        const GridRef g = coarseRef();
+    void baseScalarGhosts_(double t) const {
+        GridRef g = coarseRef();
         PhiG* a = baseS();
         if (cfg_.periodicX)
             for (int j = 0; j < g.toty(); ++j)
@@ -913,6 +920,8 @@ private:
             (cfg_.periodicX ? 0u : (SideLeft | SideRight)) |
             (cfg_.periodicY ? 0u : (SideBottom | SideTop));
         if (sides) scalarPhysicalSides_(g, a, sides);
+        if (sides && fillSpeciesPhysical)
+            fillSpeciesPhysical(g, &a[0].phi, &a[0].G, 2, t, sides);
     }
 
     // Transmissive scalar ghosts on the requested domain sides only.
@@ -1028,8 +1037,12 @@ private:
                 if (const unsigned sides = domainSides_(l, p))
                     fillPatchPhysical(g, t, sides);
             if (ps)
-                if (const unsigned sides = domainSides_(l, p))
+                if (const unsigned sides = domainSides_(l, p)) {
                     scalarPhysicalSides_(g, ps, sides);
+                    if (fillSpeciesPhysical)
+                        fillSpeciesPhysical(g, &ps[0].phi, &ps[0].G, 2, t,
+                                            sides);
+                }
         });
     }
 
@@ -1092,7 +1105,8 @@ private:
                 if (l == 0) {
                     GridRef b = coarseRef();
                     fillPhysicalGhosts(b, t + double(C[s]) * dt);
-                    if (cfg_.species) baseScalarGhosts_();
+                    if (cfg_.species)
+                        baseScalarGhosts_(t + double(C[s]) * dt);
                 } else {
                     fillLevelGhosts_(l, t + double(C[s]) * dt,
                                      thBase + C[s] * thSpan);
@@ -1166,6 +1180,8 @@ private:
             if (l == 0) {
                 GridRef b = coarseRef();
                 fillPhysicalGhosts(b, t + dt);
+                if (cfg_.species && fillSpeciesPhysical)
+                    baseScalarGhosts_(t + double(dt));
             }
             regridFrom_(l + 1);
         }

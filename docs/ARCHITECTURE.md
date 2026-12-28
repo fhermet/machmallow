@@ -34,6 +34,7 @@ flowchart TD
         Hllc["Hllc.hpp<br/>HLLC Riemann flux"]
         Limiter["Limiter.hpp<br/>TVD slope limiter"]
         Exact["ExactRiemann.hpp<br/>exact Sod (validation)"]
+        CharBC["CharBC.hpp<br/>boundary states from the waves"]
     end
     subgraph L3["solver — single-grid schemes"]
         Muscl["Muscl2D.hpp<br/>MUSCL-Hancock + viscous"]

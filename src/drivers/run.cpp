@@ -507,11 +507,16 @@ int list() {
         "              touching allowed, no overlap)\n"
         "  [bc]       x|y = periodic\n"
         "             left|right|bottom|top = transmissive | reflective\n"
-        "                 | analytic | inflow X\n"
+        "                 | noslip | analytic | inflow X\n"
+        "                 | outflow P (non-reflecting side on an ambient\n"
+        "                   medium at rest at the pressure P)\n"
+        "                 | farfield X (open side on a medium in the\n"
+        "                   state X: entering or leaving flow, by the\n"
+        "                   waves)\n"
         "                 | reservoir X (stagnation-condition inlet:\n"
-        "                   X = stagnation state, non-reflecting)\n"
-        "                 | backpressure p0 p1 t0 t1 (outlet pressure\n"
-        "                   ramped from p0 to p1 over [t0,t1] ; transient)\n"
+        "                   X = stagnation state)\n"
+        "                 | backpressure t0 p0 t1 p1 ... (outlet pressure\n"
+        "                   held on a piecewise-linear schedule)\n"
         "                 [if x|y < val else <spec>]\n"
         "             ('analytic' evaluates the time-dependent region\n"
         "              stack at the ghosts: exact moving-shock BCs)\n"
@@ -701,6 +706,23 @@ int main(int argc, char** argv) {
                 cd.fillGhostSides(g, t, s);
             };
         };
+        // Two gases: the sides built from the waves (outflow, farfield,
+        // reservoir, backpressure) need the Gamma of the cells, and set
+        // the scalars of their ghosts (multi-level classes).
+        const auto wireSpecies = [&cd](auto& amr) {
+            if (!cd.species() || !cd.hasWaveSides()) return;
+            amr.fillSpeciesPhysical = [&cd](auto& g, Real* phi, Real* Gm,
+                                            int st, double t, unsigned s) {
+                cd.fillGhostSidesSpecies(
+                    g, t, s,
+                    [&](int i, int j) -> Real& {
+                        return phi[std::size_t(st) * g.idx(i, j)];
+                    },
+                    [&](int i, int j) -> Real& {
+                        return Gm[std::size_t(st) * g.idx(i, j)];
+                    });
+            };
+        };
 
         int rc;
         // Injection through body faces ([solid] inject.N): static 2nd-order
@@ -736,6 +758,7 @@ int main(int argc, char** argv) {
             } else {
                 AmrML amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, acfg);
                 wireCpu(amr);
+                wireSpecies(amr);
                 wireInject(amr);
                 if (moving || cutSpecies) amr.bodiesAt = bodiesAt;
                 else if (cutCell) amr.momentFn = momentFn;
@@ -755,6 +778,7 @@ int main(int argc, char** argv) {
                 AmrGpuMLCut amr(ctx, cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly,
                                 acfg);
                 wireGpu(amr);
+                wireSpecies(amr);
                 amr.ghostsCopyOrData = cd.ghostsCopyOrData();
                 wireInject(amr);
                 if (moving || cutSpecies) amr.bodiesAt = bodiesAt;
@@ -770,6 +794,7 @@ int main(int argc, char** argv) {
                 AmrGpuML amr(ctx, cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly,
                              acfg);
                 wireGpu(amr);
+                wireSpecies(amr);
                 if (cd.hasSolids())
                     amr.solidAt = [&cd](Real x, Real y) { return cd.solidAt(x, y); };
                 rc = runCase(amr, cd, cfg);

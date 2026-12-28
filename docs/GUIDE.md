@@ -126,7 +126,9 @@ top    = reflective
 ```
 Types: `transmissive`, `reflective`, `noslip` (viscous wall, `mu>0`),
 `analytic` (re-evaluates the regions at time t — exact moving-shock BC),
-`inflow X`. Segmentable: `... if x < val else ...`. Or `x|y = periodic`.
+`inflow X`, `outflow P` and `farfield X` (open sides built from the waves:
+ambient medium at rest at pressure P, or in the state X), `reservoir X`,
+`backpressure t0 p0 t1 p1 ...`. Segmentable: `... if x < val else ...`. Or `x|y = periodic`.
 
 **e) AMR + output + live view**
 ```ini
