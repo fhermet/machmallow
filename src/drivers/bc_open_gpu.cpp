@@ -10,7 +10,8 @@
 //      gamma (1.6) is not the default one: the sides must close the
 //      pressure on the Gamma of the cells;
 //   3. one gas, relaxed outflow sides (`outflow P relax T`): their memory
-//      follows the base grid of each class.
+//      follows the base grid of each class;
+//   4. two gases, subsonic inlets (`massflow`, `inlet`) letting gas 2 in.
 //
 // Usage: ./bc_open_gpu
 #include "amr/AmrGpuML.hpp"
@@ -42,7 +43,10 @@ struct Gap {
 
 // `relax`: four `outflow 1 relax 0.3` sides instead (each class has its own
 // case: the memory of these sides follows its own base grid).
-Gap blast(MetalContext& ctx, bool species, bool relax = false) {
+// `inlets`: the left side lets gas in instead (`massflow` on its lower half,
+// `inlet` on the upper one; gas 2 with two gases).
+Gap blast(MetalContext& ctx, bool species, bool relax = false,
+          bool inlets = false) {
     const std::string path =
         (std::filesystem::temp_directory_path() / "mm_bc_open_gpu.ini")
             .string();
@@ -51,7 +55,12 @@ Gap blast(MetalContext& ctx, bool species, bool relax = false) {
         << "\nny = " << N << "\n"
         << (species ? "[species]\ngamma1 = 1.6\ngamma2 = 1.25\n" : "")
         << "[state.amb]\nrho = 1\nu = 0\nv = 0\np = 1\n[ic]\ndefault = amb\n"
-        << (relax ? "[bc]\nleft = outflow 1 relax 0.3\n"
+        << "[state.jet]\nrho = 1\nu = 0.3\nv = 0\np = 1\n"
+        << (species ? "gas = 2\n" : "")
+        << (inlets ? "[bc]\nleft = massflow jet if y < 0.5 else inlet jet\n"
+                     "bottom = outflow 1\nright = farfield amb\n"
+                     "top = farfield amb\n"
+            : relax ? "[bc]\nleft = outflow 1 relax 0.3\n"
                     "bottom = outflow 1 relax 0.3\n"
                     "right = outflow 1 relax 0.3\ntop = outflow 1 relax 0.3\n"
                   : "[bc]\nleft = outflow 1\nbottom = outflow 1\n"
@@ -155,6 +164,7 @@ int main() {
     MetalContext ctx;
     const Gap a = blast(ctx, false), b = blast(ctx, true);
     const Gap c = blast(ctx, false, true);
+    const Gap d = blast(ctx, true, false, true);
     std::printf("open sides (outflow + farfield), blast leaving a square, 3 "
                 "subcycled levels, AmrGpuML against AmrML\n"
                 "  one gas   (%d steps, up to %zu finest patches): state "
@@ -163,11 +173,15 @@ int main() {
                 "%.2e, scalars %.2e, same hierarchy: %s\n"
                 "  one gas, four `outflow 1 relax 0.3` sides (%d steps): "
                 "state %.2e, same hierarchy: %s\n"
+                "  two gases, left side `massflow` / `inlet` of gas 2 (%d "
+                "steps): state %.2e, scalars %.2e, same hierarchy: %s\n"
                 "  gates: 1e-4\n",
                 a.steps, a.fine, a.state, a.same ? "yes" : "NO", b.steps,
                 b.fine, b.state, b.scal, b.same ? "yes" : "NO", c.steps,
-                c.state, c.same ? "yes" : "NO");
-    const bool ok = c.state < 1e-4 && c.same &&
+                c.state, c.same ? "yes" : "NO", d.steps, d.state, d.scal,
+                d.same ? "yes" : "NO");
+    const bool ok = c.state < 1e-4 && c.same && d.state < 1e-4 &&
+                    d.scal < 1e-4 && d.same &&
                     a.state < 1e-4 && a.same && a.fine > 0 &&
                     b.state < 1e-4 && b.scal < 1e-4 && b.same && b.fine > 0;
     std::printf("%s\n", ok ? "PASS" : "FAIL");

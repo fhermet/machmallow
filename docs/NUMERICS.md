@@ -225,6 +225,16 @@ the ghosts take the composition of the gas at the boundary
 the acoustic relations use the interior $\gamma$ (exact when the gases are
 the same).
 
+**Subsonic inlets** (`inlet NAME`, `massflow NAME`). Three quantities are
+imposed and one comes from the interior: the outgoing acoustic relation,
+taken as isentropic in the interior gas,
+$u_{n,b} + 2c_b/(\gamma-1) = u_{n,i} + 2c_i/(\gamma-1)$,
+$p_b = p_i (c_b/c_i)^{2\gamma/(\gamma-1)}$. Both impose the tangential
+velocity and the temperature $T = p/\rho$ of `NAME`, hence
+$\rho_b = p_b/T$. `inlet` imposes $u_{n,b}$; `massflow` imposes
+$\rho_b u_{n,b}$, the root of $u_n + \dot m T/p_b(u_n) = 0$ (Newton, 6
+steps). They hold a velocity or a flux: an acoustic wave is reflected.
+
 **Relaxation in time** (`outflow P relax T`). With an exterior at rest a
 stream that keeps leaving is pushed back: the steady state has
 $p_i - P \approx \rho c\,u_n/2$. No boundary state that depends on the

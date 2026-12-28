@@ -396,6 +396,8 @@ left|right|bottom|top = <spec>
 | `noslip` | adherent viscous wall (both components mirrored; `mu > 0`) |
 | `analytic` | re-evaluates the region stack at time `t` in the ghosts → **exact moving-shock BC** (top of the DMR) |
 | `inflow NAME` | imposes the primitive state `NAME` |
+| `inlet NAME` | **subsonic inlet, velocity imposed**: the velocity and the temperature p/ρ of `NAME` are imposed, the pressure comes from the interior (so the density of what enters follows it). `NAME` must enter through the side. With two gases what enters is the `gas` of `NAME` |
+| `massflow NAME` | **subsonic inlet, mass flow imposed**: the same with the mass flux ρu of `NAME` instead of its velocity |
 | `outflow P` | **non-reflecting side on an ambient medium at rest**, known by its pressure `P`: the waves leave, and the side brings the gas back to `P` afterwards (a `transmissive` side keeps the pressure where the waves left it). Supersonic outflow → transmissive. The gas that flows back in is the interior one |
 | `outflow P relax T` | the same, for a **stream that keeps leaving** (jet, duct exit): the exterior follows the stream with the time constant `T`, so the pressure next to the side settles at `P` (in about 2 `T`) instead of rising to push the stream out. Waves shorter than `T` still leave; slower ones are reflected as by an imposed pressure. Take `T` a few times the duration of the waves that must leave |
 | `farfield NAME` | **open side on a medium in the state `NAME`** (it may move): the boundary is the interface of a Riemann problem with that medium, so the flow enters or leaves cell by cell, a wave coming from outside enters as it should, and a uniform flow equal to `NAME` goes through unchanged. Supersonic inflow → `NAME`; supersonic outflow → transmissive. With two gases what enters is the `gas` of `NAME` |
@@ -404,6 +406,19 @@ left|right|bottom|top = <spec>
 
 **Segmented side**: `<specA> if x < val else <specB>` (or `if y < val`) —
 e.g. the bottom of the DMR: `analytic if x < 0.1667 else reflective`.
+
+**Which inlet?** `inflow` pins the whole state in the ghosts: right for a
+supersonic inlet, and for a subsonic one only if the pressure downstream
+happens to be that of the state. `inlet` and `massflow` let the pressure
+free (`cases/inlet_duct.ini`). Measured (gate `bc_open`, test 7), duct
+whose exit holds p = 1.2, state (ρ, u, p) = (1, 0.3, 1): `inlet` settles at
+u = 0.3 and `massflow` at ρu = 0.3, to 1e-4; `inflow` at u = 0.14, ρu =
+0.16. In a closed duct the mass let in by `massflow` is ρu × time to 3e-4
+while the pressure rises by 70%. `reservoir` imposes stagnation conditions
+instead. Limits: an inlet holds a velocity or a mass flux, so it
+**reflects** the acoustic waves (92% and 73% of a pulse, as a piston
+would): give the waves another way out (`outflow ... relax`), or the duct
+rings. Subsonic only, and no law in time yet (the state is constant).
 
 **Which open side?** `outflow` and `farfield` are built from the waves that
 cross the boundary (`numerics/CharBC.hpp`, [numerics](NUMERICS.md)); see

@@ -100,6 +100,49 @@ inline Result outflow(const NState& wi, Real gi, Real pAmb, Real unRef = 0) {
             false};
 }
 
+// Subsonic inlets. The gas that enters is the exterior one (`we`: what is
+// imposed is read from it, un < 0); the pressure is not imposed: it comes
+// from the interior along the outgoing acoustic relation, taken as
+// isentropic in the interior gas,
+//   un_b + 2 c_b / (gamma - 1) = un_i + 2 c_i / (gamma - 1),
+//   p_b = p_i (c_b / c_i)^(2 gamma / (gamma - 1)).
+// Both impose the temperature T = p / rho of `we`, so the density of what
+// enters follows the pressure. A state equal to `we` gives `we` back. They
+// hold a velocity or a mass flux: an acoustic wave that reaches them is
+// reflected (as by a piston).
+namespace detail {
+inline Real inletPressure(const NState& wi, Real gi, Real ci, Real un,
+                          Real& cb) {
+    cb = std::max(ci + Real(0.5) * (gi - 1) * (wi.un - un), Real(1e-3) * ci);
+    return std::max(wi.p * std::pow(cb / ci, 2 * gi / (gi - 1)), P_FLOOR);
+}
+} // namespace detail
+
+// Imposed velocity (normal and tangential) and temperature (`inlet`).
+inline Result velocityInlet(const NState& wi, Real gi, const NState& we) {
+    Real cb;
+    const Real pb = detail::inletPressure(wi, gi, soundSpeed(wi, gi), we.un,
+                                          cb);
+    return {{std::max(pb * we.rho / we.p, RHO_FLOOR), we.un, we.ut, pb},
+            true};
+}
+
+// Imposed mass flux rho un (that of `we`), tangential velocity and
+// temperature (`massflow`): the normal velocity is the root of
+// un + mdot T / p_b(un) = 0 (Newton from the velocity of `we`; the function
+// is increasing and nearly linear, a few steps reach rounding).
+inline Result massFlowInlet(const NState& wi, Real gi, const NState& we) {
+    const Real ci = soundSpeed(wi, gi);
+    const Real T = we.p / we.rho, mdot = -we.rho * we.un;
+    Real un = we.un, cb, pb = detail::inletPressure(wi, gi, ci, un, cb);
+    for (int k = 0; k < 6; ++k) {
+        const Real f = un + mdot * T / pb;
+        un -= f / (1 + mdot * T * gi / (pb * cb));
+        pb = detail::inletPressure(wi, gi, ci, un, cb);
+    }
+    return {{std::max(pb / T, RHO_FLOOR), un, we.ut, pb}, true};
+}
+
 // Imposed static pressure (`backpressure`): subsonic, the interior state
 // with the pressure replaced; supersonic, the interior state. Holds the
 // pressure, hence reflects the acoustic waves (coefficient -1).

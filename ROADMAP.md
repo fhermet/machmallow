@@ -1619,6 +1619,37 @@ normal velocity, slip). First brick laid:
     rocket cases keep their transmissive sides.
   - Limits: `relax` on `outflow` only (not `farfield`); one T per side
     segment, given by hand; the memory lives at the base resolution.
+- **Boundary conditions: subsonic inlets** ✅ (`feature/bc-inlets`; test 7
+  of `bc_open`, CI CPU; test 4 of `bc_open_gpu`, CI GPU; case
+  `cases/inlet_duct.ini`). `inlet NAME` imposes the velocity and the
+  temperature of a named state, `massflow NAME` its mass flux and its
+  temperature; the pressure comes from the interior along the outgoing
+  acoustic relation (`charbc::velocityInlet`, `massFlowInlet`), so the
+  density of what enters follows it. Two gases: what enters is the gas of
+  NAME. A state that does not enter through its side is refused at
+  parsing.
+  - Measured (`bc_open`, duct of 200 cells, state (1, 0.3, 1)). Exit
+    holding p = 1.2: `inlet` settles at (1.2, 0.3, 1.2) to 1.1e-4,
+    `massflow` at (1.2, 0.25, 1.2) to 1.5e-6; `inflow` at u = 0.144, rho u
+    = 0.164 (it pins a pressure of 1 in its ghosts). Inlet started at once
+    in gas at rest, against the exact piston solution with a hotter gas
+    let in: L1 error on the density 3.0e-3, pressure behind the shock
+    1.41303 for 1.41305. Closed duct, pressure rising to 1.70: mass let
+    in by `massflow` over rho u t, +3.5e-4 (`inlet` +66%, `inflow` -53%);
+    with gas 2 (gamma 1.25) let in a gas of gamma 1.6, +1.1e-4 for the
+    mass and for the mass of gas 2. Uniform flow equal to the state:
+    1e-8.
+  - GPU: `AmrGpuML` against `AmrML`, two gases, a side half `massflow`
+    half `inlet`, 3 subcycled levels: 3.1e-6 / 3.4e-5 (gate 1e-4). These
+    ghosts are filled on the CPU like the other wave-based sides.
+  - `cases/inlet_duct.ini`: settles at (1.2, 0.25, 1.2) to 3e-5 at t =
+    120.
+  - Limits: an inlet holds a velocity or a flux, so it reflects the
+    acoustic waves (92% of a pulse for `inlet`, 73% for `massflow`;
+    `farfield` 7e-5): a duct between an inlet and a held pressure rings
+    unless the exit absorbs (`outflow ... relax`). Subsonic only. The
+    state is constant in time (no ramp, no profile). Acoustic relation on
+    the interior gamma when the gas let in is another one.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 

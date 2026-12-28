@@ -379,6 +379,21 @@ public:
         c.sides_[1] = sideSpec("right", c.periodicX);
         c.sides_[2] = sideSpec("bottom", c.periodicY);
         c.sides_[3] = sideSpec("top", c.periodicY);
+        // an inlet lets gas in: its state must enter through its side
+        static const char* const sideName[4] = {"left", "right", "bottom",
+                                                "top"};
+        for (int d = 0; d < 4; ++d)
+            for (int k = 0; k < (c.sides_[d].split ? 2 : 1); ++k) {
+                const Spec& sp = k ? c.sides_[d].b : c.sides_[d].a;
+                if (sp.type != Bc::Inlet && sp.type != Bc::MassFlow) continue;
+                const Real un = ((d & 1) ? Real(1) : Real(-1)) *
+                                (d < 2 ? sp.inflow.u : sp.inflow.v);
+                if (!(un < 0))
+                    throw std::runtime_error(
+                        std::string("[bc] ") + sideName[d] +
+                        ": the state of an inlet / massflow side must "
+                        "enter the domain through it");
+            }
         return c;
     }
 
@@ -757,12 +772,13 @@ public:
 private:
     enum class Bc {
         Transmissive, Reflective, NoSlip, Analytic, Inflow, BackPressure,
-        Reservoir, Outflow, Farfield
+        Reservoir, Outflow, Farfield, Inlet, MassFlow
     };
     // Sides whose ghost state comes from numerics/CharBC.hpp.
     static bool wave_(Bc b) {
         return b == Bc::BackPressure || b == Bc::Reservoir ||
-               b == Bc::Outflow || b == Bc::Farfield;
+               b == Bc::Outflow || b == Bc::Farfield || b == Bc::Inlet ||
+               b == Bc::MassFlow;
     }
     struct Spec {
         Bc type = Bc::Transmissive;
@@ -1266,6 +1282,17 @@ private:
             s.inflow = ns.w;
             s.inflowG = 1 / (gammaOf_(ns.gas) - 1);
             s.inflowY = ns.gas == 2 ? Real(1) : Real(0);
+        } else if (t == "inlet" || t == "massflow") {
+            // inlet NAME: subsonic inlet, velocity and temperature of NAME
+            // imposed; massflow NAME: its mass flux rho u and temperature.
+            // The pressure comes from the interior.
+            s.type = t == "inlet" ? Bc::Inlet : Bc::MassFlow;
+            if (i + 2 != end)
+                throw std::runtime_error(t + " needs a state name");
+            const NamedState& ns = lookupState_(toks[i + 1]);
+            s.inflow = ns.w;
+            s.inflowG = 1 / (gammaOf_(ns.gas) - 1);
+            s.inflowY = ns.gas == 2 ? Real(1) : Real(0);
         } else if (t == "outflow") {
             // outflow P: non-reflecting outflow towards an ambient medium
             // at rest at the pressure P.
@@ -1414,6 +1441,8 @@ private:
                 case Bc::Reservoir:    // entrée à conditions d'arrêt
                 case Bc::BackPressure: // pression de sortie imposée
                 case Bc::Outflow:      // sortie non réfléchissante
+                case Bc::Inlet:        // entrée à vitesse imposée
+                case Bc::MassFlow:     // entrée à débit imposé
                 case Bc::Farfield: {   // champ lointain
                     // état de bord par les ondes (numerics/CharBC.hpp),
                     // à partir de la maille intérieure la plus proche
@@ -1458,6 +1487,12 @@ private:
         case Bc::Farfield:
             r = charbc::farfield(n, gi, toN(sp.inflow),
                                  1 + 1 / sp.inflowG);
+            break;
+        case Bc::Inlet:
+            r = charbc::velocityInlet(n, gi, toN(sp.inflow));
+            break;
+        case Bc::MassFlow:
+            r = charbc::massFlowInlet(n, gi, toN(sp.inflow));
             break;
         case Bc::BackPressure:
             r = charbc::pressure(n, gi, schedEval_(sp.bp, Real(t)));
