@@ -18,6 +18,8 @@
 //
 //   5. two gases: the pulse in a gas whose gamma is not the default one, and
 //      interfaces entering and leaving through far-field sides.
+//   6. `outflow P relax T`: a stream that keeps leaving settles at the
+//      ambient pressure, and a short wave still leaves.
 //
 // The older types (`transmissive`, `inflow`, `backpressure`) run the same
 // tests, for the record: the numbers printed are the measured ones.
@@ -35,6 +37,7 @@
 #include <fstream>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace mm;
@@ -134,6 +137,7 @@ Out run(const Box& b, const std::string& ini,
         amr.step(dt, t);
         t += double(dt);
         ++o.steps;
+        if (cd.hasRelaxSides()) cd.relaxOpenSides(amr.base, double(dt));
         std::size_t n = 0;
         for (int l = 1; l < levels; ++l) n += amr.patchCount(l);
         o.maxPatches = std::max(o.maxPatches, n);
@@ -464,6 +468,77 @@ bool twoGas() {
     return ok;
 }
 
+// ---- 6. relaxed outflow ----------------------------------------------------
+// `outflow P relax T`: the exterior follows the stream that leaves, with
+// the time constant T. A stream that keeps leaving settles at the ambient
+// pressure (an exterior at rest pushes it back), and a wave shorter than T
+// still leaves.
+bool relaxed() {
+    const Box b{0, 1, 0, 0.04, 200, 8};
+    std::printf("6. relaxed outflow (`outflow 1 relax T`)\n");
+    // (a) gas at rest, set in motion from the left side at u = 0.3: once
+    // the starting wave is out, the duct should hold (1, 0.3, 1)
+    const auto duct = [&](const char* right, double T) {
+        const std::string ini =
+            std::string(kAmb) +
+            "[state.in]\nrho = 1\nu = 0.3\nv = 0\np = 1\n"
+            "[bc]\ny = periodic\nleft = inflow in\nright = " + right + "\n";
+        const Out o = run(b, ini, [](Real, Real) { return Prim{1, 0, 0, 1}; },
+                          T);
+        double dp = 0, du = 0;
+        for (const Prim& w : o.w) {
+            dp = std::max(dp, std::fabs(double(w.p) - 1));
+            du = std::max(du, std::fabs(double(w.u) - 0.3));
+        }
+        return std::pair<double, double>{dp, du};
+    };
+    const auto pO = duct("outflow 1", 20), pT = duct("transmissive", 20);
+    const auto pB = duct("backpressure 0 1 1 1", 20);
+    const auto pR = duct("outflow 1 relax 0.5", 20);
+    const auto pR5 = duct("outflow 1 relax 0.5", 5);
+    std::printf("   stream at u = 0.3 leaving a duct, t = 20, largest |p - "
+                "1| and |u - 0.3|: relax 0.5: %.2e, %.2e (at t = 5: %.2e, "
+                "%.2e) | outflow: %.2e, %.2e | transmissive: %.2e, %.2e | "
+                "backpressure: %.2e, %.2e\n",
+                pR.first, pR.second, pR5.first, pR5.second, pO.first,
+                pO.second, pT.first, pT.second, pB.first, pB.second);
+
+    // (b) the pulse of test 1 (it crosses the side in 0.1)
+    const double g = double(GAMMA), c0 = std::sqrt(g);
+    const auto ic = [=](Real x, Real) {
+        const double e = (double(x) - 0.6) / 0.04;
+        const double c = c0 * (1 + 0.01 * std::exp(-e * e));
+        return Prim{Real(std::pow(c / c0, 2 / (g - 1))),
+                    Real(2 * (c - c0) / (g - 1)), 0,
+                    Real(std::pow(c / c0, 2 * g / (g - 1)))};
+    };
+    double p0 = 0;
+    for (int i = 0; i < b.nx; ++i)
+        p0 = std::max(p0, std::fabs(double(ic(Real((i + 0.5) / b.nx), 0).p) -
+                                    1));
+    const auto back = [&](const char* right) {
+        const std::string ini = std::string(kAmb) +
+                                "[bc]\ny = periodic\nleft = transmissive\n"
+                                "right = " + right + "\n";
+        const Out o = run(b, ini, ic, 0.75);
+        double r = 0;
+        for (const Prim& w : o.w) r = std::max(r, std::fabs(double(w.p) - 1));
+        return r / p0;
+    };
+    const double r2 = back("outflow 1 relax 2"), r05 = back("outflow 1 relax 0.5");
+    const double r005 = back("outflow 1 relax 0.05");
+    std::printf("   acoustic pulse leaving, what comes back / amplitude: "
+                "relax 2: %.2e | relax 0.5: %.2e | relax 0.05 (shorter than "
+                "the pulse): %.2e\n", r2, r05, r005);
+    const bool ok = pR.first < 2e-3 && pR.second < 2e-3 && pO.first > 0.05 &&
+                    r05 < 0.1 && r2 < r05 && r05 < r005;
+    std::printf("   gates: stream at the ambient pressure and at u to 2e-3 "
+                "with the relaxation (more than 5e-2 off without), pulse "
+                "under 0.1 for relax 0.5 and smaller as T grows: %s\n",
+                ok ? "ok" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -472,6 +547,7 @@ int main() {
     ok = uniform() && ok;
     ok = blast() && ok;
     ok = twoGas() && ok;
+    ok = relaxed() && ok;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

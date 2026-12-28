@@ -86,6 +86,7 @@ jobs:
           ./build/checkpoint_tree_gpu
           tools/restart_check.sh cases/rocket_tilt.ini 30
           tools/restart_check.sh cases/rocket_twogas.ini 20
+          tools/restart_check.sh cases/open_jet.ini 1500
           tools/restart_check.sh cases/bubble.ini 14
           tools/restart_check.sh cases/train_tunnel.ini 30
           ./build/run cases/piston_moving.ini

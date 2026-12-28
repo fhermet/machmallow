@@ -225,10 +225,27 @@ the ghosts take the composition of the gas at the boundary
 the acoustic relations use the interior $\gamma$ (exact when the gases are
 the same).
 
+**Relaxation in time** (`outflow P relax T`). With an exterior at rest a
+stream that keeps leaving is pushed back: the steady state has
+$p_i - P \approx \rho c\,u_n/2$. No boundary state that depends on the
+interior state alone can both let the waves out and hold $P$ under a
+stream, so the side keeps a memory: the normal velocity $u_{ref}$ of its
+exterior medium, one value per base cell along the side, which follows the
+interior,
+
+$$ \frac{d u_{ref}}{dt} = \frac{u_{n,i} - u_{ref}}{T}, $$
+
+advanced after each base step (exact exponential over the step), and used
+as $u_{n,e}$ in the formula above. A wave shorter than $T$ sees a fixed
+exterior and leaves; over long times $u_{ref} \to u_{n,i}$ and the pressure
+next to the side relaxes to $P$ at the rate $1/(2T)$: the low-pass
+behaviour of the NSCBC outflow, in ghost-cell form. The memory is the only
+state of a case outside the grids; it is saved in the checkpoints.
+
 These conditions are local and one-dimensional: see the limits in
 [the case format](CASE_FORMAT.md) (tail of a 2D wave, sustained stream
-through `outflow`, vortex crossing the side). A relaxation towards the
-ambient pressure in time (NSCBC) is not done.
+through `outflow`, exterior not at the ambient pressure, vortex crossing
+the side).
 
 ---
 

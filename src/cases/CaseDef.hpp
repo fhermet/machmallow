@@ -627,6 +627,75 @@ public:
             if (mask & (1u << d))
                 waveSide_(g, t, d, &phiAt, &gmAt);
     }
+    // ---- relaxed outflow sides (`outflow P relax T`) -----------------------
+    // Their memory: the normal velocity of the exterior medium, one value
+    // per base cell along each side, which follows the interior slowly
+    // (numerics/CharBC.hpp). It is the only state of a case that is not in
+    // the grids: the runner advances it after each base step and saves it
+    // in the checkpoints.
+    bool hasRelaxSides() const {
+        for (int d = 0; d < 4; ++d) {
+            if (d < 2 ? periodicX : periodicY) continue;
+            if (sides_[d].a.relax > 0 ||
+                (sides_[d].split && sides_[d].b.relax > 0))
+                return true;
+        }
+        return false;
+    }
+    // After a base step of `dt`: `base` is the base grid (restricted from
+    // the finer levels).
+    template <class G>
+    void relaxOpenSides(const G& base, double dt) const {
+        for (int d = 0; d < 4; ++d) {
+            const Side& sd = sides_[d];
+            if (!(sd.a.relax > 0) && !(sd.split && sd.b.relax > 0)) continue;
+            const bool xS = d < 2;
+            const int n = xS ? base.ny : base.nx;
+            std::vector<Real>& m = unRef_[d];
+            if (int(m.size()) != n) m.assign(std::size_t(n), Real(0));
+            const Real sg = (d & 1) ? Real(1) : Real(-1);
+            for (int k = 0; k < n; ++k) {
+                const int i = xS ? (d == 0 ? NG : NG + base.nx - 1) : NG + k;
+                const int j = xS ? NG + k : (d == 2 ? NG : NG + base.ny - 1);
+                const Real coord = xS ? base.yc(j) : base.xc(i);
+                const Spec& sp = (sd.split && coord >= sd.splitAt) ? sd.b
+                                                                   : sd.a;
+                if (!(sp.relax > 0)) continue;
+                const Cons& q = base.at(i, j);
+                const Real un =
+                    sg * (xS ? q.mx : q.my) / std::max(q.rho, RHO_FLOOR);
+                m[std::size_t(k)] +=
+                    Real(1 - std::exp(-dt / double(sp.relax))) *
+                    (un - m[std::size_t(k)]);
+            }
+        }
+    }
+    // The memory as one vector (4 sides, each: its size then its values),
+    // for the checkpoints.
+    std::vector<double> openSideState() const {
+        std::vector<double> s;
+        for (int d = 0; d < 4; ++d) {
+            s.push_back(double(unRef_[d].size()));
+            for (const Real v : unRef_[d]) s.push_back(double(v));
+        }
+        return s;
+    }
+    void setOpenSideState(const std::vector<double>& s) const {
+        std::size_t k = 0;
+        for (int d = 0; d < 4; ++d) {
+            if (k >= s.size()) {
+                unRef_[d].clear();
+                continue;
+            }
+            const std::size_t n = std::size_t(s[k++]);
+            if (k + n > s.size())
+                throw std::runtime_error(
+                    "checkpoint: malformed open-side memory");
+            unRef_[d].resize(n);
+            for (std::size_t q = 0; q < n; ++q) unRef_[d][q] = Real(s[k++]);
+        }
+    }
+
     // True if a side is built from the waves (cf. fillGhostSidesSpecies).
     bool hasWaveSides() const {
         for (int d = 0; d < 4; ++d) {
@@ -701,6 +770,7 @@ private:
         Real inflowG = 1 / (GAMMA - 1); // EOS closure of the inflow gas
         Real inflowY = 0;               // its mass fraction of gas 2
         Real pAmb = 0;                  // outflow: ambient pressure
+        Real relax = 0;                 // outflow: relaxation time (0: none)
         // backpressure : schedule (t0,p0, t1,p1, ...) linéaire par morceaux,
         // maintenu avant t0 / après le dernier (plateaux = pauses de régime)
         std::vector<Real> bp;
@@ -1199,14 +1269,24 @@ private:
         } else if (t == "outflow") {
             // outflow P: non-reflecting outflow towards an ambient medium
             // at rest at the pressure P.
+            // `outflow P relax T`: the exterior follows the stream that
+            // leaves, with the time constant T (cf. relaxOpenSides).
             s.type = Bc::Outflow;
-            if (i + 2 != end)
+            const bool rl = i + 4 == end && toks[i + 2] == "relax";
+            if (i + 2 != end && !rl)
                 throw std::runtime_error(
-                    "outflow needs the ambient pressure: outflow P");
+                    "outflow needs the ambient pressure: outflow P [relax "
+                    "T]");
             s.pAmb = num_(toks[i + 1]);
             if (!(s.pAmb > 0))
                 throw std::runtime_error(
                     "outflow: the ambient pressure must be > 0");
+            if (rl) {
+                s.relax = num_(toks[i + 3]);
+                if (!(s.relax > 0))
+                    throw std::runtime_error(
+                        "outflow: the relaxation time must be > 0");
+            }
         } else if (t == "reservoir") {
             // reservoir NOM : entrée subsonique à conditions d'arrêt
             // (NOM donne rho0, p0 ; la vitesse est déduite de la pression
@@ -1342,7 +1422,8 @@ private:
                     const int cj = xSide ? mj
                                          : (dir == 2 ? NG : NG + g.ny - 1);
                     const Wave wv =
-                        waveState_(sp, dir, t, toPrim(g.at(ci, cj)), GAMMA);
+                        waveState_(sp, dir, t, toPrim(g.at(ci, cj)), GAMMA,
+                                   unRefAt_(sp, dir, coord));
                     if (wv.copy) g.at(i, j) = g.at(ci, cj);
                     else g.at(i, j) = toCons(wv.w);
                     break;
@@ -1361,7 +1442,7 @@ private:
         bool ext, copy;
     };
     Wave waveState_(const Spec& sp, int dir, double t, const Prim& wi,
-                    Real gi) const {
+                    Real gi, Real unRef) const {
         const bool xS = dir < 2;
         const Real sg = (dir & 1) ? Real(1) : Real(-1); // outward normal
         const auto toN = [&](const Prim& w) {
@@ -1372,7 +1453,7 @@ private:
         charbc::Result r;
         switch (sp.type) {
         case Bc::Outflow:
-            r = charbc::outflow(n, gi, sp.pAmb);
+            r = charbc::outflow(n, gi, sp.pAmb, unRef);
             break;
         case Bc::Farfield:
             r = charbc::farfield(n, gi, toN(sp.inflow),
@@ -1389,6 +1470,17 @@ private:
         (xS ? w.u : w.v) = sg * r.w.un;
         (xS ? w.v : w.u) = r.w.ut;
         return {w, r.fromExterior, r.interior};
+    }
+
+    // Relaxed outflow: velocity of the exterior medium at the coordinate
+    // `coord` along side `dir` (0 before the first base step).
+    Real unRefAt_(const Spec& sp, int dir, Real coord) const {
+        const std::vector<Real>& m = unRef_[dir];
+        if (!(sp.relax > 0) || m.empty()) return 0;
+        const bool xS = dir < 2;
+        const Real h = xS ? ly / Real(ny) : lx / Real(nx);
+        const int k = int(std::floor((coord - (xS ? y0 : x0)) / h));
+        return m[std::size_t(std::clamp(k, 0, int(m.size()) - 1))];
     }
 
     // Two gases: wave-based ghosts of side `dir`, state and scalars (cf.
@@ -1412,8 +1504,8 @@ private:
             const Cons qi = g.at(ci, cj);
             const Real Gi = (*gmAt)(ci, cj);
             const Real phi = (*phiAt)(ci, cj);
-            const Wave wv =
-                waveState_(sp, dir, t, toPrimG(qi, Gi), 1 + 1 / Gi);
+            const Wave wv = waveState_(sp, dir, t, toPrimG(qi, Gi),
+                                       1 + 1 / Gi, unRefAt_(sp, dir, coord));
             Cons qb = qi;
             Real phib = phi, Gb = Gi;
             if (!wv.copy) {
@@ -1458,6 +1550,7 @@ private:
     Prim injFrom_{};     //                        start state
     std::vector<Perturb> perturbs_;
     Side sides_[4];
+    mutable std::vector<Real> unRef_[4]; // memory of the relaxed outflows
 };
 
 } // namespace mm

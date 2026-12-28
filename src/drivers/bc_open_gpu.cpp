@@ -8,7 +8,9 @@
 //      on the two others;
 //   2. two gases: the same blast, of gas 2 (gamma 1.25) in a gas 1 whose
 //      gamma (1.6) is not the default one: the sides must close the
-//      pressure on the Gamma of the cells.
+//      pressure on the Gamma of the cells;
+//   3. one gas, relaxed outflow sides (`outflow P relax T`): their memory
+//      follows the base grid of each class.
 //
 // Usage: ./bc_open_gpu
 #include "amr/AmrGpuML.hpp"
@@ -38,7 +40,9 @@ struct Gap {
     std::size_t fine = 0;
 };
 
-Gap blast(MetalContext& ctx, bool species) {
+// `relax`: four `outflow 1 relax 0.3` sides instead (each class has its own
+// case: the memory of these sides follows its own base grid).
+Gap blast(MetalContext& ctx, bool species, bool relax = false) {
     const std::string path =
         (std::filesystem::temp_directory_path() / "mm_bc_open_gpu.ini")
             .string();
@@ -47,10 +51,14 @@ Gap blast(MetalContext& ctx, bool species) {
         << "\nny = " << N << "\n"
         << (species ? "[species]\ngamma1 = 1.6\ngamma2 = 1.25\n" : "")
         << "[state.amb]\nrho = 1\nu = 0\nv = 0\np = 1\n[ic]\ndefault = amb\n"
-        << "[bc]\nleft = outflow 1\nbottom = outflow 1\n"
-           "right = farfield amb\ntop = farfield amb\n";
-    const CaseDef cd = CaseDef::parse(Config::load(path));
-    const GasPair gas = cd.gases();
+        << (relax ? "[bc]\nleft = outflow 1 relax 0.3\n"
+                    "bottom = outflow 1 relax 0.3\n"
+                    "right = outflow 1 relax 0.3\ntop = outflow 1 relax 0.3\n"
+                  : "[bc]\nleft = outflow 1\nbottom = outflow 1\n"
+                    "right = farfield amb\ntop = farfield amb\n");
+    const CaseDef cdC = CaseDef::parse(Config::load(path));
+    const CaseDef cdG = CaseDef::parse(Config::load(path));
+    const GasPair gas = cdC.gases();
 
     AmrConfig cfg;
     cfg.blockC = BC;
@@ -70,7 +78,7 @@ Gap blast(MetalContext& ctx, bool species) {
         const Prim w = inDisk(x, y) ? Prim{2, 0, 0, 3} : Prim{1, 0, 0, 1};
         return species ? toConsG(w, gas.Gamma(icY(x, y))) : toCons(w);
     };
-    const auto wire = [&](auto& amr) {
+    const auto wire = [&](auto& amr, const CaseDef& cd) {
         amr.fillPhysicalGhosts = [&cd](auto& g, double t) {
             cd.fillGhosts(g, t);
         };
@@ -94,8 +102,8 @@ Gap blast(MetalContext& ctx, bool species) {
     };
     AmrML cpu(N, N, 0, 0, 1, 1, cfg);
     AmrGpuML gpu(ctx, N, N, 0, 0, 1, 1, cfg);
-    wire(cpu);
-    wire(gpu);
+    wire(cpu, cdC);
+    wire(gpu, cdG);
 
     Gap r;
     double t = 0;
@@ -105,6 +113,10 @@ Gap blast(MetalContext& ctx, bool species) {
         if (t + double(dt) > T) dt = Real(T - t);
         cpu.step(dt, t);
         gpu.step(dt, t);
+        if (relax) {
+            cdC.relaxOpenSides(cpu.base, double(dt));
+            cdG.relaxOpenSides(gpu.coarseRef(), double(dt));
+        }
         t += double(dt);
         ++r.steps;
         const GridRef gb = gpu.coarseRef();
@@ -142,16 +154,21 @@ Gap blast(MetalContext& ctx, bool species) {
 int main() {
     MetalContext ctx;
     const Gap a = blast(ctx, false), b = blast(ctx, true);
+    const Gap c = blast(ctx, false, true);
     std::printf("open sides (outflow + farfield), blast leaving a square, 3 "
                 "subcycled levels, AmrGpuML against AmrML\n"
                 "  one gas   (%d steps, up to %zu finest patches): state "
                 "%.2e, same hierarchy: %s\n"
                 "  two gases (%d steps, up to %zu finest patches): state "
                 "%.2e, scalars %.2e, same hierarchy: %s\n"
+                "  one gas, four `outflow 1 relax 0.3` sides (%d steps): "
+                "state %.2e, same hierarchy: %s\n"
                 "  gates: 1e-4\n",
                 a.steps, a.fine, a.state, a.same ? "yes" : "NO", b.steps,
-                b.fine, b.state, b.scal, b.same ? "yes" : "NO");
-    const bool ok = a.state < 1e-4 && a.same && a.fine > 0 &&
+                b.fine, b.state, b.scal, b.same ? "yes" : "NO", c.steps,
+                c.state, c.same ? "yes" : "NO");
+    const bool ok = c.state < 1e-4 && c.same &&
+                    a.state < 1e-4 && a.same && a.fine > 0 &&
                     b.state < 1e-4 && b.scal < 1e-4 && b.same && b.fine > 0;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
