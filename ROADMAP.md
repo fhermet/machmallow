@@ -1797,19 +1797,48 @@ normal velocity, slip). First brick laid:
     it does now.
   - Limits. Not with two gases (the runner prints a note). With cut cells
     a side with two conditions of which only one is such a wall stays a
-    ghost-cell wall (note printed). NOT fixed, and not the walls: with
-    cut cells on 3 levels the same cavity drifts by 7e-5 on CPU (5e-5
-    without the tight walls) and 1.5e-4 on GPU; cause not looked for
-    (backlog).
+    ghost-cell wall (note printed). Not the walls: with cut cells on 3
+    levels the same cavity drifts by 7e-5 on CPU (5e-5 without the tight
+    walls) and 1.5e-4 on GPU; explained in the next entry.
+- **Mass drift on 3 levels: fp32 rounding, not a defect** (investigation,
+  `fix/cutcell-mass-3levels`; no code change).
+  - Question: the cavity of the previous entry drifts by 2e-6 on 2 levels
+    and 7e-5 on 3 with cut cells. A flux that does not balance?
+  - No. The same run with `Real = double` (CPU classes, scratch build)
+    drifts by 2.7e-15: the 3-level cut-cell path (fluxes, reflux,
+    restriction, regridding) is exactly conservative.
+  - Ruled out on the way: regridding (mass jump summed over 2300 regrids:
+    2e-11); the body (same drift with no body at all); the tight walls
+    (same without).
+  - Where it comes from: one patch of level 1 and one of level 2 in the
+    corner where the lid leaves the wall are enough (+1.8e-6 at t = 2 for
+    1e-7 without them; patches forced anywhere else: 1e-7 or less). The
+    density falls to 0.6 there and the time step is the viscous one.
+  - It is not a rate. With the time step it changes sign and size: cfl
+    0.4, 0.2, 0.1 and 0.4 without subcycling give +1.8e-6, +2.2e-7,
+    -2.2e-6, -2.0e-6. MUSCL in the same corner gives the same spread
+    (-3.2e-7, -5.5e-7, -1.7e-6, -1.1e-6): nothing is specific to cut
+    cells. The 7e-5 at t = 20 is 2e-9 per step, under the floor of 1e-8
+    per step and per active patch the conservation gates are set on.
+  - Reading (consistent with the above, not proved cell by cell): each
+    fp32 update rounds to the nearest representable density; in a slowly
+    changing flow with small steps the same cells round the same way step
+    after step, so what a face takes from one cell is not exactly what the
+    next one receives.
+  - Not done: a compensated update would remove it at the price of one
+    more buffer per grid on CPU and GPU (backlog). A gate that builds a
+    CPU class in double precision and asks for 1e-12 would catch a real
+    flux imbalance hidden under this floor; it needs a switch on `Real`
+    in `core/Types.hpp`, not added without a decision.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
-tight walls with options with two gases; the mass drift of cut cells
-around a body on 3 levels and more (7e-5 at t = 20 on a cavity with a
-square body, 2e-6 on 2 levels; not the walls, cause not looked for);
-isothermal / moving walls on the bodies; open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
+tight walls with options with two gases; a compensated update (the bits
+lost by each fp32 update carried to the next step) if the rounding drift of
+the mass ever matters, cf. the entry on 3 levels below; isothermal / moving
+walls on the bodies; open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
 the free stream of Blasius (both exist, neither tried there); Richardson tagging;
 perf (GPU pipelining, GPU ghost fill, multi-level
 syncs); GPU kernel for the sides built from the waves and the walls with

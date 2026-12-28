@@ -429,9 +429,11 @@ over 61000 steps (rounding). Limits:
   gases**, and with cut cells not on a side that has two conditions of
   which only one is such a wall: there they stay ghost-cell walls and a
   little mass crosses them while the flow settles. The runner says so;
-- with cut cells on **3 levels and more** the mass drifts for another
-  reason, around the body (lid-driven cavity with a square body, t = 20:
-  2e-6 on 2 levels, 7e-5 on 3, with or without tight walls);
+- what is left is the **fp32 rounding** of the updates, which grows with
+  the number of fine steps: lid-driven cavity with a square body and cut
+  cells, t = 20: 2e-6 on 2 levels, 7e-5 on 3 (about 2e-9 per step). The
+  scheme itself is conservative: the same case in double precision drifts
+  by 3e-15;
 - constant μ and Pr; the wall velocity and temperature are constants (no
   law in time, no profile); one gas only (`mu > 0` excludes `[species]`);
 - on `backend = hybrid` these ghosts are filled on the CPU.
