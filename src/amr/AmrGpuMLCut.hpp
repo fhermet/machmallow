@@ -79,6 +79,13 @@ public:
 
     std::function<void(GridRef&, double)> fillPhysicalGhosts;
     std::function<void(GridRef&, double, unsigned)> fillPatchPhysical;
+    // Two gases: ghosts of the physical sides that depend on the state AND
+    // on the gas (cf. CaseDef::fillGhostSidesSpecies), state and scalars
+    // together. Called after the two fills above, with the scalars of the
+    // cells of the grid: phi and Gamma, one value every `stride` Reals.
+    std::function<void(GridRef&, Real* phi, Real* Gm, int stride, double,
+                       unsigned)>
+        fillSpeciesPhysical;
     std::function<CellMoments(double, double, double, double)> momentFn;
     // Injection through pieces of the (static) embedded boundary, as in
     // AmrML: `injectState` is blown through `injectEdges` (cf. injectDcO2).
@@ -214,6 +221,7 @@ public:
         buildBaseGeo_();
         fillPhysicalGhosts(b, 0);
         if (sp) baseScalarGhosts_(coarse_.mvS(-1));
+        if (sp) baseSpeciesGhosts_(b, 0);
         for (int pass = 1; pass < cfg_.maxLevels; ++pass) {
             regrid();
             for (Level& L : lvls_)
@@ -276,6 +284,7 @@ public:
         GridRef b = coarseRef();
         fillPhysicalGhosts(b, t);
         if (cfg_.species) baseScalarGhosts_(coarse_.mvS(-1));
+        if (cfg_.species) baseSpeciesGhosts_(b, t);
         advanceTree_(0, dt, t, 0, 1);
     }
 
@@ -490,6 +499,16 @@ private:
             (cfg_.periodicX ? 0u : (SideLeft | SideRight)) |
             (cfg_.periodicY ? 0u : (SideBottom | SideTop));
         if (sides) scalarSides_(f, nx_, ny_, sides);
+    }
+    // Base-grid ghosts of the sides that depend on the state and the gas
+    // (fillSpeciesPhysical), after the two fills above.
+    void baseSpeciesGhosts_(GridRef& b, double t) {
+        const unsigned sides =
+            (cfg_.periodicX ? 0u : (SideLeft | SideRight)) |
+            (cfg_.periodicY ? 0u : (SideBottom | SideTop));
+        if (!sides || !fillSpeciesPhysical) return;
+        Cons* S = coarse_.mvS(-1);
+        fillSpeciesPhysical(b, &S[0].rho, &S[0].mx, 4, t, sides);
     }
     static void setGeo_(cutcell::Geometry& geo,
                         const std::vector<CellMoments>& cell) {
@@ -804,6 +823,7 @@ private:
                 GridRef b = coarseRef();
                 fillPhysicalGhosts(b, tt);
                 if (sp) baseScalarGhosts_(coarse_.mvS(-1));
+                if (sp) baseSpeciesGhosts_(b, tt);
             } else {
                 fillLevelGhosts_(l, tt, th);
             }
@@ -1699,8 +1719,12 @@ private:
                 if (const unsigned sides = domainSides_(l, p))
                     fillPatchPhysical(g, t, sides);
             if (S)
-                if (const unsigned sides = domainSides_(l, p))
+                if (const unsigned sides = domainSides_(l, p)) {
                     scalarSides_(S, nf_, nf_, sides);
+                    if (fillSpeciesPhysical)
+                        fillSpeciesPhysical(g, &S[0].rho, &S[0].mx, 4, t,
+                                            sides);
+                }
         }
     }
 
@@ -1768,6 +1792,10 @@ private:
             if (l == 0) {
                 GridRef b = coarseRef();
                 fillPhysicalGhosts(b, t + dt);
+                if (cfg_.species && fillSpeciesPhysical) {
+                    baseScalarGhosts_(coarse_.mvS(-1));
+                    baseSpeciesGhosts_(b, t + double(dt));
+                }
             }
             if (movingOn_()) { // band where the bodies will be at next regrid
                 tGeo_ = t + double(dt);

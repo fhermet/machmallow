@@ -14,12 +14,18 @@
 //      over a layer of gas 2 that slides along the floor: same trajectory
 //      (bodyLoads closes the wall pressure on the Gamma of each cell), and
 //      the ghosts of the predictor filled on the GPU give the bits of the
-//      CPU fill.
+//      CPU fill;
+//   4. open sides (`farfield`, `outflow` of the case files, built from the
+//      waves with the Gamma of each cell): same fields with an interface
+//      and a box crossing the domain, the CPU filling the ghosts of both
+//      classes.
 //
 // Usage: ./body_species_gpu
 #include "amr/AmrGpuMLCut.hpp"
 #include "amr/AmrML.hpp"
 #include "cases/BodyDynamics.hpp"
+#include "cases/CaseDef.hpp"
+#include "core/Config.hpp"
 #include "backend/metal/MetalContext.hpp"
 #include "core/Boundary.hpp"
 #include "geometry/CutCell.hpp"
@@ -29,6 +35,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <vector>
 
 using namespace mm;
@@ -224,27 +233,82 @@ bool blowingGate(MetalContext& ctx) {
 }
 
 // ---- gate 2: interface carried with a box ----------------------------------
-struct IfaceRun { Gap worst; double drift; int steps; std::size_t fine; };
-IfaceRun interfaceRun(MetalContext& ctx, int levels) {
-    const double g1 = 1.4, g2 = 1.2, T = 0.25, wx = 0.4, wy = 0.25;
+struct IfaceRun {
+    Gap worst;
+    double drift;
+    int steps;
+    std::size_t fine;
+    std::size_t gpuFills = 0, cpuFills = 0;
+};
+// `open`: 0, periodic domain; 1, four `farfield` sides on the gas moving
+// with the box; 2, four `outflow` sides, box and gas at rest, a pressure
+// pulse going round the box, through the interface and out.
+IfaceRun interfaceRun(MetalContext& ctx, int levels, int open = 0) {
+    const double g1 = 1.4, g2 = 1.2, T = open ? 0.4 : 0.25, wx = 0.4,
+                 wy = 0.25;
+    const double ux = open == 2 ? 0 : wx, uy = open == 2 ? 0 : wy;
     AmrConfig cfg = config(g1, g2, levels);
-    cfg.periodicX = cfg.periodicY = true;
+    cfg.periodicX = cfg.periodicY = !open;
     const GasPair gas{Real(g1), Real(g2)};
+    // open sides: those of a case file (CaseDef), as the runner wires them
+    CaseDef cd;
+    if (open) {
+        const std::string path = (std::filesystem::temp_directory_path() /
+                                  "mm_body_species_gpu.ini").string();
+        const std::string side =
+            open == 1 ? "farfield far" : "outflow 1";
+        std::ofstream(path)
+            << "[domain]\nx0 = 0\nx1 = 1\ny0 = 0\ny1 = 1\n[grid]\nnx = "
+            << N << "\nny = " << N
+            << "\n[species]\ngamma1 = 1.4\ngamma2 = 1.2\n"
+               "[state.far]\nrho = 1\nu = "
+            << ux << "\nv = " << uy
+            << "\np = 1\n[ic]\ndefault = far\n[bc]\nleft = " << side
+            << "\nright = " << side << "\nbottom = " << side << "\ntop = "
+            << side << "\n";
+        cd = CaseDef::parse(Config::load(path));
+    }
     // gas 2 (light) in the slab 0.5 < x < 0.9: one face goes through the box
     const auto Yat = [](Real x, Real) {
         return x > Real(0.5) && x < Real(0.9) ? Real(1) : Real(0);
     };
     const auto wire = [&](auto& amr) {
-        periodic(amr);
+        if (!open) {
+            periodic(amr);
+        } else {
+            amr.fillPhysicalGhosts = [&cd](auto& g, double t) {
+                cd.fillGhosts(g, t);
+            };
+            amr.fillPatchPhysical = [&cd](auto& g, double t, unsigned sd) {
+                cd.fillGhostSides(g, t, sd);
+            };
+            amr.fillSpeciesPhysical = [&cd](auto& g, Real* phi, Real* Gm,
+                                            int st, double t, unsigned sd) {
+                cd.fillGhostSidesSpecies(
+                    g, t, sd,
+                    [&](int i, int j) -> Real& {
+                        return phi[std::size_t(st) * g.idx(i, j)];
+                    },
+                    [&](int i, int j) -> Real& {
+                        return Gm[std::size_t(st) * g.idx(i, j)];
+                    });
+            };
+        }
         amr.bodiesAt = [&](double t) {
             return std::vector<Polygon>{
-                cutcell::translated(BOX, wx * t, wy * t)};
+                cutcell::translated(BOX, ux * t, uy * t)};
         };
         amr.init(
             [&](Real x, Real y) {
                 const Real Y = Yat(x, y);
+                // open == 2: a pressure pulse next to the box
+                const double r2 = (double(x) - 0.2) * (double(x) - 0.2) +
+                                  (double(y) - 0.25) * (double(y) - 0.25);
+                const Real p = open == 2
+                                   ? Real(1 + 0.2 * std::exp(-r2 / 0.0036))
+                                   : Real(1);
                 return toConsG(
-                    {Y > 0 ? Real(0.5) : Real(1), Real(wx), Real(wy), 1},
+                    {Y > 0 ? Real(0.5) : Real(1), Real(ux), Real(uy), p},
                     gas.Gamma(Y));
             },
             Yat);
@@ -253,7 +317,8 @@ IfaceRun interfaceRun(MetalContext& ctx, int levels) {
     AmrGpuMLCut gpu(ctx, N, N, 0, 0, 1, 1, cfg);
     wire(cpu);
     wire(gpu);
-    gpu.ghostsCopyOrData = true;
+    // sides built from the waves: the GPU cannot fill them (CPU fallback)
+    gpu.ghostsCopyOrData = open ? cd.ghostsCopyOrData() : true;
     double t = 0, s0 = 0;
     Gap worst;
     int steps = 0;
@@ -272,7 +337,36 @@ IfaceRun interfaceRun(MetalContext& ctx, int levels) {
         worst.same = worst.same && g.same;
         if (levels > 1) fine = std::max(fine, gpu.patchCount(levels - 1));
     }
-    return {worst, std::fabs(gpu.totalSpeciesMass() - s0) / s0, steps, fine};
+    const auto cost = gpu.movingStats();
+    return {worst, std::fabs(gpu.totalSpeciesMass() - s0) / s0, steps, fine,
+            cost.gpuFills, cost.cpuFills};
+}
+
+// ---- gate 4: open sides ----------------------------------------------------
+bool openGate(MetalContext& ctx) {
+    const IfaceRun f = interfaceRun(ctx, LEVELS, 1);
+    const IfaceRun o = interfaceRun(ctx, LEVELS, 2);
+    std::printf("gate 4 — open sides, 3 subcycled levels: farfield, the "
+                "gas, its interface and the box moving together, the "
+                "interface leaving (%d steps, up to %zu finest patches): "
+                "CPU/GPU state %.2e, scalars %.2e (gates 1e-4), same "
+                "hierarchy: %s, on the GPU max |p - 1| %.2e (gate 1e-4)\n"
+                "         outflow, box and gas at rest, a pressure pulse "
+                "going round the box, through the interface and out (%d "
+                "steps, %zu finest patches): CPU/GPU state %.2e, scalars "
+                "%.2e (gates 1e-4), same hierarchy: %s; ghost fills between "
+                "the stages GPU/CPU: %zu/%zu (the CPU fills the sides built "
+                "from the waves)\n",
+                f.steps, f.fine, f.worst.state, f.worst.scal,
+                f.worst.same ? "yes" : "NO", f.worst.pErr, o.steps, o.fine,
+                o.worst.state, o.worst.scal, o.worst.same ? "yes" : "NO",
+                o.gpuFills, o.cpuFills);
+    const auto ok = [](const IfaceRun& r) {
+        return r.worst.state < 1e-4 && r.worst.scal < 1e-4 && r.worst.same &&
+               r.fine > 0;
+    };
+    return ok(f) && ok(o) && f.worst.pErr < 1e-4 && o.cpuFills > 0 &&
+           o.gpuFills == 0;
 }
 bool interfaceGate(MetalContext& ctx) {
     const IfaceRun a = interfaceRun(ctx, LEVELS);
@@ -432,6 +526,7 @@ int main() {
     bool ok = blowingGate(ctx);
     ok = interfaceGate(ctx) && ok;
     ok = freeGate(ctx) && ok;
+    ok = openGate(ctx) && ok;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

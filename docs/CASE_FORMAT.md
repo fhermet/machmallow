@@ -396,11 +396,44 @@ left|right|bottom|top = <spec>
 | `noslip` | adherent viscous wall (both components mirrored; `mu > 0`) |
 | `analytic` | re-evaluates the region stack at time `t` in the ghosts → **exact moving-shock BC** (top of the DMR) |
 | `inflow NAME` | imposes the primitive state `NAME` |
+| `outflow P` | **non-reflecting side on an ambient medium at rest**, known by its pressure `P`: the waves leave, and the side brings the gas back to `P` afterwards (a `transmissive` side keeps the pressure where the waves left it). Supersonic outflow → transmissive. The gas that flows back in is the interior one |
+| `farfield NAME` | **open side on a medium in the state `NAME`** (it may move): the boundary is the interface of a Riemann problem with that medium, so the flow enters or leaves cell by cell, a wave coming from outside enters as it should, and a uniform flow equal to `NAME` goes through unchanged. Supersonic inflow → `NAME`; supersonic outflow → transmissive. With two gases what enters is the `gas` of `NAME` |
 | `reservoir NAME` | **stagnation-condition inlet**: `NAME` gives stagnation (ρ0, p0); static pressure comes from the interior, the state is isentropic and the normal velocity adjusts (M deduced from p0/p) → non-reflecting, stable feed (nozzle chamber) |
 | `backpressure t0 p0 t1 p1 ...` | **scheduled outlet pressure**: subsonic outflow → imposes a static pressure following a **piecewise-linear schedule** (time-pressure pairs, ≥2, increasing in `t`; constant before `t0` and after the last node); supersonic outflow → transmissive. ρ,u,v extrapolated. **Plateaus** (`… t1 p t2 p …`) PAUSE the flow on each regime; drives a regime sweep (nozzle, `cases/nozzle.ini`) |
 
 **Segmented side**: `<specA> if x < val else <specB>` (or `if y < val`) —
 e.g. the bottom of the DMR: `analytic if x < 0.1667 else reflective`.
+
+**Which open side?** `outflow` and `farfield` are built from the waves that
+cross the boundary (`numerics/CharBC.hpp`, [numerics](NUMERICS.md)); see
+`cases/open_blast.ini`. Measured (gate `bc_open`):
+
+- an acoustic pulse leaving at normal incidence comes back at 6e-5 of its
+  amplitude (`transmissive`: 3e-4; `backpressure`, which holds the pressure:
+  0.8);
+- a shock entering from outside is computed as if the exterior were inside
+  the domain (`inflow`, which pins the ghosts to the state, is 8 times
+  further);
+- after a blast has left a square, the pressure is back to the ambient one
+  to 1e-3; with `transmissive` sides it stays 1% under it.
+
+Limits, to know before choosing:
+
+- these sides know the ambient state and nothing else. In two dimensions
+  the tail of a wave that has left (the pressure stays under the ambient
+  one for a while in the unbounded problem) is not reproduced: while it
+  lasts the field is off by its size (1% of the ambient pressure in the
+  blast above), whatever the type;
+- `outflow` takes the exterior at rest: a **stream that keeps leaving**
+  through it (a jet, a wall jet) is pushed back, and the pressure rises
+  next to the side until it drives the stream out (about ρ c u / 2). For a
+  sustained subsonic stream use `transmissive`, or `backpressure` to hold a
+  pressure (reflecting), or `farfield` with the velocity of the stream;
+- a vortex or an interface crossing the side sends back a small pressure
+  wave (the side reads its velocity as a wave);
+- on `backend = hybrid` the ghosts of these sides are filled on the CPU
+  (as those of `reservoir` and `backpressure`): about 15% slower on a
+  moving-body case than with sides the GPU fills itself.
 
 ---
 

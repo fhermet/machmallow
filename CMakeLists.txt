@@ -123,6 +123,9 @@ add_executable(body_dynamics src/drivers/body_dynamics.cpp)
 target_include_directories(body_dynamics PRIVATE src)
 add_executable(body_species src/drivers/body_species.cpp)
 target_include_directories(body_species PRIVATE src)
+
+add_executable(bc_open src/drivers/bc_open.cpp)
+target_include_directories(bc_open PRIVATE src)
 add_executable(body_rotation src/drivers/body_rotation.cpp)
 target_include_directories(body_rotation PRIVATE src)
 
@@ -185,6 +188,8 @@ target_link_libraries(cutcell_inject_moving_gpu PRIVATE mm_metal)
 add_executable(body_dynamics_gpu src/drivers/body_dynamics_gpu.cpp)
 target_link_libraries(body_dynamics_gpu PRIVATE mm_metal)
 # Two gases with cut-cell bodies on the GPU (AmrGpuMLCut against AmrML).
+add_executable(bc_open_gpu src/drivers/bc_open_gpu.cpp)
+target_link_libraries(bc_open_gpu PRIVATE mm_metal)
 add_executable(body_species_gpu src/drivers/body_species_gpu.cpp)
 target_link_libraries(body_species_gpu PRIVATE mm_metal)
 add_executable(body_rotation_gpu src/drivers/body_rotation_gpu.cpp)

@@ -1496,13 +1496,93 @@ normal velocity, slip). First brick laid:
   - Limits unchanged: Euler only (no `mu`, no `[reaction]`), `rect` /
     `triangle` / `polygon` regions, Y a little outside [0, 1] in small
     cells next to an interface.
+- **Boundary conditions, lot 1: open sides built from the waves** ✅
+  (`feature/bc-characteristic`; gates `bc_open`, CI CPU, `bc_open_gpu` and
+  gate 4 of `body_species_gpu`, CI GPU; case `cases/open_blast.ini`).
+  First lot of a wider work on the boundary conditions (next: GPU kernel
+  for these sides, subsonic inlets with imposed mass flow, isothermal and
+  moving walls).
+  - `numerics/CharBC.hpp`: one place for the ghost states that depend on
+    the interior state, in the frame of the outward normal and for any
+    gamma. The boundary is the interface of a Riemann problem with an
+    exterior medium (two-rarefaction solution, written so that equal
+    states give exactly the interior one); density, shear and gas come
+    from the side the gas comes from. Two new types on it: `outflow P`
+    (exterior at rest at the pressure P, on the isentrope of the interior)
+    and `farfield NAME` (exterior in a named state, entering or leaving
+    flow cell by cell). `reservoir` and `backpressure` moved there with
+    their formulas: `nozzle.ini` gives the same 68863 output files, byte
+    for byte.
+  - Two gases: these sides close the pressure on the Gamma of the interior
+    cell and set the composition of their ghosts (interior gas leaving,
+    the `gas` of NAME entering): `CaseDef::fillGhostSidesSpecies`, called
+    by `AmrML`, `AmrGpuML` and `AmrGpuMLCut` after their own fills
+    (`fillSpeciesPhysical`). `reservoir` and `backpressure` go through it
+    too (they used the default gamma whatever the gas).
+  - Hybrid classes: these ghosts are filled on the CPU, in the shared
+    buffers (as those of `reservoir` and `backpressure` already were).
+    `rocket_twogas.ini` at half resolution with three `outflow` sides: 53
+    s against 48 s.
+  - Measured (`bc_open`, the older types run the same tests for the
+    record):
+    1. acoustic pulse leaving at normal incidence, what comes back over
+       its amplitude: 6.2e-5 for `outflow` and `farfield` (8e-4 for a
+       pulse of 41% in pressure; 1e-5 on 3 subcycled levels, the fine
+       patches filling their own ghosts), `transmissive` 3.4e-4, `inflow`
+       3.8e-5, `backpressure` 0.84. A transmissive side was already
+       nearly non-reflecting at normal incidence: that was not its
+       defect (see 4).
+    2. the exterior medium sending a wave in (L1 error on the density,
+       against the exact solution): expansion 8.1e-4, shock 1.5e-3, as
+       when the exterior is inside a domain twice as long (7.0e-4,
+       1.6e-3); `inflow`, which pins the ghosts, gives 1.2e-2 on the
+       shock.
+    3. uniform oblique flow through four `farfield` sides, 200 steps:
+       unchanged (0 subsonic, 6e-8 supersonic).
+    4. blast leaving a square, against the same in a domain 5 times as
+       large. At t = 2.4 the open sides are back to the ambient pressure
+       (1.4e-3 from the reference, which still holds a tail of -1.2e-3);
+       `transmissive` stays 1.1e-2 under it for good: nothing tells it
+       what the ambient pressure is. At t = 1.2 every type is 1.1e-2
+       off: the tail of the 2D wave (pressure under the ambient one
+       behind the front) is outside the domain, no local condition
+       carries it.
+    5. two gases: pulse in a gas of gamma 1.25, 1.1e-4 (2.2 if the side
+       closes on the default gamma); interfaces entering and leaving
+       through `farfield` sides, final composition exact, density 2e-4.
+  - GPU (`bc_open_gpu`): `AmrGpuML` against `AmrML` on a blast leaving
+    through `outflow` and `farfield` sides, 3 subcycled levels, 2.0e-6
+    with one gas, 3.2e-6 / 5.3e-5 (state / scalars) with two (gate 1e-4;
+    1.4 without the species fill on the GPU class). `AmrGpuMLCut` against
+    `AmrML`, two gases and a box (gate 4 of `body_species_gpu`): 3.4e-6 /
+    4.0e-6 with `farfield` sides, 3.0e-6 / 8.6e-6 with `outflow` sides
+    (0.7 and 0.3 without the species fill).
+  - Limits. (a) `outflow` takes the exterior at rest: a stream that keeps
+    leaving through it is pushed back until the pressure next to the side
+    drives it out. On `rocket_twogas.ini` (half resolution, t = 3) the
+    strip along the left side, where the wall jet leaves, is at 1.12
+    against 1.04 with `transmissive`. The rocket does not see it by then
+    (height 1.09256301 against 1.09256309, same speed to 8 digits), so
+    the rocket cases keep their transmissive sides: the open sides bring
+    nothing to them over this duration, and a relaxation in time towards
+    the ambient pressure (NSCBC) would be the right tool for the jet.
+    (b) An interface crossing a `farfield` side sends back a pressure
+    wave of 3e-5 (1e-6 with `transmissive`). (c) Different gases on the
+    two sides of an entering flow: acoustic relations on the interior
+    gamma. (d) Bodies cutting a side: not looked at.
+  - Seen on the way, not touched: on `AmrML` without bodies a sharp
+    two-gas interface carried at uniform pressure leaves a pressure blip
+    of 1e-2 at the start (test 5 of `bc_open` measures it to compare; the
+    moving cut-cell path keeps 1e-6 on the same kind of interface).
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
-**characteristic non-reflecting outflow/inflow (NSCBC)** — demanded by both
-Blasius (ZPG top) AND the nozzle/jet (cf. lessons); Richardson tagging;
+**relaxation in time of the open sides (NSCBC)** — `outflow` / `farfield`
+exist (lot 1 above) but push a sustained stream back; demanded by the
+nozzle/jet and the wall jet of the rocket (Blasius can now pin its free
+stream with `farfield`, not tried); Richardson tagging;
 perf (GPU pipelining, GPU ghost fill, multi-level
 syncs); point probes; ellipse/polygon regions; 4-quadrant 2D Riemann;
 refinement ratio 4; additional sources (Coriolis, heating); Metal System Trace

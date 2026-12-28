@@ -184,6 +184,54 @@ via cut-cells remains (see roadmap).
 
 ---
 
+## 6c. Open boundaries (`numerics/CharBC.hpp`)
+
+The boundary conditions are ghost-cell fills. For an open side the ghost
+state is the one the waves leave at the boundary: the boundary is taken as
+the interface of a Riemann problem between the interior cell $i$ and an
+exterior medium $e$, in the frame of the outward normal ($u_n > 0$: the gas
+leaves). Its two acoustic waves are taken as isentropic (two-rarefaction
+solution), which gives, with $z = (\gamma-1)/(2\gamma)$,
+
+$$
+\frac{p_b}{p_i} = \left[\frac{c_i + c_e + \tfrac{\gamma-1}{2}\,(u_{n,i} - u_{n,e})}
+{c_i + c_e\,(p_i/p_e)^{z}}\right]^{1/z},
+\qquad
+u_{n,b} = u_{n,i} - \frac{2 c_i}{\gamma-1}\left[\left(\frac{p_b}{p_i}\right)^{z} - 1\right].
+$$
+
+Density, tangential velocity and gas come from the side the gas comes from:
+the interior on its isentrope if $u_{n,b} \ge 0$, the exterior on its own
+otherwise. The form is exact for expansions and for equal states (a uniform
+flow goes through to rounding), second order in the jump for compressions.
+An outgoing simple wave leaves the incoming invariant at its exterior
+value: $p_b = p_i$, $u_{n,b} = u_{n,i}$, nothing is sent back. With that
+state in the ghosts the Riemann solver of the scheme finds a single wave of
+the incoming family at the boundary face.
+
+- `farfield NAME`: $e$ is the state `NAME`. Supersonic outflow
+  ($u_{n,i} \ge c_i$): the interior state; supersonic inflow
+  ($u_{n,e} \le -c_e$): `NAME`.
+- `outflow P`: $e$ is at rest at the pressure $P$ on the isentrope of the
+  interior gas ($c_e = c_i (P/p_i)^z$), and the gas at the boundary is
+  always the interior one.
+- `backpressure` (pressure replaced in the interior state) and `reservoir`
+  (stagnation state, pressure from the interior) live in the same file;
+  their formulas are unchanged.
+
+With two gases the interior cell gives its own $\gamma = 1 + 1/\Gamma$, and
+the ghosts take the composition of the gas at the boundary
+(`CaseDef::fillGhostSidesSpecies`). When the two sides hold different gases
+the acoustic relations use the interior $\gamma$ (exact when the gases are
+the same).
+
+These conditions are local and one-dimensional: see the limits in
+[the case format](CASE_FORMAT.md) (tail of a 2D wave, sustained stream
+through `outflow`, vortex crossing the side). A relaxation towards the
+ambient pressure in time (NSCBC) is not done.
+
+---
+
 ## 7. Two-gas (`physics/TwoGas.hpp`, `solver/Muscl2DSpecies.hpp`)
 
 A two-ideal-gas model with different $\gamma$. We transport the mass fraction
