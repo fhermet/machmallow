@@ -645,6 +645,11 @@ def main():
                     help="fire=fond noir | light=fond blanc | schlieren="
                          "N&B classique | density=champ rempli | "
                          "vorticity=rotation (divergente, allée tourbillonnaire)")
+    ap.add_argument("--field", default="rho",
+                    help="champ colorie par --style density (defaut rho). "
+                         "Ex. Y : fraction massique du gaz 2 d'un cas "
+                         "[species] (panache d'un jet), avec --rho-range 0,1 "
+                         "et --schlieren-overlay pour les chocs en blanc.")
     ap.add_argument("--cmap", default=None,
                     help="colormap matplotlib (ex: inferno, plasma, viridis, "
                          "magma, cividis, turbo). Defaut selon le style.")
@@ -769,6 +774,9 @@ def main():
               f"({', '.join(s[0] for s in solids)})")
     rhorange = (tuple(float(v) for v in args.rho_range.split(","))
                 if args.rho_range else None)
+    # champ colorie : --field pour le style density, la densite sinon (le
+    # schlieren, sa superposition et le panneau AMR restent sur rho)
+    fld = args.field if args.style == "density" else "rho"
 
     full = [0.0] * 6
     read_amr(files[0]).GetBounds(full)
@@ -817,7 +825,7 @@ def main():
             rho = vorticity(amr0, bounds_of(idx), dims, sigma)
             scale = float(np.percentile(np.abs(rho), 99.5))
         else:
-            rho = resample(amr0, bounds_of(idx), dims)
+            rho = resample(amr0, bounds_of(idx), dims, fld)
             if args.style == "density":
                 scale = rhorange or (float(rho.min()), float(rho.max()))
             else:
@@ -852,10 +860,10 @@ def main():
     dlo, dhi = 1e30, -1e30                 # plage densite (panneau AMR)
     if args.style == "density":
         for f, i in zip(sub, subi):
-            r = resample(read_amr(f), bounds_of(i), (W // 4, H // 4))
+            r = resample(read_amr(f), bounds_of(i), (W // 4, H // 4), fld)
             dlo, dhi = min(dlo, r.min()), max(dhi, r.max())
         scale = rhorange or (dlo, dhi)
-        print(f"  densite dans [{dlo:.3f}, {dhi:.3f}]"
+        print(f"  {fld} dans [{dlo:.3f}, {dhi:.3f}]"
               f"{f' -> bornee {rhorange}' if rhorange else ''}")
     elif args.style == "vorticity":
         pcts = []
@@ -898,7 +906,7 @@ def main():
         amr = read_amr(f)
         rho = (vorticity(amr, bounds_of(i), dims, sigma)
                if args.style == "vorticity"
-               else resample(amr, bounds_of(i), dims))
+               else resample(amr, bounds_of(i), dims, fld))
         top = colorize(rho, scale, args.style, args.gamma, args.k,
                        args.floor, sigma, args.cmap)
         if args.schlieren_overlay > 0:              # chocs en blanc par-dessus
