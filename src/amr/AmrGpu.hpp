@@ -96,6 +96,7 @@ public:
         ctotx_ = nx + 2 * NG;
         ctoty_ = ny + 2 * NG;
         coarse_.setViscosity(cfg.mu);
+        coarse_.setBodyWalls(cfg.bodyWalls);
         coarse_.setGravity(cfg.gx, cfg.gy);
         slotsBuf_ = ctx.device()->newBuffer(
             std::size_t(capacity_) * sizeof(std::uint32_t),
@@ -394,7 +395,7 @@ private:
     // --- immersed-solid mask helpers (mirror Amr2) ---
     bool solCoarse_(int i, int j) const {
         return !coarseSolidMask_.empty() &&
-               coarseSolidMask_[std::size_t(j) * ctotx_ + i] == 1;
+               maskBody(coarseSolidMask_[std::size_t(j) * ctotx_ + i]);
     }
     const std::uint8_t* psolid_(const Patch& p) const {
         return masked_() ? static_cast<const std::uint8_t*>(
@@ -562,9 +563,10 @@ private:
         const float kT = cfg_.mu > 0
             ? cfg_.mu * GAMMA / ((GAMMA - 1) * PRANDTL)
             : 0;
-        const Euler2DGpu::Params p{pTot_, pTot_,  nf_, nf_,
-                                   dxc_() / 2, dyc_() / 2, dt, stride_,
-                                   cfg_.mu, kT, cfg_.gx, cfg_.gy};
+        Euler2DGpu::Params p{pTot_, pTot_,  nf_, nf_,
+                             dxc_() / 2, dyc_() / 2, dt, stride_,
+                             cfg_.mu, kT, cfg_.gx, cfg_.gy};
+        p.setBodyWalls(cfg_.bodyWalls);
         MTL::ComputeCommandEncoder* enc = cmd->computeCommandEncoder();
         enc->setComputePipelineState(pso);
         int slot = 0;

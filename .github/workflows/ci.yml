@@ -86,6 +86,7 @@ jobs:
           ./build/body_species_gpu
           ./build/bc_open_gpu
           ./build/bc_wall_gpu
+          ./build/body_wall_gpu
           ./build/refine_box_gpu
           ./build/body_rotation_gpu
           ./build/checkpoint_tree_gpu

@@ -5,6 +5,7 @@
 // cells and does I/O on the very same memory the GPU computes on.
 
 #include "backend/metal/MetalContext.hpp"
+#include "core/Boundary.hpp"
 #include "core/Grid.hpp"
 #include "physics/Reaction.hpp"
 #include "physics/TwoGas.hpp"
@@ -164,6 +165,11 @@ public:
 
     // Dynamic viscosity for the flux kernels (0 = inviscid Euler).
     void setViscosity(Real mu) { mu_ = mu; }
+    // Thermal options of the walls of the staircase bodies (mask value
+    // MaskBodyWall + k -> walls[k]; MaxBodyWalls entries).
+    void setBodyWalls(const WallHeat* walls) {
+        for (int k = 0; k < MaxBodyWalls; ++k) walls_[k] = walls[k];
+    }
     void setGravity(Real gx, Real gy) { gx_ = gx; gy_ = gy; }
 
     // WENO5 + SSP-RK3 mode: per-stage kernels; the caller orchestrates
@@ -334,14 +340,24 @@ public:
         std::int32_t rks = 0;         // WENO/RK3 stage index
         float rka = 0, rkb = 1, rkw = 0; // RK update / flux weights
         float rA = 0, rEa = 0, rq = 0, rTign = 0; // reaction source
+        std::int32_t wkind[MaxBodyWalls] = {}; // body wall options, by
+        float wval[MaxBodyWalls] = {};         // mask value (cf. the shader)
+        void setBodyWalls(const WallHeat* walls) {
+            for (int k = 0; k < MaxBodyWalls; ++k) {
+                wkind[k] = walls[k].kind;
+                wval[k] = walls[k].value;
+            }
+        }
     };
 
 private:
     Params params(Real dt) const {
         const float kT =
             mu_ > 0 ? mu_ * GAMMA / ((GAMMA - 1) * PRANDTL) : 0;
-        return {tx_, ty_, nx_, ny_, dx_, dy_, dt, 0, mu_, kT, gx_, gy_,
-                gas_.gamma1, gas_.gamma2};
+        Params p{tx_, ty_, nx_, ny_, dx_, dy_, dt, 0, mu_, kT, gx_, gy_,
+                 gas_.gamma1, gas_.gamma2};
+        p.setBodyWalls(walls_);
+        return p;
     }
 
     static void dispatch(MTL::ComputeCommandEncoder* enc, int w, int h) {
@@ -365,6 +381,7 @@ private:
     int nx_, ny_, tx_, ty_;
     Real dx_, dy_;
     Real mu_ = 0, gx_ = 0, gy_ = 0;
+    WallHeat walls_[MaxBodyWalls];
     bool species_ = false;
     GasPair gas_;
     Reaction react_;

@@ -1853,10 +1853,44 @@ normal velocity, slip). First brick laid:
     1.2e-4 with 16 cells (AmrML and Amr2) for 4.5e-4 on one. A disk at T =
     1.5 in a square with sides at T = 1: heat taken by the sides 0.7669 for
     0.7688 by the shape-factor formula 2 pi / ln(1.08 w / D) (-0.2 %, a
-    formula good to a few percent), steady to 1.5e-10.
+    formula good to a few percent), steady to 8.6e-8 at t = 8.
   - Limits: the runner refuses `wall.N` without cut cells, on `backend =
     hybrid`, with moving bodies or two gases (lots 2 to 4). The wall
     temperature and flux are constants.
+- **Heated bodies, lot 2: staircase bodies, CPU and GPU** ✅
+  (`feature/body-walls-staircase`; gates `body_wall` tests 5 and 6, CI CPU,
+  and `body_wall_gpu`, CI GPU; case `cases/hot_bodies.ini`).
+  - How. A staircase wall sits on cell faces: the viscous flux mirrors the
+    fluid cell into a ghost, until now with its own temperature
+    (adiabatic). The ghost now takes 2 TW - T (the mean is TW) or
+    T + Q h / k (the difference carries Q), as on the sides of the domain
+    (`addViscousFluxes`; `bodyGhost` in `shaders/euler2d.metal`).
+  - Option per body without a new buffer: the solid mask carries it. Mask
+    values: 1 body with an adiabatic wall, 2 ghost of a tight wall of the
+    domain, 3 + k body with the option k of a table of 8
+    (`AmrConfig::bodyWalls`, `wkind` / `wval` at the end of the kernel
+    `Params`). `CaseDef::solidAt` returns the value; the four AMR classes
+    carry the mask as before. The tests `== 1` on the mask became
+    `maskBody` / `isBody`.
+  - Measured, CPU (`body_wall`). Flat walls on cell faces, 16 cells: T / T
+    3.7e-7 (the linear field is exact for the scheme; adiabatic: 0.47),
+    flux / T 1.9e-5. Two levels: 2.4e-4 with 16 cells and 6.2e-5 with 32
+    (order 1.95): the error left is that of the interpolation between
+    levels, not of the wall; Amr2, flux / T: 8.2e-5. Staircase disk at T =
+    1.5 in a square at T = 1, 64 cells: heat rate 0.7805, +1.8 % of the cut
+    cells (0.7669) and +1.5 % of the shape-factor formula.
+  - Measured, GPU (`body_wall_gpu`). A disk at T = 1.5, a rectangle with a
+    flux and an adiabatic one in a square at T = 1, 2 subcycled levels,
+    1091 steps: AmrGpuML against AmrML 1.9e-6, AmrGpu against Amr2 2.2e-6,
+    same hierarchy (16 fine patches). Witness: the same GPU run with the
+    table emptied keeps T = 1 to 1.2e-7, for 0.46 with the options.
+    `cases/hot_bodies.ini` through the runner: 9.7 s hybrid, 26.6 s cpu,
+    same density range.
+  - Limits: `scheme = muscl` and a single gas (the WENO and two-gas steps
+    do not read the body mask in their viscous flux); 8 distinct options
+    per case; a staircase wall is where the faces are, so an oblique or
+    curved wall keeps the error of the staircase (1.8 % on the disk).
+    Left: cut cells on the GPU (lot 3), moving bodies (lot 4).
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 

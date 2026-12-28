@@ -4,6 +4,7 @@
 // using both flux gradients, HLLC at every face, conservative update.
 // One flux set per face per step — what AMR refluxing will need.
 
+#include "core/Boundary.hpp"
 #include "core/Grid.hpp"
 #include "numerics/Hllc.hpp"
 #include "numerics/Limiter.hpp"
@@ -78,6 +79,11 @@ struct Scratch2D {
 // normal heat flux). Solid/solid faces carry no viscous flux. The slip
 // pressure wall is handled by the convective flux; this shear makes it
 // no-slip. With solid = nullptr the path is byte-identical to before.
+// `walls` (optional): thermal options of the bodies, indexed by the mask
+// (value MaskBodyWall + k -> walls[k]). The ghost of the fluid cell across
+// the face then carries the temperature that gives the wall its value:
+// 2 TW - T (isothermal, the mean is TW) or T + Q h / k (the difference
+// carries the flux Q into the gas). Only its temperature is read.
 // `ext` widens the face range by that many cells around the interior
 // (ext = 1: the faces of the 1-cell ghost ring, which the Hancock
 // predictor needs; the stencil then reaches 2 ghost layers, corners
@@ -85,16 +91,30 @@ struct Scratch2D {
 inline void addViscousFluxes(const Grid& g, std::vector<Cons>& Fx,
                              std::vector<Cons>& Fy, Real mu,
                              const std::uint8_t* solid = nullptr,
-                             int ext = 0) {
+                             int ext = 0, const WallHeat* walls = nullptr) {
     const Real kT = heatConductivity(mu);
     const Real c23 = Real(2.0 / 3.0), c43 = Real(4.0 / 3.0);
     // mask 1 = body (no-slip ghost of the fluid cell); mask 2 = ghost cell
     // of a tight wall of the domain: its own values are the wall's (velocity,
     // temperature), read as those of a fluid cell
     const auto sol = [&](int ii, int jj) {
-        return solid != nullptr && solid[g.idx(ii, jj)] == 1;
+        return solid != nullptr && maskBody(solid[g.idx(ii, jj)]);
     };
     const auto NS = [](Prim w) { w.u = -w.u; w.v = -w.v; return w; };
+    // ghost of the fluid state w in the body cell (ii, jj), across a face
+    // of normal spacing h
+    const auto GH = [&](int ii, int jj, Prim w, Real h) {
+        w.u = -w.u;
+        w.v = -w.v;
+        const std::uint8_t m = solid[g.idx(ii, jj)];
+        if (walls != nullptr && m >= MaskBodyWall) {
+            const WallHeat& o = walls[m - MaskBodyWall];
+            const Real T = w.p / w.rho;
+            if (o.kind == 1) w.p = w.rho * (2 * o.value - T);
+            else if (o.kind == 2) w.p = w.rho * (T + o.value * h / kT);
+        }
+        return w;
+    };
 
     for (int j = NG - ext; j < NG + g.ny + ext; ++j) // x faces (i+1/2, j)
         for (int i = NG - 1 - ext; i < NG + g.nx + ext; ++i) {
@@ -103,8 +123,8 @@ inline void addViscousFluxes(const Grid& g, std::vector<Cons>& Fx,
             const Prim f00 = toPrim(g.at(i, j));
             const Prim f10 = toPrim(g.at(i + 1, j));
             const Prim refF = sl ? f10 : f00; // fluid cell at this face
-            const Prim w00 = sl ? NS(f10) : f00;
-            const Prim w10 = sr ? NS(f00) : f10;
+            const Prim w00 = sl ? GH(i, j, f10, g.dx) : f00;
+            const Prim w10 = sr ? GH(i + 1, j, f00, g.dx) : f10;
             const Prim w0p = sol(i, j + 1) ? NS(refF) : toPrim(g.at(i, j + 1));
             const Prim w0m = sol(i, j - 1) ? NS(refF) : toPrim(g.at(i, j - 1));
             const Prim w1p =
@@ -136,8 +156,8 @@ inline void addViscousFluxes(const Grid& g, std::vector<Cons>& Fx,
             const Prim f00 = toPrim(g.at(i, j));
             const Prim f01 = toPrim(g.at(i, j + 1));
             const Prim refF = sb ? f01 : f00;
-            const Prim w00 = sb ? NS(f01) : f00;
-            const Prim w01 = st ? NS(f00) : f01;
+            const Prim w00 = sb ? GH(i, j, f01, g.dy) : f00;
+            const Prim w01 = st ? GH(i, j + 1, f00, g.dy) : f01;
             const Prim wp0 = sol(i + 1, j) ? NS(refF) : toPrim(g.at(i + 1, j));
             const Prim wm0 = sol(i - 1, j) ? NS(refF) : toPrim(g.at(i - 1, j));
             const Prim wp1 =
@@ -184,7 +204,8 @@ inline void addViscousFluxes(const Grid& g, std::vector<Cons>& Fx,
 inline void step2D(Grid& g, Real dt, Scratch2D& s, Real mu = 0,
                    Real gx = 0, Real gy = 0,
                    const std::uint8_t* solid = nullptr,
-                   const Cons* src = nullptr) {
+                   const Cons* src = nullptr,
+                   const WallHeat* walls = nullptr) {
     const int tx = g.totx(), ty = g.toty();
     const bool grav = gx != 0 || gy != 0;
     s.resize(g.q.size());
@@ -202,7 +223,7 @@ inline void step2D(Grid& g, Real dt, Scratch2D& s, Real mu = 0,
     if (mu > 0) {
         s.Vx.assign(g.q.size(), Cons{0, 0, 0, 0});
         s.Vy.assign(g.q.size(), Cons{0, 0, 0, 0});
-        addViscousFluxes(g, s.Vx, s.Vy, mu, solid, 1);
+        addViscousFluxes(g, s.Vx, s.Vy, mu, solid, 1, walls);
     }
     const Real idx = Real(1) / g.dx, idy = Real(1) / g.dy;
     const auto inRing = [&](int ii, int jj) {

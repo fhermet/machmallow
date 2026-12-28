@@ -1571,7 +1571,8 @@ private:
                         cfg_.mu);
             else
                 step2D(base, dt, scratchB_, cfg_.mu, cfg_.gx, cfg_.gy,
-                       coarseSolid_());
+                       coarseSolid_(), nullptr,
+                       cfg_.bodyWalls);
             return;
         }
         for (Patch& p : lvls_[l - 1].patches) {
@@ -1583,7 +1584,8 @@ private:
                 p.Fpy = scratchY_.Fpy;
             } else {
                 step2D(p.grid, dt, scratch_, cfg_.mu, cfg_.gx, cfg_.gy,
-                       psolid_(p));
+                       psolid_(p), nullptr,
+                       cfg_.bodyWalls);
                 p.Fx = scratch_.Fx;
                 p.Fy = scratch_.Fy;
             }
