@@ -4,13 +4,15 @@
 // patch data + time + step counter). Restarting a run from a checkpoint
 // reproduces the straight-through run bit for bit: the dt sequence and
 // the regrid cadence are functions of the saved state.
-// Two formats: v2 for the 2-level classes (saveCheckpoint / loadCheckpoint),
-// v3 for the multi-level ones (RunCheckpoint, below).
+// Formats: v2 for the 2-level classes (saveCheckpoint / loadCheckpoint), v5
+// for those that also save cached wave speeds; v4 for the multi-level ones
+// (RunCheckpoint, below).
 
 #include "amr/TreeState.hpp"
 #include "core/Grid.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -24,6 +26,8 @@ namespace ckdetail {
 
 inline constexpr std::uint32_t MAGIC = 0x4d4d434b; // "MMCK"
 inline constexpr std::uint32_t VERSION = 2; // v2: NG = 3 ghost ring
+// v5 = v2 + the cached wave speeds of the class at the end (AmrGpu)
+inline constexpr std::uint32_t VERSION_WAVE = 5;
 
 struct Header {
     std::uint32_t magic, version;
@@ -50,8 +54,9 @@ void saveCheckpoint(const std::string& path, const AMR& amr, double t) {
         throw std::runtime_error("cannot write checkpoint: " + path);
 
     const GridRef c = amr.coarseRef();
+    const bool wave = requires { amr.waveCache(); };
     const Header h{MAGIC,
-                   VERSION,
+                   wave ? VERSION_WAVE : VERSION,
                    c.nx,
                    c.ny,
                    amr.fineCells(),
@@ -65,6 +70,10 @@ void saveCheckpoint(const std::string& path, const AMR& amr, double t) {
         wr(f, b, sizeof(b));
         const GridRef g = amr.patchRef(p);
         wr(f, g.q, std::size_t(g.totx()) * g.toty() * sizeof(Cons));
+    }
+    if constexpr (requires { amr.waveCache(); }) {
+        const auto w = amr.waveCache();
+        wr(f, w.data(), sizeof(w));
     }
     std::fclose(f);
 }
@@ -81,8 +90,11 @@ double loadCheckpoint(const std::string& path, AMR& amr) {
     Header h{};
     rd(f, &h, sizeof(h));
     GridRef c = amr.coarseRef();
-    if (h.magic != MAGIC || h.version != VERSION)
-        throw std::runtime_error("not a machmallow checkpoint: " + path);
+    if (h.magic != MAGIC ||
+        (h.version != VERSION && h.version != VERSION_WAVE))
+        throw std::runtime_error(
+            "not a 2-level machmallow checkpoint (other class or version): " +
+            path);
     if (h.nx != c.nx || h.ny != c.ny || h.fineCells != amr.fineCells())
         throw std::runtime_error(
             "checkpoint grid/block mismatch with the current config");
@@ -99,12 +111,18 @@ double loadCheckpoint(const std::string& path, AMR& amr) {
         data[k].resize(std::size_t(pt) * pt);
         rd(f, data[k].data(), data[k].size() * sizeof(Cons));
     }
+    std::array<Real, 6> wave{};
+    const bool haveWave = h.version == VERSION_WAVE;
+    if (haveWave) rd(f, wave.data(), sizeof(wave));
     std::fclose(f);
 
     amr.restoreBlocks(blocks, h.stepCount);
     for (int k = 0; k < h.npatches; ++k) {
         GridRef g = amr.patchRef(amr.patches[k]);
         std::copy(data[k].begin(), data[k].end(), g.q);
+    }
+    if constexpr (requires { amr.setWaveCache(wave); }) {
+        if (haveWave) amr.setWaveCache(wave); // else: reduced again
     }
     return h.t;
 }
@@ -123,7 +141,7 @@ struct RunCheckpoint {
 
 namespace ckdetail {
 
-inline constexpr std::uint32_t VERSION_TREE = 3;
+inline constexpr std::uint32_t VERSION_TREE = 4; // v4: two-gas scalars
 
 struct TreeHeader {
     std::uint32_t magic, version;
@@ -165,6 +183,7 @@ inline void writeRunCheckpoint(const std::string& path,
     wrVec(f, s.stepCounts);
     wrVec(f, c.bodies);
     wrVec(f, s.base);
+    wrVec(f, s.baseS);
     wrVec(f, s.baseGeo);
     for (const auto& L : s.levels) {
         const std::uint64_t n = L.size();
@@ -173,6 +192,7 @@ inline void writeRunCheckpoint(const std::string& path,
             const std::int32_t b[2] = {p.bi, p.bj};
             wr(f, b, sizeof(b));
             wrVec(f, p.q);
+            wrVec(f, p.s);
             wrVec(f, p.geo);
         }
     }
@@ -207,6 +227,7 @@ inline RunCheckpoint readRunCheckpoint(const std::string& path) {
     rdVec(f, s.stepCounts);
     rdVec(f, c.bodies);
     rdVec(f, s.base);
+    rdVec(f, s.baseS);
     rdVec(f, s.baseGeo);
     if (h.nlevels < 0 || h.nlevels > 64)
         throw std::runtime_error("checkpoint read failed (corrupt header)");
@@ -223,6 +244,7 @@ inline RunCheckpoint readRunCheckpoint(const std::string& path) {
             p.bi = b[0];
             p.bj = b[1];
             rdVec(f, p.q);
+            rdVec(f, p.s);
             rdVec(f, p.geo);
         }
     }

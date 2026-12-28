@@ -357,10 +357,9 @@ public:
 
     // ---- checkpoint (amr/TreeState.hpp), between two base steps ---------
     TreeState snapshot() const {
-        if (cfg_.species)
-            throw std::runtime_error("checkpoint: no two-gas support yet");
         TreeState s;
         s.base = base.q;
+        if (cfg_.species) s.baseS = pairS_(basePhi_, baseGm_);
         s.stepCounts = stepCounts_;
         if (movingOn_()) {
             s.baseGeo = baseGeo_.cell;
@@ -372,20 +371,21 @@ public:
             for (const Patch& p : lvls_[k].patches)
                 s.levels[k].push_back(
                     {p.bi, p.bj, p.grid.q,
+                     cfg_.species ? pairS_(p.phi, p.Gmf)
+                                  : std::vector<Real>{},
                      movingOn_() ? p.geo.cell : std::vector<CellMoments>{}});
         return s;
     }
     // On an object just constructed and wired (no init): the hierarchy and
     // the state of `s`.
     void restore(const TreeState& s) {
-        if (cfg_.species)
-            throw std::runtime_error("checkpoint: no two-gas support yet");
         if (s.base.size() != base.q.size() ||
             s.levels.size() != lvls_.size() ||
             s.stepCounts.size() != stepCounts_.size())
             throw std::runtime_error(
                 "checkpoint: grid or levels differ from the current case");
         base.q = s.base;
+        if (cfg_.species) splitS_(s.baseS, basePhi_, baseGm_);
         stepCounts_ = s.stepCounts;
         tGeo_ = s.tGeo;
         horizon_ = s.horizon;
@@ -410,6 +410,7 @@ public:
                     throw std::runtime_error(
                         "checkpoint: amr.block differs from the current case");
                 p.grid.q = sp.q;
+                if (cfg_.species) splitS_(sp.s, p.phi, p.Gmf);
                 if (movingOn_()) setGeo_(p.geo, sp.geo);
                 L.blockOf[std::size_t(sp.bj) * L.nbx + sp.bi] =
                     int(L.patches.size());
@@ -505,6 +506,26 @@ private:
         return cutcell::buildPolygons(g, bodiesAt(t), lattice_());
     }
 
+    // (phi, Gamma) of every cell, interleaved (TreeState)
+    static std::vector<Real> pairS_(const std::vector<Real>& phi,
+                                    const std::vector<Real>& gm) {
+        std::vector<Real> s(2 * phi.size());
+        for (std::size_t k = 0; k < phi.size(); ++k) {
+            s[2 * k] = phi[k];
+            s[2 * k + 1] = gm[k];
+        }
+        return s;
+    }
+    static void splitS_(const std::vector<Real>& s, std::vector<Real>& phi,
+                        std::vector<Real>& gm) {
+        if (s.size() != 2 * phi.size())
+            throw std::runtime_error(
+                "checkpoint: no two-gas fields (saved without [species]?)");
+        for (std::size_t k = 0; k < phi.size(); ++k) {
+            phi[k] = s[2 * k];
+            gm[k] = s[2 * k + 1];
+        }
+    }
     static void setGeo_(cutcell::Geometry& geo,
                         const std::vector<CellMoments>& cell) {
         if (cell.size() != geo.cell.size())

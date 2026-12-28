@@ -85,8 +85,7 @@ characteristic non-reflecting BC remains in the backlog.
   disabled under `-DNDEBUG`. Configurable pool cap (`amr.max_patches`), by
   default sized to the device memory (~1/8 of the working set). Remaining:
   generalize this style to all gates. Point probes; multi-level checkpoint
-  (resume any run: done for `AmrML` and `AmrGpuMLCut`, cf. "Multi-level
-  checkpoint" below).
+  (resume any run: done, cf. "Multi-level checkpoint" below).
 - [x] ~~**Verification by manufactured solutions (MMS)**~~ — done. The
   convergence study (`convergence`) covered the smooth EULER order (entropy
   wave, isentropic vortex); no gate verified the order of the VISCOUS
@@ -1322,9 +1321,47 @@ normal velocity, slip). First brick laid:
     for `rocket_tilt.ini` (cpu and hybrid, 30 + 30 steps),
     `rocket_liftoff.ini` (30 + 30) and `rocket_free.ini` (150 + 150, past
     the lift-off).
-  Not done: two gases; `AmrGpuML` (hybrid without cut cells, beyond 2
-  levels or WENO5); the diagnostics log (`[diagnostics]`) starts again at
-  a restart instead of going on.
+  (Two gases, `AmrGpuML` and the diagnostics log at a restart: done, next
+  entry.)
+- **Checkpoint of `AmrGpuML` and of the two gases** ✅
+  (`feature/gpuml-checkpoint`; gates `checkpoint_tree`, `checkpoint_tree_gpu`
+  extended, `tools/restart_check.sh` on three cases CI GPU). Every class
+  the runner selects now restarts.
+  - `TreeState` carries the scalar pair (phi, Gamma) of every cell, ghosts
+    included (two gases, and the reaction that rides on them); file format
+    v4. `AmrGpuML::snapshot / restore` (slot pool, dispatch lists and
+    block -> slot table rebuilt; solid masks rebuilt from the case);
+    `AmrML` saves its two-gas fields.
+  - Same defect as `AmrGpuMLCut` in `AmrGpuML::makePatch_`: a new patch
+    kept in its ghosts (state and scalars) what the last patch of its pool
+    slot had left. Zeroed now.
+  - Runner, 2-level classes: the gentle start of the first 10 steps was
+    applied again after a restart (the step counter of the checkpoint was
+    not used): a restarted run could not match the run in one go.
+  - Gates: 22 + 22 steps against 44 on 3 subcycled levels, time step taken
+    from the state, 0 value differing, on `AmrML` and `AmrGpuML`: blast in
+    MUSCL and WENO5, blast on a bubble of another gas in MUSCL and WENO5,
+    blast that burns, blast next to a solid mask. Sensitivity checked by
+    hand: without the scalars the three two-gas cases fail (2004 to 44997
+    values).
+  - `AmrGpu` (2-level hybrid class) with `subcycle = true`: its time step
+    comes from wave speeds measured inside the previous step; after a
+    restart they were measured again on the loaded state and the first
+    time step differed in its last digits (`train_tunnel.ini`: 3.69567e-3
+    against 3.69568e-3 after 14 steps). The class now hands that cache to
+    the checkpoint (`waveCache`, 2-level format v5; v2 files are still
+    read, and reduced again).
+  - Diagnostics log (`[diagnostics]`): it started again from nothing at a
+    restart. It now goes on: lines up to the restart time kept, those of a
+    previous run past the checkpoint dropped, `step` counted from the
+    start of the whole run, `wall_s` added to that of the last line kept,
+    no second "initial state" line. `tools/restart_check.sh` compares the
+    end of the log too (all columns but the wall-clock ones).
+  - Through the runner, all the cases of `cases/` (14 + 14 steps against
+    28, then 20 + 20 against 40; final checkpoints byte for byte, end of
+    the logs): 33 identical out of 33;
+    `train_tunnel.ini` also over 60 + 60 steps. CI GPU runs
+    `rocket_tilt.ini`, `bubble.ini` and `train_tunnel.ini`.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
@@ -1332,7 +1369,7 @@ Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
 **characteristic non-reflecting outflow/inflow (NSCBC)** — demanded by both
 Blasius (ZPG top) AND the nozzle/jet (cf. lessons); Richardson tagging;
-multi-level checkpoint for `AmrGpuML` and two gases; perf (GPU pipelining, GPU ghost fill, multi-level
+perf (GPU pipelining, GPU ghost fill, multi-level
 syncs); point probes; ellipse/polygon regions; 4-quadrant 2D Riemann;
 refinement ratio 4; additional sources (Coriolis, heating); Metal System Trace
 (requires full Xcode).

@@ -7,6 +7,7 @@
 // per level per substep, via per-level slot lists); the CPU does ghost
 // fill, refluxing, restriction, tagging and regridding in place.
 
+#include "amr/TreeState.hpp"
 #include "amr/Amr2.hpp" // AmrConfig
 #include "backend/metal/Euler2DGpu.hpp"
 #include "backend/metal/MetalContext.hpp"
@@ -247,6 +248,66 @@ public:
         return L.blockOf[std::size_t(bj) * L.nbx + bi] >= 0;
     }
 
+    // ---- checkpoint (amr/TreeState.hpp), between two base steps ---------
+    TreeState snapshot() const {
+        TreeState s;
+        const GridRef b = coarseRef();
+        const std::size_t nb = std::size_t(b.totx()) * b.toty();
+        s.base.assign(b.q, b.q + nb);
+        if (cfg_.species) s.baseS = pairS_(baseS(), nb);
+        s.stepCounts = stepCounts_;
+        s.levels.resize(lvls_.size());
+        for (std::size_t k = 0; k < lvls_.size(); ++k)
+            for (const Patch& p : lvls_[k].patches) {
+                const GridRef g = patchRef(int(k) + 1, p);
+                s.levels[k].push_back(
+                    {p.bi, p.bj, std::vector<Cons>(g.q, g.q + stride_),
+                     cfg_.species ? pairS_(sOf(p), std::size_t(stride_))
+                                  : std::vector<Real>{},
+                     {}});
+            }
+        return s;
+    }
+    // On an object just constructed and wired (no init): the hierarchy and
+    // the state of `s`.
+    void restore(const TreeState& s) {
+        GridRef b = coarseRef();
+        const std::size_t nb = std::size_t(b.totx()) * b.toty();
+        if (s.base.size() != nb || s.levels.size() != lvls_.size() ||
+            s.stepCounts.size() != stepCounts_.size())
+            throw std::runtime_error(
+                "checkpoint: grid or levels differ from the current case");
+        std::copy(s.base.begin(), s.base.end(), b.q);
+        if (cfg_.species) splitS_(s.baseS, baseS(), nb);
+        stepCounts_ = s.stepCounts;
+        buildCoarseSolid_();
+        freeSlots_.clear();
+        for (int sl = capacity_ - 1; sl >= 0; --sl) freeSlots_.push_back(sl);
+        for (Level& L : lvls_) {
+            L.patches.clear();
+            L.blockOf.assign(L.blockOf.size(), -1);
+        }
+        for (std::size_t k = 0; k < lvls_.size(); ++k) {
+            Level& L = lvls_[k];
+            const int l = int(k) + 1;
+            for (const TreeState::Patch& sp : s.levels[k]) {
+                if (sp.bi < 0 || sp.bi >= L.nbx || sp.bj < 0 ||
+                    sp.bj >= L.nby)
+                    throw std::runtime_error("checkpoint: patch out of range");
+                if (sp.q.size() != std::size_t(stride_))
+                    throw std::runtime_error(
+                        "checkpoint: amr.block differs from the current case");
+                Patch p = makePatch_(l, sp.bi, sp.bj);
+                std::copy(sp.q.begin(), sp.q.end(), patchRef(l, p).q);
+                if (cfg_.species) splitS_(sp.s, sOf(p), std::size_t(stride_));
+                L.blockOf[std::size_t(sp.bj) * L.nbx + sp.bi] =
+                    int(L.patches.size());
+                L.patches.push_back(std::move(p));
+            }
+            syncSlotLists_(L);
+        }
+    }
+
     template <class IC>
     void init(IC ic) {
         GridRef b = coarseRef();
@@ -461,6 +522,21 @@ private:
                !solCell_(g, NG + i, NG + j) &&
                (solCell_(g, NG + ip, NG + j) || solCell_(g, NG + im, NG + j) ||
                 solCell_(g, NG + i, NG + jp) || solCell_(g, NG + i, NG + jm));
+    }
+    // (phi, Gamma) of every cell, interleaved (TreeState)
+    static std::vector<Real> pairS_(const PhiG* a, std::size_t n) {
+        std::vector<Real> s(2 * n);
+        for (std::size_t k = 0; k < n; ++k) {
+            s[2 * k] = a[k].phi;
+            s[2 * k + 1] = a[k].G;
+        }
+        return s;
+    }
+    static void splitS_(const std::vector<Real>& s, PhiG* a, std::size_t n) {
+        if (s.size() != 2 * n)
+            throw std::runtime_error(
+                "checkpoint: no two-gas fields (saved without [species]?)");
+        for (std::size_t k = 0; k < n; ++k) a[k] = {s[2 * k], s[2 * k + 1]};
     }
     std::uint8_t* psolidML_(const Patch& p) const { // slot's mask buffer
         return static_cast<std::uint8_t*>(smaskP_->contents()) +
@@ -886,6 +962,11 @@ private:
             l >= 2 ? ownerAt_(l - 1, p.ci0, p.cj0) : nullptr;
         GridRef g = patchRef(l, p);
         PhiG* ps = cfg_.species ? sOf(p) : nullptr;
+        // the slot holds what its last patch left: the ghosts start from
+        // zero, so the content of a new patch does not depend on the history
+        // of the pool (checkpoint: bit-for-bit restart)
+        std::fill(g.q, g.q + stride_, Cons{0, 0, 0, 0});
+        if (ps) std::fill(ps, ps + stride_, PhiG{0, 0});
         for (int j = NG; j < NG + nf_; ++j)
             for (int i = NG; i < NG + nf_; ++i) {
                 const int gfi = 2 * p.ci0 + (i - NG);
@@ -1389,16 +1470,18 @@ private:
                 }
             lv.patches = std::move(next);
             lv.blockOf = std::move(nextOf);
-            auto* slots =
-                static_cast<std::uint32_t*>(lv.slots->contents());
-            auto* tbl =
-                static_cast<std::uint32_t*>(lv.slotTable->contents());
-            std::fill(tbl, tbl + lv.blockOf.size(), ~0u);
-            for (std::size_t k = 0; k < lv.patches.size(); ++k) {
-                slots[k] = std::uint32_t(lv.patches[k].slot);
-                tbl[std::size_t(lv.patches[k].bj) * lv.nbx +
-                    lv.patches[k].bi] = std::uint32_t(lv.patches[k].slot);
-            }
+            syncSlotLists_(lv);
+        }
+    }
+    // dispatch list and block -> slot table of a level, from its patches
+    void syncSlotLists_(Level& lv) {
+        auto* slots = static_cast<std::uint32_t*>(lv.slots->contents());
+        auto* tbl = static_cast<std::uint32_t*>(lv.slotTable->contents());
+        std::fill(tbl, tbl + lv.blockOf.size(), ~0u);
+        for (std::size_t k = 0; k < lv.patches.size(); ++k) {
+            slots[k] = std::uint32_t(lv.patches[k].slot);
+            tbl[std::size_t(lv.patches[k].bj) * lv.nbx + lv.patches[k].bi] =
+                std::uint32_t(lv.patches[k].slot);
         }
     }
 

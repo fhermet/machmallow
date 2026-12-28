@@ -427,11 +427,14 @@ gives the run made in one go, bit for bit (a larger `t_end` simply goes
 further). The file holds the state of every level, the patches, the regrid
 counters, the geometry of the moving bodies, the state of the free bodies
 and the number of steps and frames done: the frames go on from their last
-number, and `<prefix>_body.csv` goes on without the lines of a previous run
-past the checkpoint. With `checkpoint_every`, a long run that is stopped
+number, and `<prefix>_body.csv` and the diagnostics log go on without the
+lines of a previous run past the checkpoint (`step` and `wall_s` go on too;
+the log keeps the line written when the first run stopped). With `checkpoint_every`, a long run that is stopped
 loses at most K steps; the file is replaced only once the new one is whole.
-Not available yet: two gases (`[species]`), and `backend = hybrid` without
-`solid_method = cutcell` beyond 2 levels (or with WENO5).
+Every class restarts, two gases and reaction included.
+`tools/restart_check.sh <case.ini> <N>` checks a case: N + N steps with a
+restart against 2 N in one go, final checkpoints compared byte for byte,
+and the end of the body and diagnostics logs.
 
 ## `[render]` — real-time view (backend `hybrid`)
 

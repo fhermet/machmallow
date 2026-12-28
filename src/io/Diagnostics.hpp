@@ -8,6 +8,8 @@
 #include "core/Grid.hpp"
 
 #include <algorithm>
+#include <fstream>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -169,7 +171,35 @@ Residuals computeResiduals(const AMR& amr, const std::vector<Cons>& prev,
 class DiagLog {
 public:
     DiagLog() = default;
-    void open(const std::string& path) {
+    // `resumeAt >= 0` (restart at that time): the log goes on. The lines of
+    // the file up to that time are kept, those of a previous run past the
+    // checkpoint are dropped. Returns the wall time of the last line kept
+    // (0 if none), so the `wall_s` column can go on too.
+    double open(const std::string& path, double resumeAt = -1) {
+        std::vector<std::string> kept;
+        double wall = 0;
+        if (resumeAt >= 0) {
+            std::ifstream in(path);
+            std::string line;
+            bool head = true;
+            while (std::getline(in, line)) {
+                if (head) { head = false; continue; }
+                const std::size_t c1 = line.find(',');
+                if (c1 == std::string::npos) continue;
+                if (std::strtod(line.c_str() + c1 + 1, nullptr) >
+                    resumeAt * (1 + 1e-12))
+                    continue;
+                kept.push_back(line);
+            }
+            if (!kept.empty()) { // wall_s: the last column but one
+                const std::string& l = kept.back();
+                const std::size_t e = l.rfind(',');
+                const std::size_t b =
+                    e == std::string::npos ? e : l.rfind(',', e - 1);
+                if (b != std::string::npos)
+                    wall = std::strtod(l.c_str() + b + 1, nullptr);
+            }
+        }
         f_ = std::fopen(path.c_str(), "w");
         if (f_ == nullptr)
             throw std::runtime_error("cannot write log: " + path);
@@ -178,6 +208,9 @@ public:
                      "cells,patches,rho_min,rho_max,p_min,p_max,mass,"
                      "kinetic_energy,total_energy,enstrophy,"
                      "species_mass,wall_s,mcells_per_s\n");
+        for (const std::string& l : kept) std::fprintf(f_, "%s\n", l.c_str());
+        std::fflush(f_);
+        return wall;
     }
     bool active() const { return f_ != nullptr; }
 

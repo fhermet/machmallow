@@ -11,15 +11,21 @@
 // fine patches and that has changed after the restart (so the regrid cadence
 // and the look-ahead of the tagging are part of what is checked).
 //
-// Cases (CPU: AmrML; with MM_CHECKPOINT_GPU: AmrGpuMLCut, the cut-cell ones):
-//   - a free body (x, y and rotation) blowing off its centre of mass,
-//     3 subcycled levels;
-//   - a bar spinning at a prescribed rate while it blows, 3 levels;
-//   - a body at rest that blows (static cut cells), 3 subcycled levels;
-//   - CPU only, no body: a blast, 3 subcycled levels, MUSCL and WENO5.
+// Cases, 3 levels (CPU: AmrML for all of them; with MM_CHECKPOINT_GPU:
+// AmrGpuMLCut for the cut-cell ones, AmrGpuML for the others):
+//   - a free body (x, y and rotation) blowing off its centre of mass;
+//   - a bar spinning at a prescribed rate while it blows (not subcycled);
+//   - a body at rest that blows (static cut cells);
+//   - a blast, MUSCL and WENO5;
+//   - a blast on a bubble of another gas, MUSCL and WENO5 (two gases: the
+//     scalars phi and Gamma are part of the checkpoint);
+//   - a blast that burns (single-step reaction);
+//   - a blast next to a solid given by a mask (staircase).
+// The cases without a body take their time step from the state.
 //
 // Usage: ./checkpoint_tree   |   ./checkpoint_tree_gpu
 #ifdef MM_CHECKPOINT_GPU
+#include "amr/AmrGpuML.hpp"
 #include "amr/AmrGpuMLCut.hpp"
 #include "backend/metal/MetalContext.hpp"
 #endif
@@ -32,6 +38,7 @@
 #include "physics/Euler.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -50,7 +57,8 @@ namespace {
 const int N = 32, BC = 4, LEVELS = 3, HALF = 22;
 const double VN = 3.5;
 
-enum class Kind { Free, Spin, Rest, Blast, BlastWeno };
+enum class Kind { Free, Spin, Rest, Blast, BlastWeno, TwoGas, TwoGasWeno,
+                  React, Solid };
 
 InjEdge edgeOf(const Polygon& P, std::size_t k) {
     double area = 0;
@@ -103,7 +111,12 @@ Polygon outline(Kind k) {
     return turned({{0.4, 0.4}, {0.6, 0.4}, {0.6, 0.6}, {0.4, 0.6}},
                   0.4636476090008061, 0.5, 0.5);
 }
-bool hasBody(Kind k) { return k != Kind::Blast && k != Kind::BlastWeno; }
+bool hasBody(Kind k) {
+    return k == Kind::Free || k == Kind::Spin || k == Kind::Rest;
+}
+bool twoGas(Kind k) {
+    return k == Kind::TwoGas || k == Kind::TwoGasWeno || k == Kind::React;
+}
 bool moves(Kind k) { return k == Kind::Free || k == Kind::Spin; }
 
 AmrConfig config(Kind k) {
@@ -118,7 +131,15 @@ AmrConfig config(Kind k) {
         cfg.cutCell = true;
         cfg.cutCellO2 = true;
     }
-    cfg.weno = k == Kind::BlastWeno;
+    cfg.weno = k == Kind::BlastWeno || k == Kind::TwoGasWeno;
+    if (k == Kind::TwoGas || k == Kind::TwoGasWeno) {
+        cfg.species = true;
+        cfg.gamma2 = Real(1.67);
+    }
+    if (k == Kind::React) {
+        cfg.react = true;
+        cfg.reaction = Reaction{Real(40), Real(12), Real(6), Real(1.5)};
+    }
     return cfg;
 }
 
@@ -161,7 +182,9 @@ struct Run {
         amr->fillPatchPhysical = [](auto& g, double, unsigned s) {
             reflect(g, s);
         };
-        if (hasBody(k)) {
+        // (each class has its own options: `requires` keeps the others out)
+        if constexpr (requires { amr->injectEdges; amr->bodiesAt; }) {
+          if (hasBody(k)) {
             const Polygon P = outline(k);
             edge = edgeOf(P, 0);
             inj = Prim{Real(1.2), Real(VN * edge.nx), Real(VN * edge.ny),
@@ -175,17 +198,35 @@ struct Run {
                                     double y1) {
                     return cutcell::polygonMoments(P, x0, x1, y0, y1);
                 };
+          }
         }
         if constexpr (requires { amr->ghostsCopyOrData; })
             amr->ghostsCopyOrData = true; // reflective walls only
+        if constexpr (requires { amr->solidAt; }) {
+            if (k == Kind::Solid)
+                amr->solidAt = [](Real x, Real y) {
+                    return std::uint8_t(
+                        std::hypot(x - Real(0.7), y - Real(0.4)) < Real(0.1));
+                };
+        }
         if (!init) return;
+        const auto blast = [](Real x, Real y) {
+            const Real r = std::hypot(x - Real(0.45), y - Real(0.55));
+            return toCons({1, 0, 0, r < Real(0.12) ? Real(8) : Real(1)});
+        };
         if (hasBody(k))
             amr->init([](Real, Real) { return toCons({1, 0, 0, 1}); });
-        else
-            amr->init([](Real x, Real y) {
-                const Real r = std::hypot(x - Real(0.45), y - Real(0.55));
-                return toCons({1, 0, 0, r < Real(0.12) ? Real(8) : Real(1)});
-            });
+        else if (twoGas(k)) { // a bubble of the other gas / unburnt everywhere
+            const auto icY = [k](Real x, Real y) {
+                return k != Kind::React &&
+                               std::hypot(x - Real(0.62), y - Real(0.45)) <
+                                   Real(0.1)
+                           ? Real(1) : Real(0);
+            };
+            if constexpr (requires { amr->init(blast, icY); })
+                amr->init(blast, icY);
+        } else
+            amr->init(blast);
     }
     Run(const Run&) = delete;
 
@@ -193,10 +234,13 @@ struct Run {
         for (int s = 0; s < n; ++s) {
             Real dt = Real(0.4) * amr->coarseRef().dx / Real(VN + 2.5 + 1.0);
             if (kind == Kind::Spin) dt /= Real(1 << (LEVELS - 1));
+            if (!hasBody(kind)) dt = amr->maxStableDtAll(Real(0.3));
             amr->step(dt, t);
             t += double(dt);
-            if (kind == Kind::Free)
-                dyn.advance(t, dyn.loads(*amr, t, {edge}, inj));
+            if constexpr (requires { amr->baseGeo(); }) {
+                if (kind == Kind::Free)
+                    dyn.advance(t, dyn.loads(*amr, t, {edge}, inj));
+            }
         }
     }
 };
@@ -251,6 +295,7 @@ bool roundTrip(const char* name, Kind kind, Ctx&... ctx) {
     std::filesystem::remove(path);
 
     std::size_t d = differ(A.base, B.base) + differ(A.baseGeo, B.baseGeo) +
+                    differ(A.baseS, B.baseS) +
                     differ(A.stepCounts, B.stepCounts) + dRead +
                     (A.tGeo != B.tGeo) + (A.horizon != B.horizon);
     const bool same = sameBlocks(A, B);
@@ -259,15 +304,18 @@ bool roundTrip(const char* name, Kind kind, Ctx&... ctx) {
         for (std::size_t l = 0; l < A.levels.size(); ++l)
             for (std::size_t k = 0; k < A.levels[l].size(); ++k) {
                 d += differ(A.levels[l][k].q, B.levels[l][k].q) +
+                     differ(A.levels[l][k].s, B.levels[l][k].s) +
                      differ(A.levels[l][k].geo, B.levels[l][k].geo);
-                values += A.levels[l][k].q.size() * 4;
+                values += A.levels[l][k].q.size() * 4 +
+                          A.levels[l][k].s.size();
             }
     fine = A.levels.empty() ? 0 : A.levels.back().size();
     const std::size_t dBody = differ(whole.dyn.state(), second.dyn.state());
     const bool regridded = !sameBlocks(mid, B);
-    const bool geoSaved = !moves(kind) || !mid.baseGeo.empty();
+    const bool geoSaved = (!moves(kind) || !mid.baseGeo.empty()) &&
+                          (!twoGas(kind) || !mid.baseS.empty());
     std::printf("  %-44s %d + %d steps against %d: %zu values differ out of "
-                "%zu (state, ghosts, geometry, counters), %zu in the body "
+                "%zu (state, scalars, ghosts, geometry, counters), %zu in the body "
                 "state | same hierarchy: %s, %zu finest patches, changed "
                 "after the restart: %s\n",
                 name, HALF, HALF, 2 * HALF, d, values, dBody,
@@ -283,15 +331,20 @@ int main() {
     bool ok = true;
 #ifdef MM_CHECKPOINT_GPU
     MetalContext ctx;
-    std::printf("multi-level checkpoint, hybrid path (AmrGpuMLCut): restart "
-                "against the run in one go\n");
+    std::printf("multi-level checkpoint, hybrid path (AmrGpuMLCut with a "
+                "body, AmrGpuML without): restart against the run in one "
+                "go\n");
     ok = roundTrip<AmrGpuMLCut>("free body that blows, 3 subcycled levels",
                                 Kind::Free, ctx) && ok;
     ok = roundTrip<AmrGpuMLCut>("bar spinning at a prescribed rate, 3 levels",
                                 Kind::Spin, ctx) && ok;
     ok = roundTrip<AmrGpuMLCut>("body at rest that blows, 3 subcycled levels",
                                 Kind::Rest, ctx) && ok;
+    using Plain = AmrGpuML;
+#define MM_CTX , ctx
 #else
+    using Plain = AmrML;
+#define MM_CTX
     std::printf("multi-level checkpoint, CPU path (AmrML): restart against "
                 "the run in one go\n");
     ok = roundTrip<AmrML>("free body that blows, 3 subcycled levels",
@@ -300,11 +353,17 @@ int main() {
                           Kind::Spin) && ok;
     ok = roundTrip<AmrML>("body at rest that blows, 3 subcycled levels",
                           Kind::Rest) && ok;
-    ok = roundTrip<AmrML>("blast, no body, 3 subcycled levels",
-                          Kind::Blast) && ok;
-    ok = roundTrip<AmrML>("blast, no body, WENO5, 3 subcycled levels",
-                          Kind::BlastWeno) && ok;
 #endif
+    ok = roundTrip<Plain>("blast", Kind::Blast MM_CTX) && ok;
+    ok = roundTrip<Plain>("blast, WENO5", Kind::BlastWeno MM_CTX) && ok;
+    ok = roundTrip<Plain>("blast on a bubble, two gases",
+                          Kind::TwoGas MM_CTX) && ok;
+    ok = roundTrip<Plain>("blast on a bubble, two gases, WENO5",
+                          Kind::TwoGasWeno MM_CTX) && ok;
+    ok = roundTrip<Plain>("blast that burns (reaction)",
+                          Kind::React MM_CTX) && ok;
+    ok = roundTrip<Plain>("blast next to a solid mask",
+                          Kind::Solid MM_CTX) && ok;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

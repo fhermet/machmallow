@@ -2,8 +2,9 @@
 # End-to-end check of `restart` through the runner: a case run for 2 N base
 # steps in one go, against N steps, a checkpoint, and N more steps from it.
 # The two final checkpoints (state of every level, hierarchy, counters, free
-# bodies) must be the same file, byte for byte, and the body log of the
-# restarted run must end like the other one.
+# bodies) must be the same file, byte for byte, and the body log and the
+# diagnostics log of the restarted run must end like those of the other one
+# (the log: all columns but the wall-clock ones).
 #
 # usage: tools/restart_check.sh <case.ini> <N> [cpu|hybrid]
 #        (RUN=<path to the runner>, default ./build/run)
@@ -43,6 +44,12 @@ cmp "$dir/whole.ck" "$dir/second.ck" || ok=0
 if [ -f "$dir/whole_body.csv" ]; then
     tail -n "$n" "$dir/whole_body.csv" > "$dir/a.txt"
     tail -n "$n" "$dir/second_body.csv" > "$dir/b.txt"
+    cmp "$dir/a.txt" "$dir/b.txt" || ok=0
+fi
+if [ -f "$dir/whole_log.csv" ]; then
+    awk -F, -v n="$n" 'NR > 1 && $1 > n' "$dir/whole_log.csv" | cut -d, -f1-18 > "$dir/a.txt"
+    awk -F, 'NR > 1' "$dir/second_log.csv" | cut -d, -f1-18 > "$dir/b.txt"
+    [ -s "$dir/a.txt" ] || ok=0
     cmp "$dir/a.txt" "$dir/b.txt" || ok=0
 fi
 if [ "$ok" = 1 ]; then

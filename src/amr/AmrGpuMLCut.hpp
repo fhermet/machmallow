@@ -270,6 +270,7 @@ public:
                     {p.bi, p.bj,
                      std::vector<Cons>(g.q,
                                        g.q + std::size_t(g.totx()) * g.toty()),
+                     {},
                      movingOn_() ? p.geo.cell : std::vector<CellMoments>{}});
             }
         return s;
