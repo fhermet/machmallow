@@ -1279,8 +1279,39 @@ normal velocity, slip). First brick laid:
     sideways to the gas falls from 4.0e-3 to 3e-4 of the thrust, but the
     force on the body changes sign and does not fall with the cell size
     (-1.2e-3 on 32 cells, -1.7e-3 on 64): not understood, not kept.
-  Not done: two states (or a closed face) for a cell cut in two by a corner
-  of the body, which is what would remove the jump.
+  Not done: two states for a cell cut in two by a corner of the body, which
+  is what would remove the jump.
+  - Study of two cheaper cures (`fix/corner-cell-merging`, prototypes on the
+    CPU, not kept). Same probe: box that blows, 8 then 16 cells across the
+    outlet, shifted by (ox, oy) cells; lateral force / thrust on each side
+    of ox = 0.
+    - Redistribution weighted by the CONNECTION of the small cell to each
+      neighbour (kappa x apertures along the way, with or without a focus
+      on the wall normal) instead of kappa alone: conservative for any
+      weights. With 8 cells the jump falls from 1.1e-3 to 1e-4 when the
+      outlet is on a grid line, from 2.2e-3 to 2e-4 for oy = 1e-3, from
+      1.4e-3 to 7e-4 for oy = 0.3, not at all for oy = 0.7; the momentum
+      given sideways to the gas (4e-3) does not move. With 16 cells the
+      gain is gone (9e-4 -> 6e-4, 7e-4 -> 6e-4, 3e-4 -> 2e-4). It would
+      change every cut-cell kernel and every reflux correction (10 places)
+      and all the cut-cell results: not worth it.
+    - CLOSING the faces of the corner cell that open on its thin arm (the
+      aperture reduced, the closure of the apertures turning the rest into
+      a wall seen by the neighbour, as for a wall on a grid line): a change
+      of the geometry only. It halves the momentum given to the gas when
+      the thin arm is the one along the side wall, but under an edge that
+      BLOWS the thin arm is not a dead end: closed, the jet of that cell
+      leaves sideways (lateral force 9e-2 of the thrust). It would take the
+      injection, the force integral and the GCL of the moving path with it.
+      Dropped.
+    Both confirm the diagnosis: one state for two pieces of fluid, an
+    error of one cell face, first order.
+  - What the limit costs in practice: `rocket_free.ini` with the rocket
+    free sideways too (`mass.1 = 6`), symmetric and starting on grid lines,
+    to t = 3 (9363 steps): it climbs 1.09 (174 fine cells) and drifts
+    sideways by 5.4e-4, 0.09 fine cell; lateral speed 5e-4 for an axial
+    0.78; lateral force 3e-5 of the thrust (rms) before the lift-off, up to
+    1.7e-3 later. The sign is still decided by rounding.
 - **Multi-level checkpoint, restart of free bodies** ✅
   (`feature/free-body-restart`; gates `checkpoint_tree` CI CPU,
   `checkpoint_tree_gpu` and `tools/restart_check.sh` CI GPU). `restart` was
