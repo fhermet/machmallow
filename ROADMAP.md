@@ -1650,12 +1650,48 @@ normal velocity, slip). First brick laid:
     unless the exit absorbs (`outflow ... relax`). Subsonic only. The
     state is constant in time (no ramp, no profile). Acoustic relation on
     the interior gamma when the gas let in is another one.
+- **Boundary conditions: moving, isothermal and heat-flux walls** ✅
+  (`feature/bc-walls`; gate `bc_wall`, CI CPU; `bc_wall_gpu`, CI GPU; case
+  `cases/cavity.ini`). `noslip [speed U] [T TW | flux Q]`: the viscous
+  wall of a side of the domain can move in its own plane, be held at a
+  temperature, or let a heat flux in. Plain `noslip` is unchanged (at
+  rest, adiabatic, same ghost cells). Done in the ghost cells
+  (`CaseDef::side_`): same pressure as the mirror cell, tangential
+  velocity and temperature reflected about the wall value, or temperature
+  shifted by Q d / k; `CaseDef` now reads `mu`.
+  - Measured against exact solutions between two plates (`bc_wall`, mu =
+    0.05, 32 cells across). Couette flow at U = 1.5 between walls at T = 1
+    (viscous heating 0.23): 2.5e-5 on u, 8.2e-5 on T, order of T 1.92 (8
+    -> 32 cells); with adiabatic walls instead the gas heats without limit
+    (1.9 off at t = 40). Adiabatic moving wall: 5.6e-5 on u, 3.5e-4 on T,
+    recovery temperature 1.23173 for 1.23143. Flux 0.05 let in a gas at
+    rest: 2.6e-4 on T, heat leaving through the other wall equal to Q to
+    1.4e-3 (0.20 off with an adiabatic wall). Two subcycled levels with
+    fine patches against the walls: 1.3e-4 on T for 3.0e-4 on one level.
+  - `cases/cavity.ini` (Re = 100, lid at Mach 0.25, 64 x 64): smallest u
+    on the vertical centre line -0.2094 U (Ghia: -0.2109), v on the
+    horizontal one +0.1758 / -0.2476 U (+0.1753 / -0.2453).
+  - GPU: `AmrGpuML` against `AmrML`, square with the four kinds of wall,
+    2 subcycled levels, 1672 steps: 4.0e-6 (gate 1e-4). Ghosts filled on
+    the CPU (they are built from the state).
+  - Limits. (a) An isothermal wall under shear is not tight: mass enters
+    at a constant rate (Couette, 16 cells: +3.2e-3 at t = 5, +7.9e-3 at
+    t = 40, +1.3e-2 at t = 80; 32 cells: +1.3e-3 at t = 40; 64: +3.9e-4;
+    cavity +2.2e-3 over t = 100). Cause: the ghost cells are not the
+    mirror of the interior, the half-step predictor heats them and the
+    wall face sees a pressure jump. Adiabatic walls and a gas at rest
+    stay at 1e-5. (b) On 64 cells the fp32 steady state of the Couette
+    flow stalls at 3e-4 on u (updates under the rounding of the
+    momentum). (c) Constant mu, Pr, wall velocity and temperature; walls
+    of the domain only (not the immersed or cut-cell bodies).
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
-open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
+a tight isothermal wall (wall flux on the sides of the domain instead
+of ghost cells, cf. the limit above); isothermal / moving walls on the
+bodies; open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
 the free stream of Blasius (both exist, neither tried there); an open
 side for a blast that is still leaving (the exterior is not at the
 ambient pressure: the rocket, cf. above); Richardson tagging;

@@ -1,0 +1,219 @@
+// Gate of the viscous walls with options: `noslip [speed U] [T TW | flux Q]`
+// (moving wall, isothermal wall, wall with an imposed heat flux), through
+// the same path as the runner (CaseDef -> AmrML), against exact steady
+// solutions between two plates a distance 1 apart (x periodic, constant mu
+// and conductivity k = mu gamma / ((gamma - 1) Pr), T = p / rho):
+//
+//   1. Couette flow, both walls at the temperature 1, the upper one moving
+//      at U:  u = U y,  T = 1 + (mu U^2 / 2k) y (1 - y);
+//   2. the same with an adiabatic moving wall (plain `noslip speed U`):
+//      T = 1 + (mu U^2 / 2k) (2y - y^2), recovery temperature at the wall;
+//   3. conduction in a gas at rest between a wall that lets a heat flux Q
+//      in and a wall at the temperature 1:  T = 1 + Q (1 - y) / k;
+//   4. test 1 on two levels (fine patches against both walls: they fill
+//      their own physical ghosts).
+//
+// Also printed: the observed order of test 1, what a wall without the
+// option gives, and the drift of mass. An isothermal wall under shear is
+// not exactly tight: its ghost cells are not the mirror of the interior
+// (temperature reflected about TW), the half-step predictor heats them
+// (2 mu u'^2) and the pressure jump at the wall face lets mass in, at a
+// constant rate that falls as h^2. Measured, not hidden: gate on its size.
+
+#include "amr/AmrML.hpp"
+#include "cases/CaseDef.hpp"
+#include "core/Config.hpp"
+#include "physics/Euler.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <vector>
+
+using namespace mm;
+
+namespace {
+
+constexpr double MU = 0.05, U = 1.5;
+const double KT = MU * double(GAMMA) / ((double(GAMMA) - 1) * double(PRANDTL));
+
+struct Out {
+    std::vector<double> y, u, T, p; // means over x, row by row
+    double mass = 0;                // relative drift of the mass
+    double vmax = 0;                // largest |v|
+    int steps = 0;
+    std::size_t fine = 0;
+};
+
+Out run(const std::string& bc, int ny, double tEnd, int levels = 1) {
+    const int nx = 8;
+    const std::string path =
+        (std::filesystem::temp_directory_path() / "mm_bc_wall.ini").string();
+    std::ofstream(path)
+        << "mu = " << MU << "\n[domain]\nx0 = 0\nx1 = " << double(nx) / ny
+        << "\ny0 = 0\ny1 = 1\n[grid]\nnx = " << nx << "\nny = " << ny
+        << "\n[state.amb]\nrho = 1\nu = 0\nv = 0\np = 1\n[ic]\ndefault = amb\n"
+        << "[bc]\nx = periodic\n" << bc;
+    const CaseDef cd = CaseDef::parse(Config::load(path));
+
+    AmrConfig a;
+    a.blockC = 8;
+    a.maxLevels = levels;
+    a.tagThreshold = levels > 1 ? Real(1e-4) : Real(1e30);
+    a.regridEvery = 2;
+    a.subcycle = levels > 1;
+    a.periodicX = cd.periodicX;
+    a.periodicY = cd.periodicY;
+    a.mu = Real(MU);
+    AmrML amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, a);
+    amr.fillPhysicalGhosts = [&cd](Grid& g, double t) { cd.fillGhosts(g, t); };
+    amr.fillPatchPhysical = [&cd](Grid& g, double t, unsigned s) {
+        cd.fillGhostSides(g, t, s);
+    };
+    amr.init([](Real, Real) { return toCons(Prim{1, 0, 0, 1}); });
+
+    const auto mass = [&] {
+        double m = 0;
+        for (int j = NG; j < NG + ny; ++j)
+            for (int i = NG; i < NG + nx; ++i)
+                m += double(amr.base.at(i, j).rho);
+        return m;
+    };
+    const double m0 = mass();
+    Out o;
+    double t = 0;
+    while (t < tEnd * (1 - 1e-9)) {
+        const Real dt =
+            std::min(amr.maxStableDtAll(Real(0.4)), Real(tEnd - t));
+        amr.step(dt, t);
+        t += double(dt);
+        ++o.steps;
+        if (levels > 1) o.fine = std::max(o.fine, amr.patchCount(1));
+    }
+    o.mass = mass() / m0 - 1;
+    for (int j = NG; j < NG + ny; ++j) {
+        double u = 0, T = 0, p = 0;
+        for (int i = NG; i < NG + nx; ++i) {
+            const Prim w = toPrim(amr.base.at(i, j));
+            u += double(w.u);
+            T += double(w.p) / double(w.rho);
+            p += double(w.p);
+            o.vmax = std::max(o.vmax, std::fabs(double(w.v)));
+        }
+        o.y.push_back(double(amr.base.yc(j)));
+        o.u.push_back(u / nx);
+        o.T.push_back(T / nx);
+        o.p.push_back(p / nx);
+    }
+    return o;
+}
+
+struct Err {
+    double u = 0, T = 0, p = 0; // largest errors; p: largest spread
+};
+Err errors(const Out& o, const std::function<double(double)>& u,
+           const std::function<double(double)>& T) {
+    Err e;
+    const auto [pmin, pmax] = std::minmax_element(o.p.begin(), o.p.end());
+    e.p = (*pmax - *pmin) / *pmin;
+    for (std::size_t k = 0; k < o.y.size(); ++k) {
+        e.u = std::max(e.u, std::fabs(o.u[k] - u(o.y[k])));
+        e.T = std::max(e.T, std::fabs(o.T[k] - T(o.y[k])));
+    }
+    return e;
+}
+
+} // namespace
+
+int main() {
+    const double A = MU * U * U / (2 * KT); // viscous heating scale
+    const auto uC = [](double y) { return U * y; };
+    const auto zero = [](double) { return 0.0; };
+    bool ok = true;
+
+    // ---- 1. Couette, two isothermal walls ---------------------------------
+    const std::string bc1 = "top = noslip speed 1.5 T 1\nbottom = noslip T 1\n";
+    const auto T1 = [&](double y) { return 1 + A * y * (1 - y); };
+    Err e1[4];
+    Out o1[4];
+    for (int k = 0; k < 4; ++k) {
+        o1[k] = run(bc1, 8 << k, 40);
+        e1[k] = errors(o1[k], uC, T1);
+    }
+    // u is linear: the scheme holds it to rounding, only T has an order
+    const double ordT = std::log2(e1[0].T / e1[2].T) / 2;
+    std::printf("1. Couette flow, walls at T = 1, upper wall at U = %.1f "
+                "(mu = %.2f, heating scale %.4f), t = 40\n", U, MU, A);
+    for (int k = 0; k < 4; ++k)
+        std::printf("   ny = %2d: error on u %.2e, on T %.2e, pressure "
+                    "spread %.1e, mass drift %+.1e (%d steps)\n",
+                    8 << k, e1[k].u, e1[k].T, e1[k].p, o1[k].mass,
+                    o1[k].steps);
+    std::printf("   observed order of T, 8 -> 32: %.2f (ny = 64 for the "
+                "record: the fp32 steady state stalls at about 3e-4 on u "
+                "there)\n", ordT);
+    const double mA = run(bc1, 16, 5).mass, mB = run(bc1, 16, 80).mass;
+    std::printf("   mass drift at ny = 16 against time: t = 5: %+.2e, t = "
+                "40: %+.2e, t = 80: %+.2e\n", mA, o1[1].mass, mB);
+    {
+        // for the record: the wall options left out
+        const Err a = errors(run("top = noslip speed 1.5\nbottom = noslip\n",
+                                 32, 40), uC, T1);
+        std::printf("   adiabatic walls instead (no steady state: the gas "
+                    "heats up): error on T at t = 40 %.2e\n", a.T);
+        ok = ok && a.T > 20 * e1[2].T;
+    }
+    ok = ok && e1[2].u < 5e-4 && e1[2].T < 5e-4 && ordT > 1.5 &&
+         std::fabs(o1[2].mass) < 5e-3 &&
+         std::fabs(o1[2].mass) < std::fabs(o1[1].mass);
+
+    // ---- 2. adiabatic moving wall ------------------------------------------
+    const auto T2 = [&](double y) { return 1 + A * (2 * y - y * y); };
+    const Out o2 = run("top = noslip speed 1.5\nbottom = noslip T 1\n", 32, 80);
+    const Err e2 = errors(o2, uC, T2);
+    std::printf("2. upper wall moving and adiabatic, lower wall at T = 1, "
+                "ny = 32, t = 80\n   error on u %.2e, on T %.2e; temperature "
+                "next to the moving wall %.5f (recovery %.5f), mass drift "
+                "%+.1e\n", e2.u, e2.T, o2.T.back(), 1 + A, o2.mass);
+    ok = ok && e2.u < 5e-4 && e2.T < 1e-3;
+
+    // ---- 3. conduction, imposed heat flux -----------------------------------
+    const double Q = 0.05;
+    const auto T3 = [&](double y) { return 1 + Q * (1 - y) / KT; };
+    const Out o3 = run("top = noslip T 1\nbottom = noslip flux 0.05\n", 32, 80);
+    const Err e3 = errors(o3, zero, T3);
+    // heat leaving through the upper wall (one-sided, as the scheme sees it)
+    const double qOut = KT * (o3.T.back() - 1) / (0.5 / 32);
+    std::printf("3. gas at rest, lower wall letting the flux Q = %.2f in, "
+                "upper wall at T = 1, ny = 32, t = 80\n   error on T %.2e "
+                "(T at the lower wall %.4f), largest velocity %.1e, heat "
+                "leaving / Q - 1 = %+.1e, mass drift %+.1e\n",
+                Q, e3.T, 1 + Q / KT, std::max(e3.u, o3.vmax), qOut / Q - 1,
+                o3.mass);
+    {
+        const Err a = errors(run("top = noslip T 1\nbottom = noslip\n", 32, 80),
+                             zero, T3);
+        std::printf("   adiabatic lower wall instead: error on T %.2e\n", a.T);
+        ok = ok && a.T > 20 * e3.T;
+    }
+    ok = ok && e3.T < 1e-3 && std::fabs(qOut / Q - 1) < 5e-3;
+
+    // ---- 4. two levels ------------------------------------------------------
+    const Out o4 = run(bc1, 16, 40, 2);
+    const Err e4 = errors(o4, uC, T1);
+    std::printf("4. test 1 on 2 subcycled levels (ny = 16 + up to %zu fine "
+                "patches): error on u %.2e, on T %.2e (one level: %.2e, "
+                "%.2e), mass drift %+.1e\n", o4.fine, e4.u, e4.T, e1[1].u,
+                e1[1].T, o4.mass);
+    ok = ok && o4.fine > 0 && e4.u < 5e-4 && e4.T < Real(0.7) * e1[1].T;
+
+    std::printf("gates at ny = 32: u 5e-4, T 5e-4 (1e-3 in tests 2 and "
+                "3), order of T > 1.5, mass drift 5e-3 and smaller than at "
+                "ny = 16, heat balance 5e-3, the options matter, T better "
+                "on 2 levels than on one\n%s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}

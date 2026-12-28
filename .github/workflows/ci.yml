@@ -47,6 +47,7 @@ jobs:
           ./build/body_dynamics
           ./build/body_species
           ./build/bc_open
+          ./build/bc_wall
           ./build/body_rotation
           ./build/checkpoint_tree
           ./build/reactor
@@ -82,6 +83,7 @@ jobs:
           ./build/body_dynamics_gpu
           ./build/body_species_gpu
           ./build/bc_open_gpu
+          ./build/bc_wall_gpu
           ./build/body_rotation_gpu
           ./build/checkpoint_tree_gpu
           tools/restart_check.sh cases/rocket_tilt.ini 30

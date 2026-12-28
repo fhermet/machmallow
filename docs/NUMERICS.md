@@ -153,6 +153,23 @@ pressure). Validated by the Blasius boundary layer on an immersed plate (gate
 ghosts in the Metal kernels; viscous CPU↔GPU lock-step verified,
 `immersed_gpu`).
 
+**Walls of the domain with options** (`noslip [speed U] [T TW | flux Q]`).
+A side of the domain is a wall through its ghost cells. Ghost $g$ and its
+mirror cell $i$, a distance $d$ apart, have the same pressure and
+$u_{n,g} = -u_{n,i}$; then
+
+- moving wall: $u_{t,g} = 2U - u_{t,i}$ (the mean is the wall velocity);
+- isothermal wall: $T_g = 2T_W - T_i$, $\rho_g = p_i / T_g$;
+- imposed heat flux $Q$ let in: $T_g = T_i + Q\,d/\kappa$.
+
+($T_g$ is kept above $0.2\,T_i$.) Gate `bc_wall`: exact Couette and
+conduction solutions, order 1.9 on the temperature. A ghost whose density
+is not that of its mirror cell is not a mirror state: under shear the
+half-step predictor heats the ghost cells of an isothermal wall
+($2\mu u'^2$), the pressures on the two sides of the wall face differ and
+mass enters, at a constant rate that falls as $h^2$. A wall flux instead of
+ghost cells would be tight; not done.
+
 The (convective) wall flux is *not* the HLLC of the mirror state: for a flow
 that is **normal-supersonic** (un > c), HLLC's PVRS wave-speed estimate keeps
 $S_L = u_L - c_L\,q > 0$ and **upwinds the entire incoming flux** — the wall
