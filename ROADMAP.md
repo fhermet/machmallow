@@ -1716,6 +1716,48 @@ normal velocity, slip). First brick laid:
   - Limits: not done for WENO nor for cut cells (the runner prints a
     note; these walls stay ghost-cell walls there). Plain `noslip` and
     `reflective` are unchanged (exact mirrors, tight by symmetry).
+- **A blast that is still leaving: refinement box and buffer** ✅
+  (`feature/bc-open-blast`; gates `refine_box`, CI CPU, `refine_box_gpu`,
+  CI GPU; case `cases/rocket_far.ini`). Answer to the negative result of
+  the relaxed outflow on the rocket: not a new side, more domain.
+  - Tried first and NOT kept: an outflow whose exterior follows the
+    interior in velocity AND in pressure (time constant T), its pressure
+    going back to the ambient one (T2). On `rocket_twogas.ini` at half
+    resolution, t = 3, mean |p - p_ref| against a domain 3 times as wide:
+    `transmissive` 0.038, `outflow` 0.056, the new side 0.064 (T 0.2, T2
+    2), 0.069 (T 0.05), 0.069 (T 1, T2 5), 0.089 (T 0.2, T2 5), 0.111 (T
+    0.2). Worse in every setting; the code was removed.
+  - Why no side can do it. The error of `transmissive` sits along the
+    sides (0.060 there, 0.017 in the middle half) and grows from the time
+    the front reaches them: what is missing is what comes back from
+    outside behind the front. A side only knows the interior.
+  - What was built: `[amr] refine_box = x0 x1 y0 y1`. Outside the box the
+    gradient criteria tag nothing (the bodies are still followed), in the
+    six AMR classes. The domain is enlarged and the added part stays at
+    the base resolution.
+  - Measured on the rocket (same metric): buffer of 1 on each side, base
+    twice as coarse and one more level: 0.0087 in 63 s; buffer of 2:
+    0.0042 in 66 s; buffer of 4: 0.0026 in 73 s; buffer of 4 with the
+    base of the case: 0.0013 in 97 s. The case alone: 0.038 in 46 s; the
+    reference: 103 s. A base 4 times as coarse with 4 levels gains
+    nothing (72 s, 430 patches).
+  - Gate `refine_box` (blast in the unit square, reference 3 times as
+    wide, AmrML and Amr2): unit square alone 1.9e-2; buffer of 0.5
+    refined in the box 1.5e-4 for 1.34 times the patch-steps; the same
+    buffer refined everywhere 3.4e-6 for 3.2 times; base twice as coarse
+    on 3 levels 3.3e-4; no patch away from the box. `refine_box_gpu`:
+    `AmrGpuML` / `AmrML` 2.6e-6, `AmrGpu` / `Amr2` 2.7e-6, same
+    hierarchy at every step.
+  - Seen on the way: the jet under the rocket is sensitive. Two domains
+    of different sizes with the same cells (8 x 8 and 12 x 10) are 0.002
+    apart next to the rocket at t = 2, before anything can come back from
+    their sides, and 0.016 at t = 3 (0.008 over the domain). Probable
+    cause, not checked: the rounding of the cell size (8/320 for 12/480).
+    Any comparison of such fields has this floor; the trajectory does not
+    (same to 6 digits).
+  - Limits: a box only (one rectangle); the buffer costs what its base
+    cells cost (the levels are not subcycled in the rocket cases); its
+    width is chosen by hand.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
@@ -1723,11 +1765,14 @@ Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
 tight walls with options under WENO and cut cells; isothermal / moving
 walls on the bodies; open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
-the free stream of Blasius (both exist, neither tried there); an open
-side for a blast that is still leaving (the exterior is not at the
-ambient pressure: the rocket, cf. above); Richardson tagging;
+the free stream of Blasius (both exist, neither tried there); Richardson tagging;
 perf (GPU pipelining, GPU ghost fill, multi-level
-syncs); point probes; ellipse/polygon regions; 4-quadrant 2D Riemann;
+syncs); GPU kernel for the sides built from the waves and the walls with
+options (planned as the last lot of the boundary-condition work, NOT
+done: the GPU fills physical ghosts only between the two stages of the
+moving cut-cell path, so it would speed up only a case with moving bodies
+AND such a side, about 10 % measured on `rocket_twogas` with `outflow`
+sides; no case does that, the rocket cases keep `transmissive`); point probes; ellipse/polygon regions; 4-quadrant 2D Riemann;
 refinement ratio 4; additional sources (Coriolis, heating); Metal System Trace
 (requires full Xcode).
 

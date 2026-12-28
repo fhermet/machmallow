@@ -313,8 +313,11 @@ public:
                                           c.at(NG + im, NG + j).rho);
                 const Real ey = std::fabs(c.at(NG + i, NG + jp).rho -
                                           c.at(NG + i, NG + jm).rho);
-                bool t = std::max(ex, ey) / r0 > cfg_.tagThreshold;
-                if (!t && cfg_.tagVelocity > 0) {
+                // (gradient criteria: inside the refinement box only)
+                const bool inBox =
+                    cfg_.inTagBox(c.xc(NG + i), c.yc(NG + j));
+                bool t = inBox && std::max(ex, ey) / r0 > cfg_.tagThreshold;
+                if (inBox && !t && cfg_.tagVelocity > 0) {
                     const auto uOf = [&](int a, int b) {
                         const Cons& q = c.at(NG + a, NG + b);
                         return q.mx / std::max(q.rho, RHO_FLOOR);
