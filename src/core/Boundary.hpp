@@ -2,7 +2,20 @@
 
 #include "core/Grid.hpp"
 
+#include <functional>
+
 namespace mm {
+
+// Thermal option of the wall of a body ([solid] wall.N): adiabatic (0), held
+// at the temperature `value` (1, T = p / rho), or letting the heat flux
+// `value` into the gas (2).
+struct WallHeat {
+    int kind = 0;
+    Real value = 0;
+};
+// Wall option of the body whose boundary passes at (x, y), (nx, ny) being
+// its normal there, from the solid to the fluid (CaseDef::bodyWallAt).
+using BodyWallFn = std::function<WallHeat(Real x, Real y, Real nx, Real ny)>;
 
 // Domain-side bitmask, used to tell patch-level BC callbacks which of a
 // patch's sides touch the physical boundary.

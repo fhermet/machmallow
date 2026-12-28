@@ -1831,14 +1831,41 @@ normal velocity, slip). First brick laid:
     flux imbalance hidden under this floor; it needs a switch on `Real`
     in `core/Types.hpp`, not added without a decision.
 
+- **Heated bodies, lot 1: cut cells at rest on the CPU** ✅
+  (`feature/body-walls`; gate `body_wall`, CI CPU; case
+  `cases/hot_disk.ini`). `[solid] wall.N = T TW | flux Q`: the wall of a
+  body, adiabatic until now, can be held at a temperature or let a heat
+  flux in, body by body.
+  - Scope decided with the user: temperature and flux (no tangential
+    speed), on cut cells AND on the staircase, body by body. In lots:
+    1. cut cells at rest, CPU (this one); 2. staircase bodies, CPU then
+    GPU; 3. cut cells on the GPU; 4. moving bodies.
+  - How. The embedded wall of a cut cell already probes the velocity a
+    distance d_n from the wall for its shear; the same probe gives the
+    temperature, and the wall takes k (T_probe - TW) / d_n from the gas, or
+    gives Q (`cutCellDcO2`, hook `bodyWallAt` of `Amr2` and `AmrML`). The
+    option of a cut cell is that of the region holding a point just
+    behind its wall (`CaseDef::bodyWallAt`): no per-cell storage.
+  - Measured (`body_wall`). Conduction between a body at T = 1.5 and a
+    body at T = 1 whose walls fall inside the cells: error on T 4.5e-4,
+    1.3e-4, 3.7e-5 with 16, 32, 64 cells (order 1.81); adiabatic bodies:
+    0.48. Flux on one body, temperature on the other: 7.8e-5. Two levels:
+    1.2e-4 with 16 cells (AmrML and Amr2) for 4.5e-4 on one. A disk at T =
+    1.5 in a square with sides at T = 1: heat taken by the sides 0.7669 for
+    0.7688 by the shape-factor formula 2 pi / ln(1.08 w / D) (-0.2 %, a
+    formula good to a few percent), steady to 1.5e-10.
+  - Limits: the runner refuses `wall.N` without cut cells, on `backend =
+    hybrid`, with moving bodies or two gases (lots 2 to 4). The wall
+    temperature and flux are constants.
+
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
 tight walls with options with two gases; a compensated update (the bits
 lost by each fp32 update carried to the next step) if the rounding drift of
-the mass ever matters, cf. the entry on 3 levels below; isothermal / moving
-walls on the bodies; open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
+the mass ever matters, cf. the entry on 3 levels below; walls of bodies
+with a tangential speed (rotating cylinder); open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
 the free stream of Blasius (both exist, neither tried there); Richardson tagging;
 perf (GPU pipelining, GPU ghost fill, multi-level
 syncs); GPU kernel for the sides built from the waves and the walls with

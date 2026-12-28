@@ -114,6 +114,9 @@ public:
     // cut-cell fluxes + cross-patch flux redistribution instead of the
     // staircase mask (the N-level mirror of Amr2's cut-cell path).
     std::function<CellMoments(double, double, double, double)> momentFn;
+    // Thermal option of the walls of the cut-cell bodies ([solid] wall.N),
+    // cf. cutCellDcO2. Unset: adiabatic walls.
+    BodyWallFn bodyWallAt;
     // Injection through pieces of the embedded boundary: `injectState`
     // is blown through `injectEdges` instead of them being a wall (cf.
     // injectDcO2). Static 2nd-order cut cells only.
@@ -724,7 +727,7 @@ private:
             p.cutDc = cutCellDcO2(p.grid, p.geo, p.cutGrad, p.Fx, p.Fy,
                                   withTightSides(domainSides_(l, p),
                                                  cfg_.tightSides),
-                                  cfg_.mu);
+                                  cfg_.mu, &bodyWallAt);
             injectDcO2(p.grid, p.geo, p.cutGrad, p.inj, injectState, p.cutDc);
         }
         for (Patch& p : ps) fillPatchDcGhosts_(l, p);
@@ -752,7 +755,7 @@ private:
             cutCellDcO2(base, baseGeo_, grad, baseFx_, baseFy_,
                         withTightSides(SideLeft | SideRight | SideBottom |
                                            SideTop, cfg_.tightSides),
-                        cfg_.mu);
+                        cfg_.mu, &bodyWallAt);
         injectDcO2(base, baseGeo_, grad, baseInj_, injectState, Dc);
         return Dc;
     }
