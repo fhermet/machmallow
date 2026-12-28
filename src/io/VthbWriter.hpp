@@ -91,7 +91,10 @@ inline void writeVthbML(const std::string& base, const AMR& amr) {
         return false;
     }();
     const auto baseSc = [&](std::size_t id) -> std::pair<Real, Real> {
-        if constexpr (requires { amr.baseS(); }) {
+        if constexpr (requires { amr.baseScalars(); }) { // packed in a Cons
+            const Cons s = amr.baseScalars()[id];
+            return {s.rho, s.mx};
+        } else if constexpr (requires { amr.baseS(); }) {
             const auto s = amr.baseS()[id];
             return {s.phi, s.G};
         } else if constexpr (requires { amr.basePhi(); }) {
@@ -129,7 +132,10 @@ inline void writeVthbML(const std::string& base, const AMR& amr) {
             const auto& pk = patches[k];
             const auto patchSc =
                 [&](std::size_t id) -> std::pair<Real, Real> {
-                if constexpr (requires { amr.sOf(pk); }) {
+                if constexpr (requires { amr.patchScalars(l, pk); }) {
+                    const Cons s = amr.patchScalars(l, pk)[id];
+                    return {s.rho, s.mx};
+                } else if constexpr (requires { amr.sOf(pk); }) {
                     const auto s = amr.sOf(pk)[id];
                     return {s.phi, s.G};
                 } else if constexpr (requires { pk.phi; }) {

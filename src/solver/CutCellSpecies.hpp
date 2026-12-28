@@ -126,11 +126,12 @@ struct ScalarBounds {
 // extend (CutCellMoving.hpp) for two gases: the cell gets the kappa-weighted
 // mean of its fluid neighbours for the state and for Gamma (a uniform
 // pressure at rest stays uniform: E = p Gamma), the mass-weighted mean for Y.
-template <class Which>
-inline bool extendG(Grid& g, std::vector<Real>& phi, std::vector<Real>& Gm,
-                    const cutcell::MovingGeometry& M,
-                    const cutcell::Geometry& geo,
-                    const std::vector<PrimGrad>* grad, Which which) {
+// `phiAt(id)` / `GmAt(id)`: references to the scalars of a cell, wherever
+// they are stored (two arrays on the CPU, one packed buffer on the GPU).
+template <class Gr, class GradAt, class Which, class PhiAt, class GmAt>
+inline bool extendGWith(Gr& g, const cutcell::MovingGeometry& M,
+                        const cutcell::Geometry& geo, bool o2, GradAt gradAt,
+                        Which which, PhiAt phiAt, GmAt GmAt_) {
     const double tiny = 1e-9;
     struct Fresh { std::size_t id; Cons q; Real phi, G; };
     std::vector<Fresh> fresh;
@@ -149,17 +150,18 @@ inline bool extendG(Grid& g, std::vector<Real>& phi, std::vector<Real>& Gm,
                         const double kk = double(geo.at(a, b).vol);
                         if (kk <= tiny) continue;
                         const std::size_t n = g.idx(a, b);
+                        const Real Gn = GmAt_(n);
                         sw += kk;
-                        sp += kk * double(phi[n]);
+                        sp += kk * double(phiAt(n));
                         sr += kk * double(g.q[n].rho);
-                        sg += kk * double(Gm[n]);
-                        if (grad) {
+                        sg += kk * double(Gn);
+                        if (o2) {
                             const Prim w = reconstruct(
-                                toPrimG(g.q[n], Gm[n]), (*grad)[n],
+                                toPrimG(g.q[n], Gn), gradAt(n),
                                 g.xc(i) - g.xc(a), g.yc(j) - g.yc(b));
                             acc = acc + Real(kk) * (w.rho > RHO_FLOOR &&
                                                             w.p > P_FLOOR
-                                                        ? toConsG(w, Gm[n])
+                                                        ? toConsG(w, Gn)
                                                         : g.q[n]);
                         } else {
                             acc = acc + Real(kk) * g.q[n];
@@ -176,10 +178,21 @@ inline bool extendG(Grid& g, std::vector<Real>& phi, std::vector<Real>& Gm,
         }
     for (const Fresh& f : fresh) {
         g.q[f.id] = f.q;
-        phi[f.id] = f.phi;
-        Gm[f.id] = f.G;
+        phiAt(f.id) = f.phi;
+        GmAt_(f.id) = f.G;
     }
     return !fresh.empty();
+}
+template <class Which>
+inline bool extendG(Grid& g, std::vector<Real>& phi, std::vector<Real>& Gm,
+                    const cutcell::MovingGeometry& M,
+                    const cutcell::Geometry& geo,
+                    const std::vector<PrimGrad>* grad, Which which) {
+    return extendGWith(
+        g, M, geo, grad != nullptr,
+        [&](std::size_t id) { return (*grad)[id]; }, which,
+        [&](std::size_t id) -> Real& { return phi[id]; },
+        [&](std::size_t id) -> Real& { return Gm[id]; });
 }
 
 // rate (CutCellMoving.hpp) for two gases, Euler. Returns the extensive rate
@@ -312,15 +325,18 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
 }
 
 // inject (CutCellMoving.hpp) for two gases: `inj` (in the frame of the wall)
-// is a gas of mass fraction `Yinj`.
-inline void injectG(const Grid& g, const std::vector<Real>& phi,
-                    const std::vector<Real>& Gm, const GasPair& gas,
-                    const cutcell::MovingGeometry& M,
-                    const cutcell::Geometry& geo,
-                    const std::vector<PrimGrad>* grad,
-                    const std::vector<cutcell::InjCell>& cells, const Prim& inj,
-                    Real Yinj, std::vector<Cons>& dU, std::vector<Cons>& dS) {
-    const Real tiny = Real(1e-9), dx = g.dx, dy = g.dy;
+// is a gas of mass fraction `Yinj`. `state(i, j)`, `gradAt(i, j)`,
+// `phiAt(id)`, `GmAt(id)`: the fields, wherever they are stored.
+template <class StateAt, class GradAt, class XC, class YC, class PhiAt,
+          class GmAt>
+inline void injectGWith(const cutcell::MovingGeometry& M,
+                        const cutcell::Geometry& geo, Real dx, Real dy,
+                        bool o2, StateAt&& state, GradAt&& gradAt, XC&& xc,
+                        YC&& yc, PhiAt&& phiAt, GmAt&& GmAt_,
+                        const GasPair& gas,
+                        const std::vector<cutcell::InjCell>& cells,
+                        const Prim& inj, Real Yinj, Cons* dU, Cons* dS) {
+    const Real tiny = Real(1e-9);
     const Real Ginj = gas.Gamma(Yinj);
     const auto ax = [&](int i, int j) -> Real {
         if (!alive(M, i, j) || !alive(M, i + 1, j)) return 0;
@@ -334,9 +350,10 @@ inline void injectG(const Grid& g, const std::vector<Real>& phi,
         const int i = c.i, j = c.j;
         const Real L = std::hypot(c.ax, c.ay);
         if (!alive(M, i, j) || L <= tiny * dx) continue;
-        const std::size_t id = g.idx(i, j);
-        const Real Gc = Gm[id], gc = 1 + 1 / Gc;
-        const Prim wc = toPrimG(g.q[id], Gc);
+        const std::size_t id = std::size_t(j) * M.g0.totx + i;
+        const Cons qc = state(i, j);
+        const Real Gc = GmAt_(id), gc = 1 + 1 / Gc;
+        const Prim wc = toPrimG(qc, Gc);
         const Real wx = M.wx[id], wy = M.wy[id];
         const double sx = (double(ax(i, j)) - double(ax(i - 1, j))) * double(dy);
         const double sy = (double(ay(i, j)) - double(ay(i, j - 1))) * double(dx);
@@ -345,10 +362,10 @@ inline void injectG(const Grid& g, const std::vector<Real>& phi,
         if (A > double(tiny) * double(dx)) {
             const CellMoments& m = geo.at(i, j);
             const bool cut = m.vol > tiny && m.eb.area > tiny * dx;
-            const Prim w = cut && grad ? reconstruct(wc, (*grad)[id],
-                                                     m.eb.cx - g.xc(i),
-                                                     m.eb.cy - g.yc(j))
-                                       : wc;
+            const Prim w = cut && o2 ? reconstruct(wc, gradAt(i, j),
+                                                   m.eb.cx - xc(i),
+                                                   m.eb.cy - yc(j))
+                                     : wc;
             d = Real(A) * ebMovingWallFluxG(w, Real(-sx / A), Real(-sy / A),
                                             wx, wy, gc);
             const double rx = sx - double(c.ax), ry = sy - double(c.ay);
@@ -371,11 +388,28 @@ inline void injectG(const Grid& g, const std::vector<Real>& phi,
                            Real(0.5) * (wx * wx + wy * wy) * f.rho};
         dU[id] = dU[id] + d - L * lab;
         const ScalarBounds B(gas);
-        const Real Yc = std::clamp(phi[id] / std::max(g.q[id].rho, RHO_FLOOR),
+        const Real Yc = std::clamp(phiAt(id) / std::max(qc.rho, RHO_FLOOR),
                                    B.Ylo, B.Yhi);
         dS[id].rho -= L * f.rho * (f.rho > 0 ? Yc : Yinj);
         dS[id].mx -= L * ss * ((ss > 0 ? Gc : Ginj) - Gc);
     }
+}
+inline void injectG(const Grid& g, const std::vector<Real>& phi,
+                    const std::vector<Real>& Gm, const GasPair& gas,
+                    const cutcell::MovingGeometry& M,
+                    const cutcell::Geometry& geo,
+                    const std::vector<PrimGrad>* grad,
+                    const std::vector<cutcell::InjCell>& cells, const Prim& inj,
+                    Real Yinj, std::vector<Cons>& dU, std::vector<Cons>& dS) {
+    if (cells.empty()) return;
+    injectGWith(
+        M, geo, g.dx, g.dy, grad != nullptr,
+        [&](int i, int j) { return g.at(i, j); },
+        [&](int i, int j) { return grad ? (*grad)[g.idx(i, j)] : PrimGrad{}; },
+        [&](int i) { return g.xc(i); }, [&](int j) { return g.yc(j); },
+        [&](std::size_t id) { return phi[id]; },
+        [&](std::size_t id) { return Gm[id]; }, gas, cells, inj, Yinj,
+        dU.data(), dS.data());
 }
 
 // conservative (CutCellMoving.hpp) for the scalars, `phi` and `Gm` being

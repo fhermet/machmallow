@@ -75,12 +75,6 @@ inline double dist2(const cutcell::Polygon& P, double x, double y) {
 
 // One grid: `covered(i, j)` (interior indices) masks the cells a finer level
 // refines.
-template <class P>
-inline const Real* patchGm(const P& p) {
-    if constexpr (requires { p.Gmf; }) return p.Gmf.data();
-    else return nullptr;
-}
-
 template <class Covered>
 inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
                     const cutcell::Geometry& geo, Covered&& covered,
@@ -88,8 +82,9 @@ inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
                     const std::vector<BodyMotion>& vel,
                     const std::vector<cutcell::InjEdge>& edges,
                     const Prim& inj, const cutcell::Lattice& lat,
-                    const Real* Gm = nullptr, Real Ginj = 0) {
-    // (two gases: `Gm` = Gamma of each cell, `Ginj` = the one of what blows)
+                    const Real* Gm = nullptr, Real Ginj = 0, int gs = 1) {
+    // (two gases: `Gm[gs * cell]` = Gamma of each cell, `Ginj` = the one of
+    // what blows)
     const Real tiny = Real(1e-9);
     // injecting vector of the cells the pieces go through (none: skipped)
     std::vector<cutcell::InjCell> cells;
@@ -153,7 +148,8 @@ inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
             const double ry = (cut ? double(m.eb.cy) : py) - bm.cy;
             const Real wx = Real(bm.vx - bm.omega * ry);
             const Real wy = Real(bm.vy + bm.omega * rx);
-            const Real Gc = Gm ? Gm[std::size_t(j) * geo.totx + i] : Real(0);
+            const Real Gc =
+                Gm ? Gm[gs * (std::size_t(j) * geo.totx + i)] : Real(0);
             const Prim w = Gm ? toPrimG(g.at(i, j), Gc) : toPrim(g.at(i, j));
             double fx = 0, fy = 0, md = 0;
             if (!a.empty()) { // minus the injecting part
@@ -213,19 +209,15 @@ std::vector<BodyLoad> bodyLoads(
     const cutcell::Lattice lat{double(b.x0), double(b.y0), double(b.dx),
                                double(b.dy)};
     // two gases: the pressure of each cell closes on its own Gamma
-    const Real* baseGm = nullptr;
-    Real Ginj = 0;
-    if constexpr (requires { amr.baseGm(); amr.injectGm(); })
-        if (amr.species()) {
-            baseGm = amr.baseGm().data();
-            Ginj = amr.injectGm();
-        }
+    const bool sp = amr.species();
+    const Real Ginj = sp ? amr.injectGm() : Real(0);
+    const int gs = amr.gmStride();
     bodydetail::addGrid(
         out, b, amr.baseGeo(),
         [&](int i, int j) {
             return amr.numLevels() > 1 && amr.covered(1, i / bC, j / bC);
         },
-        bodies, vel, edges, inj, lat, baseGm, Ginj);
+        bodies, vel, edges, inj, lat, sp ? amr.gmBase() : nullptr, Ginj, gs);
     for (int l = 1; l < amr.numLevels(); ++l)
         for (const auto& p : amr.level(l).patches) {
             const int ci0 = p.ci0, cj0 = p.cj0;
@@ -237,7 +229,7 @@ std::vector<BodyLoad> bodyLoads(
                                        (2 * cj0 + j) / bC);
                 },
                 bodies, vel, edges, inj, lat,
-                baseGm ? bodydetail::patchGm(p) : nullptr, Ginj);
+                sp ? amr.gmPatch(l, p) : nullptr, Ginj, gs);
         }
     return out;
 }

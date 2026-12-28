@@ -79,9 +79,11 @@ jobs:
           ./build/cutcell_inject_gpu
           ./build/cutcell_inject_moving_gpu
           ./build/body_dynamics_gpu
+          ./build/body_species_gpu
           ./build/body_rotation_gpu
           ./build/checkpoint_tree_gpu
           tools/restart_check.sh cases/rocket_tilt.ini 30
+          tools/restart_check.sh cases/rocket_twogas.ini 20
           tools/restart_check.sh cases/bubble.ini 14
           tools/restart_check.sh cases/train_tunnel.ini 30
           ./build/run cases/piston_moving.ini

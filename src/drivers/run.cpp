@@ -623,7 +623,7 @@ int main(int argc, char** argv) {
         // Two gases with cut-cell bodies ([species] + solid_method =
         // cutcell): the two-gas model on the moving cut-cell scheme
         // (solver/CutCellSpecies.hpp), bodies at rest included — they go
-        // through the same path. CPU class (AmrML) for now.
+        // through the same path (AmrML, or AmrGpuMLCut on backend = hybrid).
         const bool cutSpecies = cutCell && acfg.species;
         if (cutSpecies) {
             if (!cd.movingSupported())
@@ -634,10 +634,6 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(
                     "two gases with cut-cell bodies: Euler only (no mu, no "
                     "[reaction])");
-            if (backend != "cpu")
-                throw std::runtime_error(
-                    "two gases with cut-cell bodies: backend = cpu (GPU port "
-                    "to come)");
         }
         // free bodies (solid mass.N): driven by the force of the fluid
         BodyDynamics dynamics = cd.bodyDynamics();
@@ -761,7 +757,7 @@ int main(int argc, char** argv) {
                 wireGpu(amr);
                 amr.ghostsCopyOrData = cd.ghostsCopyOrData();
                 wireInject(amr);
-                if (moving) amr.bodiesAt = bodiesAt;
+                if (moving || cutSpecies) amr.bodiesAt = bodiesAt;
                 else amr.momentFn = momentFn;
                 rc = runCase(amr, cd, cfg, dyn);
             } else if (twoLevel) {

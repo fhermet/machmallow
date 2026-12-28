@@ -1443,9 +1443,59 @@ normal velocity, slip). First brick laid:
     1.093 with a speed of 0.783 (single gas, twice finer: 1.089 and
     0.777); at t = 1 the species mass in the domain is the fluid mass
     gained, 0.41163. Restart identical byte for byte (20 + 20 steps).
-  - Not done: the GPU port (`AmrGpuMLCut` + kernels, with its lock-step
-    gate), the viscous wall and the reaction with two gases around a body,
-    circle / half-plane regions with two gases (static cut path).
+  - Not done: the viscous wall and the reaction with two gases around a
+    body, circle / half-plane regions with two gases (static cut path).
+    (The GPU port: done, next entry.)
+- **Two gases with cut-cell bodies on the GPU** ✅
+  (`feature/two-gas-bodies-gpu`; gate `body_species_gpu`, CI GPU, plus
+  `tools/restart_check.sh cases/rocket_twogas.ini`). `backend = hybrid`
+  now takes `[species]` with cut-cell bodies: `AmrGpuMLCut` mirrors the
+  two-gas moving path of `AmrML`.
+  - The scalars of a cell ride in a float4 of their own, {phi, Gamma, 0,
+    0}, next to the state. Their rate, D^c, redistribution and ghost
+    exchanges then go through the kernels of the state (`mv_dc`,
+    `mv_hybrid`, `mv_copy`...); five new kernels (`mv_grad_g`,
+    `mv_flux_x_g`, `mv_flux_y_g`, `mv_du_g`, `mv_apply_g` in
+    `shaders/cutcell.metal`) do what depends on the gas: gradients on the
+    primitives of each cell's Gamma, HLLC with one gamma per side and the
+    face values of Y and Gamma, wall pressure, the balance of kappa Gamma,
+    the guarded update. No synchronisation added: a stage is still one
+    command buffer.
+  - CPU side of the hybrid class, in the shared buffers and with the code
+    of `AmrML` (`extendGWith`, `injectGWith`, `handOver`): cells the body
+    uncovers, what is left in the cells it covers, the injecting cells;
+    ghosts, prolongation (the limited slopes of the state, component by
+    component), kappa-weighted restriction, cut-aware reflux of phi,
+    checkpoint. Between the two stages the ghosts of the scalars are
+    filled on the GPU as those of the state are; their physical ghosts
+    are always copies (transmissive, periodic image), found by running
+    the fill on cell indices. `bodyLoads` reads Gamma in either layout.
+  - Gates (`body_species_gpu`, `AmrGpuMLCut` against `AmrML` step for
+    step, 3 subcycled levels): moving box blowing gas 2 (gamma 1.25) in
+    gas 1, state 3.6e-7 and scalars 2.0e-7 over the first 4 steps, 3.9e-6
+    and 1.3e-5 over 39, same hierarchy, species mass in equal to the CPU's
+    to 1e-8; interface carried with a box it goes through, 2.4e-6, the
+    pressure uniform to 8e-7 on the GPU too, and the same on one level
+    (7e-7; there the leaves reach the periodic sides); free box driven by
+    its jet of gas 2 over a layer of gas 2 sliding along the floor,
+    trajectories to 3e-9, fields to 2.6e-6, and the ghosts filled on the
+    GPU give the bits of the CPU fill (0 value differing in 45 steps).
+    Sensitivity checked by hand: without the wall term of the Gamma
+    balance in the kernel the fields part by 0.18 in 4 steps (pressure
+    error 0.49); without the physical copies of the scalar ghosts, 707673
+    values differ on the patches, and the one-level run parts by 1.2e-2
+    for those of the base grid (which the 3-level cases do not see: their
+    leaves at the sides are fine patches).
+  - `rocket_twogas.ini` is now on `backend = hybrid`, at the resolution of
+    `rocket_free.ini` (320 x 400, 2 levels): 9139 steps in 296 s (7.7
+    Mcell-steps/s), rocket at 1.0910 with a speed of 0.7814 at t = 3
+    (single gas, same grid: 1.0890 and 0.7776). At half that resolution:
+    46 s on the GPU against 151 s on the CPU (6.9 against 2.1
+    Mcell-steps/s), same trajectory (1.092563, 0.782914 on both).
+    Restart identical byte for byte on both backends (20 + 20 steps).
+  - Limits unchanged: Euler only (no `mu`, no `[reaction]`), `rect` /
+    `triangle` / `polygon` regions, Y a little outside [0, 1] in small
+    cells next to an interface.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
