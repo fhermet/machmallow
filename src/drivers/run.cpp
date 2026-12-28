@@ -119,7 +119,9 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
         }
     } else if constexpr (requires { amr.patches; }) {
         amr.init(ic);
-        t = loadCheckpoint(restart, amr);
+        std::vector<double> open;
+        t = loadCheckpoint(restart, amr, &open);
+        cd.setOpenSideState(open);
         step0 = amr.stepCount(); // base steps done (gentle start: not again)
         std::printf("restarted from %s at t = %.6f (step %d)\n",
                     restart.c_str(), t, step0);
@@ -132,6 +134,7 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
         else if (!ck.bodies.empty())
             throw std::runtime_error(
                 "checkpoint: it holds free bodies, the case has none");
+        cd.setOpenSideState(ck.open); // before the ghosts are filled again
         amr.restore(ck.tree);
         t = ck.t;
         step0 = ck.steps;
@@ -140,6 +143,7 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
                     "written)\n", restart.c_str(), t, step0, frame0);
     }
     const double m0 = amr.totalMass();
+    const bool relaxSides = cd.hasRelaxSides();
 
     // Run log: integral diagnostics + solver state, every N base steps.
     const int diagEvery = cfg.getInt("diagnostics.every", 0);
@@ -243,13 +247,16 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
     const auto writeCk = [&](bool last) {
         if (ckPath.empty()) return;
         if constexpr (requires { amr.patches; }) {
-            saveCheckpoint(ckPath, amr, t);
+            saveCheckpoint(ckPath, amr, t,
+                           cd.hasRelaxSides() ? cd.openSideState()
+                                              : std::vector<double>{});
         } else if constexpr (requires { amr.snapshot(); }) {
             RunCheckpoint ck;
             ck.t = t;
             ck.steps = step0 + steps;
             ck.frame = frame;
             if (dyn) ck.bodies = dyn->state();
+            if (cd.hasRelaxSides()) ck.open = cd.openSideState();
             ck.tree = amr.snapshot();
             writeRunCheckpoint(ckPath, ck);
         }
@@ -277,6 +284,15 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
         amr.step(dt, t);
         t += dt;
         ++steps;
+        // relaxed outflow sides: their exterior follows the base grid
+        if (relaxSides) {
+            if constexpr (requires { amr.coarseRef(); })
+                cd.relaxOpenSides(amr.coarseRef(), double(dt));
+            else if constexpr (requires { amr.base; })
+                cd.relaxOpenSides(amr.base, double(dt));
+            else
+                cd.relaxOpenSides(amr.coarse, double(dt));
+        }
         if (dyn) {
             if constexpr (requires { amr.baseGeo(); amr.numLevels(); }) {
                 const std::vector<BodyLoad> load = dyn->loads(
@@ -508,8 +524,10 @@ int list() {
         "  [bc]       x|y = periodic\n"
         "             left|right|bottom|top = transmissive | reflective\n"
         "                 | noslip | analytic | inflow X\n"
-        "                 | outflow P (non-reflecting side on an ambient\n"
-        "                   medium at rest at the pressure P)\n"
+        "                 | outflow P [relax T] (non-reflecting side on\n"
+        "                   an ambient medium at the pressure P, at rest;\n"
+        "                   relax T: it follows a stream that keeps\n"
+        "                   leaving, with the time constant T)\n"
         "                 | farfield X (open side on a medium in the\n"
         "                   state X: entering or leaving flow, by the\n"
         "                   waves)\n"

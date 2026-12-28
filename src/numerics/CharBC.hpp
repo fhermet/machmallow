@@ -71,19 +71,28 @@ inline Result farfield(const NState& wi, Real gi, const NState& we, Real ge) {
             true};
 }
 
-// Non-reflecting outflow towards an ambient medium at rest, known by its
-// pressure only: the far field above with an exterior at rest, at pressure
-// `pAmb`, on the isentrope of the interior gas. The gas at the boundary is
-// always the interior one (also when it flows back in). Supersonic outflow:
-// the interior state.
-inline Result outflow(const NState& wi, Real gi, Real pAmb) {
+// Non-reflecting outflow towards an ambient medium known by its pressure
+// only: the far field above with an exterior at pressure `pAmb`, on the
+// isentrope of the interior gas, moving at `unRef` along the normal (0: at
+// rest). The gas at the boundary is always the interior one (also when it
+// flows back in). Supersonic outflow: the interior state.
+//
+// Relaxation in time: with an exterior at rest, a stream that keeps leaving
+// is pushed back (the pressure next to the side settles ~ rho c u / 2 above
+// pAmb). The caller may instead let `unRef` follow the interior normal
+// velocity slowly, d(unRef)/dt = (un_i - unRef) / tau: waves shorter than
+// tau still see a fixed exterior and leave, while the pressure next to the
+// side relaxes to pAmb in about 2 tau (the low-pass behaviour of the NSCBC
+// outflow).
+inline Result outflow(const NState& wi, Real gi, Real pAmb, Real unRef = 0) {
     const Real ci = soundSpeed(wi, gi);
     if (wi.un >= ci) return {wi, false, true};
     const Real z = (gi - 1) / (2 * gi);
     const Real ce = ci * std::pow(std::max(pAmb, P_FLOOR) / wi.p, z);
     // c_e (p_i / pAmb)^z = c_i: the denominator of farfield() is 2 c_i.
     const Real r = std::max(
-        (ci + ce + Real(0.5) * (gi - 1) * wi.un) / (2 * ci), Real(1e-3));
+        (ci + ce + Real(0.5) * (gi - 1) * (wi.un - unRef)) / (2 * ci),
+        Real(1e-3));
     const Real pr = std::pow(r, 1 / z);
     return {{std::max(wi.rho * std::pow(pr, 1 / gi), RHO_FLOOR),
              wi.un - 2 * ci / (gi - 1) * (r - 1), wi.ut,

@@ -397,6 +397,7 @@ left|right|bottom|top = <spec>
 | `analytic` | re-evaluates the region stack at time `t` in the ghosts → **exact moving-shock BC** (top of the DMR) |
 | `inflow NAME` | imposes the primitive state `NAME` |
 | `outflow P` | **non-reflecting side on an ambient medium at rest**, known by its pressure `P`: the waves leave, and the side brings the gas back to `P` afterwards (a `transmissive` side keeps the pressure where the waves left it). Supersonic outflow → transmissive. The gas that flows back in is the interior one |
+| `outflow P relax T` | the same, for a **stream that keeps leaving** (jet, duct exit): the exterior follows the stream with the time constant `T`, so the pressure next to the side settles at `P` (in about 2 `T`) instead of rising to push the stream out. Waves shorter than `T` still leave; slower ones are reflected as by an imposed pressure. Take `T` a few times the duration of the waves that must leave |
 | `farfield NAME` | **open side on a medium in the state `NAME`** (it may move): the boundary is the interface of a Riemann problem with that medium, so the flow enters or leaves cell by cell, a wave coming from outside enters as it should, and a uniform flow equal to `NAME` goes through unchanged. Supersonic inflow → `NAME`; supersonic outflow → transmissive. With two gases what enters is the `gas` of `NAME` |
 | `reservoir NAME` | **stagnation-condition inlet**: `NAME` gives stagnation (ρ0, p0); static pressure comes from the interior, the state is isentropic and the normal velocity adjusts (M deduced from p0/p) → non-reflecting, stable feed (nozzle chamber) |
 | `backpressure t0 p0 t1 p1 ...` | **scheduled outlet pressure**: subsonic outflow → imposes a static pressure following a **piecewise-linear schedule** (time-pressure pairs, ≥2, increasing in `t`; constant before `t0` and after the last node); supersonic outflow → transmissive. ρ,u,v extrapolated. **Plateaus** (`… t1 p t2 p …`) PAUSE the flow on each regime; drives a regime sweep (nozzle, `cases/nozzle.ini`) |
@@ -426,9 +427,19 @@ Limits, to know before choosing:
   blast above), whatever the type;
 - `outflow` takes the exterior at rest: a **stream that keeps leaving**
   through it (a jet, a wall jet) is pushed back, and the pressure rises
-  next to the side until it drives the stream out (about ρ c u / 2). For a
-  sustained subsonic stream use `transmissive`, or `backpressure` to hold a
-  pressure (reflecting), or `farfield` with the velocity of the stream;
+  next to the side until it drives the stream out (about ρ c u / 2). That
+  is what `outflow P relax T` is for (`cases/open_jet.ini`): in a duct a
+  stream at u = 0.3 settles at the ambient pressure to 6e-6 (0.19 off
+  without), and a wall jet at Mach 0.5 leaves at 0.54 instead of 0.22. The
+  price is a partial reflection of the waves that are not short against
+  `T`: a pulse crossing the side in 0.1 comes back at 1.4% for `T` = 2, 5%
+  for `T` = 0.5, 34% for `T` = 0.05;
+- `relax` supposes that the exterior IS at the pressure `P`. While a blast
+  is still piling gas up outside the domain it is not: on the lift-off of
+  `rocket_twogas.ini` (to t = 3, against a domain 3 times as wide) the
+  pressure field is 0.038 off with `transmissive` sides, 0.056 with
+  `outflow`, 0.083 with `outflow 1 relax 1`. Keep `transmissive` for such
+  a transient;
 - a vortex or an interface crossing the side sends back a small pressure
   wave (the side reads its velocity as a wave);
 - on `backend = hybrid` the ghosts of these sides are filled on the CPU

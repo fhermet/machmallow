@@ -46,8 +46,11 @@ inline void rd(FILE* f, void* p, std::size_t n) {
 
 } // namespace ckdetail
 
+// `open`: memory of the relaxed outflow sides (CaseDef::openSideState),
+// written last and only when not empty.
 template <class AMR>
-void saveCheckpoint(const std::string& path, const AMR& amr, double t) {
+void saveCheckpoint(const std::string& path, const AMR& amr, double t,
+                    const std::vector<double>& open = {}) {
     using namespace ckdetail;
     FILE* f = std::fopen(path.c_str(), "wb");
     if (f == nullptr)
@@ -75,13 +78,19 @@ void saveCheckpoint(const std::string& path, const AMR& amr, double t) {
         const auto w = amr.waveCache();
         wr(f, w.data(), sizeof(w));
     }
+    if (!open.empty()) {
+        const std::uint64_t n = open.size();
+        wr(f, &n, sizeof(n));
+        wr(f, open.data(), n * sizeof(double));
+    }
     std::fclose(f);
 }
 
 // Returns the saved time. The AMR must be freshly constructed with the
 // same grid, block size and config as the saved run.
 template <class AMR>
-double loadCheckpoint(const std::string& path, AMR& amr) {
+double loadCheckpoint(const std::string& path, AMR& amr,
+                      std::vector<double>* open = nullptr) {
     using namespace ckdetail;
     FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr)
@@ -114,6 +123,13 @@ double loadCheckpoint(const std::string& path, AMR& amr) {
     std::array<Real, 6> wave{};
     const bool haveWave = h.version == VERSION_WAVE;
     if (haveWave) rd(f, wave.data(), sizeof(wave));
+    std::uint64_t no = 0;
+    if (open && std::fread(&no, sizeof(no), 1, f) == 1) { // absent: none
+        if (no > (std::uint64_t(1) << 24))
+            throw std::runtime_error("checkpoint read failed (corrupt size)");
+        open->resize(no);
+        if (no) rd(f, open->data(), no * sizeof(double));
+    }
     std::fclose(f);
 
     amr.restoreBlocks(blocks, h.stepCount);
@@ -137,6 +153,9 @@ struct RunCheckpoint {
     std::int32_t steps = 0, frame = 0;
     std::vector<double> bodies;
     TreeState tree;
+    // memory of the relaxed outflow sides (CaseDef::openSideState); written
+    // last, and only when not empty: older files simply end before it
+    std::vector<double> open;
 };
 
 namespace ckdetail {
@@ -196,6 +215,7 @@ inline void writeRunCheckpoint(const std::string& path,
             wrVec(f, p.geo);
         }
     }
+    if (!c.open.empty()) wrVec(f, c.open);
     if (std::fclose(f) != 0 || std::rename(tmp.c_str(), path.c_str()) != 0)
         throw std::runtime_error("checkpoint write failed: " + path);
 }
@@ -247,6 +267,13 @@ inline RunCheckpoint readRunCheckpoint(const std::string& path) {
             rdVec(f, p.s);
             rdVec(f, p.geo);
         }
+    }
+    std::uint64_t no = 0;
+    if (std::fread(&no, sizeof(no), 1, f) == 1) { // absent: no such side
+        if (no > (std::uint64_t(1) << 24))
+            throw std::runtime_error("checkpoint read failed (corrupt size)");
+        c.open.resize(no);
+        if (no) rd(f, c.open.data(), no * sizeof(double));
     }
     return c;
 }

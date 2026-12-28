@@ -1574,15 +1574,60 @@ normal velocity, slip). First brick laid:
     two-gas interface carried at uniform pressure leaves a pressure blip
     of 1e-2 at the start (test 5 of `bc_open` measures it to compare; the
     moving cut-cell path keeps 1e-6 on the same kind of interface).
+- **Boundary conditions: relaxation in time of the outflow sides** ✅
+  (`feature/bc-relax`; test 6 of `bc_open`, CI CPU; test 3 of
+  `bc_open_gpu` and `tools/restart_check.sh cases/open_jet.ini`, CI GPU;
+  case `cases/open_jet.ini`). `outflow P relax T`: an outflow side that
+  holds the ambient pressure under a stream that keeps leaving.
+  - Why a memory. With an exterior at rest the stream is pushed back
+    (lot 1, limit a). A boundary state that depends on the interior state
+    alone reflects every frequency the same way: it cannot both let the
+    waves out and hold P under a stream. So the side keeps the normal
+    velocity of its exterior medium, one value per base cell along the
+    side, which follows the interior with the time constant T
+    (`CaseDef::relaxOpenSides`, called by the runner after each base
+    step; `charbc::outflow` takes it as the velocity of the exterior).
+    Short waves see a fixed exterior and leave; the pressure next to the
+    side relaxes to P at the rate 1/(2T). Fine patches read the memory of
+    the base cell they sit in. It is the only state of a case outside the
+    grids: saved at the end of the checkpoints of the four classes (older
+    files, which end before it, still load).
+  - Measured (`bc_open`, 200 cells). Gas set in motion at u = 0.3 from
+    one end of a duct, at t = 20: pressure and velocity at 6e-6 of (1,
+    0.3) with `relax 0.5` (8e-3 at t = 5); 0.19 and 0.15 off with
+    `outflow` and with `transmissive`; `backpressure` 4e-7. Pulse
+    crossing the side in 0.1, what comes back: 1.4% for T = 2, 5.3% for
+    T = 0.5, 34% for T = 0.05 (6e-5 without relaxation): the price of
+    holding the pressure.
+  - `cases/open_jet.ini`, wall jet at Mach 0.5 leaving through the right
+    side, means over t = 20..30: with `relax 1` the pressure next to the
+    side is 0.993 and the jet leaves at 0.54; with `outflow 1` 1.087 and
+    0.22 (the jet is blocked); with `transmissive` 1.001 and 0.52. No
+    reference in a larger domain was run for this case.
+  - GPU and restart: `AmrGpuML` against `AmrML` with four relaxed sides,
+    5.1e-6 (gate 1e-4). Restart identical byte for byte on the four
+    classes (1500 + 1500 steps, so that the memory is not zero; it fails
+    if the memory is not restored).
+  - What it does NOT do: help the lift-off. Against `rocket_twogas.ini`
+    in a domain 3 times as wide and twice as high (half resolution, t =
+    3), mean |p - p_ref| over the domain: `transmissive` 0.038, `outflow`
+    0.056, `relax 1` 0.083, `relax 0.3` 0.110 (next to the rocket: 0.012,
+    0.019, 0.053, 0.076). During the blast the gas piles up outside the
+    domain: the pressure at the place of the side is 1.34 in the wide
+    domain at t = 2, and a side that pulls it to the ambient one is
+    wrong. The trajectory is the same to 6 digits in the five runs. The
+    rocket cases keep their transmissive sides.
+  - Limits: `relax` on `outflow` only (not `farfield`); one T per side
+    segment, given by hand; the memory lives at the base resolution.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
-**relaxation in time of the open sides (NSCBC)** — `outflow` / `farfield`
-exist (lot 1 above) but push a sustained stream back; demanded by the
-nozzle/jet and the wall jet of the rocket (Blasius can now pin its free
-stream with `farfield`, not tried); Richardson tagging;
+open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
+the free stream of Blasius (both exist, neither tried there); an open
+side for a blast that is still leaving (the exterior is not at the
+ambient pressure: the rocket, cf. above); Richardson tagging;
 perf (GPU pipelining, GPU ghost fill, multi-level
 syncs); point probes; ellipse/polygon regions; 4-quadrant 2D Riemann;
 refinement ratio 4; additional sources (Coriolis, heating); Metal System Trace
