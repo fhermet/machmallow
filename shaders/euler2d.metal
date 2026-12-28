@@ -25,6 +25,8 @@ struct Params {
     int rks;            // WENO/RK3: stage index (0, 1, 2)
     float rka, rkb, rkw; // q = rka*u0 + rkb*(q + dt L); flux weight
     float rA, rEa, rq, rTign; // single-step reaction (source kernels)
+    int wkind[8];  // thermal options of the walls of the staircase bodies:
+    float wval[8]; // mask value 3 + k -> option k (1: T, 2: heat flux)
 };
 
 // ---- physics ------------------------------------------------------------
@@ -151,6 +153,22 @@ inline float4 wallFluxY(float4 W, float un) {
 // CPU NS() in addViscousFluxes).
 inline float4 nsGhost(float4 w) { return float4(w.x, -w.y, -w.z, w.w); }
 
+// Mask 1 = body with an adiabatic wall, 3 + k = body whose wall has the
+// thermal option k (mirrors the CPU maskBody / GH of addViscousFluxes).
+inline bool isBody(uchar m) { return m == 1 || m >= 3; }
+// Ghost of the fluid state w in a body cell of mask m, across a face of
+// normal spacing h: its temperature gives the wall its value.
+inline float4 bodyGhost(float4 w, uchar m, float h, constant Params& P) {
+    float p = w.w;
+    if (m >= 3) {
+        const int k = int(m) - 3;
+        const float T = w.w / w.x;
+        if (P.wkind[k] == 1) p = w.x * (2.0f * P.wval[k] - T);
+        else if (P.wkind[k] == 2) p = w.x * (T + P.wval[k] * h / P.kT);
+    }
+    return float4(w.x, -w.y, -w.z, p);
+}
+
 // Central viscous flux (Stokes + Fourier) through an x face (i+1/2, j) from
 // its 6-cell stencil (w00 | w10 normal, w0p/w0m/w1p/w1m transverse), as
 // the vector ADDED to the convective flux (mirrors the CPU
@@ -192,32 +210,34 @@ inline float4 viscCoreY(float4 w00, float4 w01, float4 wp0, float4 wm0,
 // own values are read (mirrors the CPU addViscousFluxes).
 inline float4 viscFluxX(device const float4* q, device const uchar* solid,
                         constant Params& P, int id) {
-    const bool sl = solid[id] == 1, sr = solid[id + 1] == 1;
+    const bool sl = isBody(solid[id]), sr = isBody(solid[id + 1]);
     if (sl && sr) return float4(0.0f);
     const float4 f00 = toPrim(q[id]);
     const float4 f10 = toPrim(q[id + 1]);
     const float4 refF = sl ? f10 : f00;
     return viscCoreX(
-        sl ? nsGhost(f10) : f00, sr ? nsGhost(f00) : f10,
-        solid[id + P.tx] == 1 ? nsGhost(refF) : toPrim(q[id + P.tx]),
-        solid[id - P.tx] == 1 ? nsGhost(refF) : toPrim(q[id - P.tx]),
-        solid[id + P.tx + 1] == 1 ? nsGhost(refF) : toPrim(q[id + P.tx + 1]),
-        solid[id - P.tx + 1] == 1 ? nsGhost(refF) : toPrim(q[id - P.tx + 1]), P);
+        sl ? bodyGhost(f10, solid[id], P.dx, P) : f00,
+        sr ? bodyGhost(f00, solid[id + 1], P.dx, P) : f10,
+        isBody(solid[id + P.tx]) ? nsGhost(refF) : toPrim(q[id + P.tx]),
+        isBody(solid[id - P.tx]) ? nsGhost(refF) : toPrim(q[id - P.tx]),
+        isBody(solid[id + P.tx + 1]) ? nsGhost(refF) : toPrim(q[id + P.tx + 1]),
+        isBody(solid[id - P.tx + 1]) ? nsGhost(refF) : toPrim(q[id - P.tx + 1]), P);
 }
 
 inline float4 viscFluxY(device const float4* q, device const uchar* solid,
                         constant Params& P, int id) {
-    const bool sb = solid[id] == 1, st = solid[id + P.tx] == 1;
+    const bool sb = isBody(solid[id]), st = isBody(solid[id + P.tx]);
     if (sb && st) return float4(0.0f);
     const float4 f00 = toPrim(q[id]);
     const float4 f01 = toPrim(q[id + P.tx]);
     const float4 refF = sb ? f01 : f00;
     return viscCoreY(
-        sb ? nsGhost(f01) : f00, st ? nsGhost(f00) : f01,
-        solid[id + 1] == 1 ? nsGhost(refF) : toPrim(q[id + 1]),
-        solid[id - 1] == 1 ? nsGhost(refF) : toPrim(q[id - 1]),
-        solid[id + P.tx + 1] == 1 ? nsGhost(refF) : toPrim(q[id + P.tx + 1]),
-        solid[id + P.tx - 1] == 1 ? nsGhost(refF) : toPrim(q[id + P.tx - 1]), P);
+        sb ? bodyGhost(f01, solid[id], P.dy, P) : f00,
+        st ? bodyGhost(f00, solid[id + P.tx], P.dy, P) : f01,
+        isBody(solid[id + 1]) ? nsGhost(refF) : toPrim(q[id + 1]),
+        isBody(solid[id - 1]) ? nsGhost(refF) : toPrim(q[id - 1]),
+        isBody(solid[id + P.tx + 1]) ? nsGhost(refF) : toPrim(q[id + P.tx + 1]),
+        isBody(solid[id + P.tx - 1]) ? nsGhost(refF) : toPrim(q[id + P.tx - 1]), P);
 }
 
 // Mask-free variants (two-gas path: no immersed bodies there).

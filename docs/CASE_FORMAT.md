@@ -276,20 +276,32 @@ region.2 = rect 2 3 0 0.1
 wall.2 = flux 0.05    # lets the heat flux 0.05 into the gas
 ```
 
-- `wall.N = T TW`: the wall takes from the gas the heat k (T − TW) / d, T
-  being the temperature at the point where the scheme already probes the
-  velocity for the wall shear, a distance d from the wall;
+- `wall.N = T TW`: the wall is held at the temperature TW;
 - `wall.N = flux Q`: the wall gives the gas the heat flux Q (Q < 0 cools).
+
+With cut cells (`solid_method = cutcell`) the wall takes from the gas the
+heat k (T − TW) / d, T being the temperature at the point where the scheme
+already probes the velocity for the wall shear, a distance d from the wall.
+With staircase bodies (the default method) the wall sits on the cell faces:
+the fluid cell across a wall face is mirrored into a ghost whose temperature
+gives the wall its value (2 TW − T, or T + Q h / k), as on the sides of the
+domain. The option of each body rides the solid mask, so the CPU and GPU
+classes read it alike; a case takes at most 8 distinct options.
 
 Measured (gate `body_wall`): conduction between two bodies whose walls fall
 inside the cells, error on the temperature 1.3e-4 with 32 cells, order 1.8;
 imposed flux, 8e-5; a disk at T = 1.5 in a square with sides at T = 1 gives
 the heat rate of the shape-factor formula to 0.2 %. Case
-`cases/hot_disk.ini`.
+`cases/hot_disk.ini`. Staircase bodies with walls on cell faces: 4e-7 on one
+level (the linear field is exact for the scheme), 2.4e-4 with 16 cells on
+two levels, where the error left is that of the interpolation between
+levels (order 1.9); the staircase disk gives the heat rate of the cut cells
+to 1.8 %. On the GPU (gate `body_wall_gpu`) the state follows the CPU
+classes to 2e-6. Case `cases/hot_bodies.ini`.
 
-**For now**: `solid_method = cutcell`, `backend = cpu`, bodies at rest, a
-single gas. The runner refuses the other cases with this key rather than
-running them adiabatic.
+**For now**: a single gas. Staircase bodies: `scheme = muscl`, `backend =
+cpu` or `hybrid`. Cut cells: `backend = cpu` and bodies at rest. The runner
+refuses the other cases with this key rather than running them adiabatic.
 
 ### Moving bodies: `velocity.N`
 

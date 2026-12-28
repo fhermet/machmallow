@@ -507,7 +507,8 @@ int list() {
         "             moves at (u, v), from rest over [0, T] if ramp is set\n"
         "             wall.N = T TW | flux Q (mu > 0): the wall of region N\n"
         "             is held at the temperature TW, or lets the heat flux Q\n"
-        "             in (default: adiabatic)\n"
+        "             in (default: adiabatic). Staircase bodies: cpu and\n"
+        "             hybrid, scheme muscl; cut cells: cpu, bodies at rest\n"
         "             inject.N = EDGE [EDGE ...] STATE -> STATE is blown\n"
         "             through those edges of region N (edge k joins vertex k\n"
         "             to k+1; rect: 1 bottom 2 right 3 top 4 left); single\n"
@@ -684,11 +685,28 @@ int main(int argc, char** argv) {
         }
         // Thermal option of the walls of the bodies ([solid] wall.N):
         // refused where it is not done yet, rather than run adiabatic.
-        if (cd.hasBodyWalls() && (!cutCell || backend != "cpu" || moving ||
-                                  acfg.species))
-            throw std::runtime_error(
-                "solid wall.N: for now with solid_method = cutcell, backend "
-                "= cpu, bodies at rest and a single gas");
+        if (cd.hasBodyWalls()) {
+            if (acfg.species)
+                throw std::runtime_error("solid wall.N: single gas only");
+            if (cutCell && (backend != "cpu" || moving))
+                throw std::runtime_error(
+                    "solid wall.N with solid_method = cutcell: for now with "
+                    "backend = cpu and bodies at rest");
+            if (!cutCell) { // staircase: the option rides the solid mask
+                if (scheme != "muscl")
+                    throw std::runtime_error(
+                        "solid wall.N on staircase bodies: scheme = muscl");
+                const auto& w = cd.bodyWalls();
+                if (w.size() > std::size_t(MaxBodyWalls))
+                    throw std::runtime_error(
+                        "solid wall.N on staircase bodies: at most " +
+                        std::to_string(MaxBodyWalls) +
+                        " distinct options (this case has " +
+                        std::to_string(w.size()) + ")");
+                for (std::size_t k = 0; k < w.size(); ++k)
+                    acfg.bodyWalls[k] = w[k];
+            }
+        }
         // free bodies (solid mass.N): driven by the force of the fluid
         BodyDynamics dynamics = cd.bodyDynamics();
         BodyDynamics* dyn = cd.hasFreeBodies() ? &dynamics : nullptr;

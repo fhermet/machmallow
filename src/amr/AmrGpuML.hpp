@@ -84,6 +84,7 @@ public:
           coarse_(ctx, nx, ny, lx / nx, ly / ny), nf_(2 * cfg.blockC) {
         assert(nx % cfg.blockC == 0 && ny % cfg.blockC == 0);
         coarse_.setViscosity(cfg.mu);
+        coarse_.setBodyWalls(cfg.bodyWalls);
         coarse_.setGravity(cfg.gx, cfg.gy);
         pTot_ = nf_ + 2 * NG;
         stride_ = pTot_ * pTot_;
@@ -618,9 +619,11 @@ private:
         const float kT = cfg_.mu > 0
             ? cfg_.mu * GAMMA / ((GAMMA - 1) * PRANDTL)
             : 0;
-        return {pTot_, pTot_, nf_, nf_, dxl, dyl,
-                dt,    stride_, cfg_.mu, kT,
-                cfg_.gx, cfg_.gy, gas_.gamma1, gas_.gamma2};
+        Euler2DGpu::Params p{pTot_, pTot_, nf_, nf_, dxl, dyl,
+                             dt,    stride_, cfg_.mu, kT,
+                             cfg_.gx, cfg_.gy, gas_.gamma1, gas_.gamma2};
+        p.setBodyWalls(cfg_.bodyWalls);
+        return p;
     }
 
     void encodePoolP_(MTL::CommandBuffer* cmd, int l,

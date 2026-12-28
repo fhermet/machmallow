@@ -41,6 +41,9 @@ struct AmrConfig {
     // i.e. viscous walls with options (CaseDef::tightSides). Their faces get
     // the wall flux. The other schemes use the `wallAt` hook instead.
     unsigned tightSides = 0;
+    // Thermal options of the walls of the staircase bodies: the solid mask
+    // value MaskBodyWall + k points at bodyWalls[k] (cf. addViscousFluxes).
+    WallHeat bodyWalls[MaxBodyWalls];
     Real tagBox[4] = {0, 0, 0, 0};
     bool inTagBox(Real x, Real y) const {
         return tagBox[1] <= tagBox[0] ||
@@ -378,7 +381,7 @@ private:
     }
     bool solCoarse_(int i, int j) const {
         return !coarseSolidMask_.empty() &&
-               coarseSolidMask_[coarse.idx(i, j)] == 1;
+               maskBody(coarseSolidMask_[coarse.idx(i, j)]);
     }
     static const std::uint8_t* psolid_(const Patch& p) {
         return p.solid.empty() ? nullptr : p.solid.data();
@@ -398,10 +401,12 @@ private:
         fillAllPatchGhosts_(t, Real(-1));
 
         step2D(coarse, dt, scratchC_, cfg_.mu, cfg_.gx, cfg_.gy,
-               coarseSolid_()); // + fluxes kept
+               coarseSolid_(), nullptr,
+                       cfg_.bodyWalls); // + fluxes kept
         for (Patch& p : patches) {
             step2D(p.grid, dt, scratchF_, cfg_.mu, cfg_.gx, cfg_.gy,
-                   psolid_(p));
+                   psolid_(p), nullptr,
+                       cfg_.bodyWalls);
             if (cfg_.reflux) {
                 refluxCoarse_(p, dt);
                 refluxFine_(p, dt, scratchF_);
@@ -420,12 +425,14 @@ private:
         fillAllPatchGhosts_(t, Real(-1)); // substep 1 ghosts at t^n
 
         step2D(coarse, dtC, scratchC_, cfg_.mu, cfg_.gx, cfg_.gy,
-               coarseSolid_());
+               coarseSolid_(), nullptr,
+                       cfg_.bodyWalls);
         coarseNew_ = coarse.q; // t^{n+1}, before reflux touches it
         for (Patch& p : patches) {
             if (cfg_.reflux) refluxCoarse_(p, dtC);
             step2D(p.grid, dtF, scratchF_, cfg_.mu, cfg_.gx, cfg_.gy,
-                   psolid_(p));
+                   psolid_(p), nullptr,
+                       cfg_.bodyWalls);
             if (cfg_.reflux) refluxFine_(p, dtF, scratchF_);
         }
 
@@ -434,7 +441,8 @@ private:
         fillAllPatchGhosts_(t + dtF, Real(0.5));
         for (Patch& p : patches) {
             step2D(p.grid, dtF, scratchF_, cfg_.mu, cfg_.gx, cfg_.gy,
-                   psolid_(p));
+                   psolid_(p), nullptr,
+                       cfg_.bodyWalls);
             if (cfg_.reflux) refluxFine_(p, dtF, scratchF_);
         }
     }

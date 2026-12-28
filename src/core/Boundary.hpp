@@ -13,6 +13,14 @@ struct WallHeat {
     int kind = 0;
     Real value = 0;
 };
+// Staircase bodies: the solid mask carries the option. Mask values: 0 fluid,
+// 1 body with an adiabatic wall, 2 ghost cell of a tight wall of the domain,
+// MaskBodyWall + k body whose wall has the option k of a table of
+// MaxBodyWalls entries (AmrConfig::bodyWalls).
+constexpr int MaxBodyWalls = 8;
+constexpr std::uint8_t MaskBodyWall = 3;
+inline bool maskBody(std::uint8_t m) { return m == 1 || m >= MaskBodyWall; }
+
 // Wall option of the body whose boundary passes at (x, y), (nx, ny) being
 // its normal there, from the solid to the fluid (CaseDef::bodyWallAt).
 using BodyWallFn = std::function<WallHeat(Real x, Real y, Real nx, Real ny)>;

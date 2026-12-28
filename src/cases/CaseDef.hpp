@@ -59,6 +59,7 @@ public:
     Real gx = 0, gy = 0; // gravity ([physics] gravity = gx gy)
     Real mu = 0;         // dynamic viscosity (top-level `mu`)
     Real bodyGx_ = 0, bodyGy_ = 0; // [solid] body_gravity (free bodies)
+    std::vector<WallHeat> bodyWalls_; // distinct [solid] wall.N options
 
     static CaseDef parse(const Config& cfg) {
         CaseDef c;
@@ -388,6 +389,15 @@ public:
             else if (cfg.has("solid.inject_ramp." + n))
                 throw std::runtime_error("solid inject_ramp." + n +
                                          " without inject." + n);
+            if (r.wall.kind != 0) { // slot of its option (distinct ones)
+                std::size_t k = 0;
+                while (k < c.bodyWalls_.size() &&
+                       (c.bodyWalls_[k].kind != r.wall.kind ||
+                        c.bodyWalls_[k].value != r.wall.value))
+                    ++k;
+                if (k == c.bodyWalls_.size()) c.bodyWalls_.push_back(r.wall);
+                r.wallSlot = int(k);
+            }
             c.solids_.push_back(r);
         }
 
@@ -642,12 +652,18 @@ public:
         }
         return m;
     }
-    // 1 if (x, y) falls inside a solid region, else 0 (static: no t).
+    // Solid mask value at (x, y) (static: no t): 0 outside the bodies, 1 in
+    // a body with an adiabatic wall, MaskBodyWall + k in a body whose wall
+    // has the thermal option k of bodyWalls().
     std::uint8_t solidAt(Real x, Real y) const {
         for (const Region& r : solids_)
-            if (r.inside(x, y, 0)) return 1;
+            if (r.inside(x, y, 0))
+                return r.wallSlot < 0 ? std::uint8_t(1)
+                                      : std::uint8_t(MaskBodyWall + r.wallSlot);
         return 0;
     }
+    // The distinct thermal options of the walls of the bodies.
+    const std::vector<WallHeat>& bodyWalls() const { return bodyWalls_; }
 
     template <class G>
     void fillGhosts(G& g, double t) const {
@@ -934,6 +950,7 @@ private:
         Prim st{};
         Real Y = 0; // mass fraction of gas 2 (two-gas cases)
         WallHeat wall; // [solid] wall.N: thermal option of its wall
+        int wallSlot = -1; // its slot in bodyWalls_ (-1: adiabatic)
 
         // Centre of rotation: center.N, else the centroid of the outline.
         std::array<double, 2> pivot() const {
