@@ -393,7 +393,10 @@ left|right|bottom|top = <spec>
 |---|---|
 | `transmissive` | zero gradient (outflow) |
 | `reflective` | slip wall (mirrored normal component; hydrostatic under gravity) |
-| `noslip` | adherent viscous wall (both components mirrored; `mu > 0`) |
+| `noslip` | adherent viscous wall (both components mirrored; `mu > 0`), at rest and adiabatic |
+| `noslip speed U` | the wall **moves** in its own plane at `U` (along +x for `bottom` / `top`, +y for `left` / `right`): lid-driven cavity, Couette flow |
+| `noslip T TW` | **isothermal** wall, held at the temperature `TW` (T = p/ρ) |
+| `noslip flux Q` | wall with an **imposed heat flux** `Q` let into the gas (negative: taken out); the conductivity is μγ / ((γ−1) Pr), Pr = 0.72 |
 | `analytic` | re-evaluates the region stack at time `t` in the ghosts → **exact moving-shock BC** (top of the DMR) |
 | `inflow NAME` | imposes the primitive state `NAME` |
 | `inlet NAME` | **subsonic inlet, velocity imposed**: the velocity and the temperature p/ρ of `NAME` are imposed, the pressure comes from the interior (so the density of what enters follows it). `NAME` must enter through the side. With two gases what enters is the `gas` of `NAME` |
@@ -406,6 +409,24 @@ left|right|bottom|top = <spec>
 
 **Segmented side**: `<specA> if x < val else <specB>` (or `if y < val`) —
 e.g. the bottom of the DMR: `analytic if x < 0.1667 else reflective`.
+
+**Viscous walls.** The options of `noslip` combine (`noslip speed 0.3 T 1`;
+`T` and `flux` exclude each other) and can differ on the two parts of a
+split side. Measured against exact solutions between two plates (gate
+`bc_wall`, 32 cells across): Couette flow with viscous heating between
+isothermal walls, 2e-5 on the velocity and 8e-5 on the temperature (order
+1.9); adiabatic moving wall, recovery temperature to 3e-4; imposed flux,
+3e-4 on the temperature and heat balance to 1.4e-3. `cases/cavity.ini`
+(lid-driven cavity, Re = 100, Mach 0.25): smallest u on the centre line
+−0.209 U for −0.211 in the incompressible reference. Limits:
+- an **isothermal wall under shear is not exactly tight**: mass enters at a
+  constant rate that falls as h² (Couette at U = 1.5, μ = 0.05: +1.3e-3 of
+  the mass over t = 40 with 32 cells, +7.9e-3 with 16; cavity: +2e-3 over
+  t = 100). Adiabatic walls, moving or not, and walls of a gas at rest stay
+  tight (1e-5);
+- constant μ and Pr; the wall velocity and temperature are constants (no
+  law in time, no profile); one gas only (`mu > 0` excludes `[species]`);
+- on `backend = hybrid` these ghosts are filled on the CPU.
 
 **Which inlet?** `inflow` pins the whole state in the ghosts: right for a
 supersonic inlet, and for a subsonic one only if the pressure downstream

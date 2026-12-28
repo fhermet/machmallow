@@ -19,7 +19,9 @@
 //   [bc]       x|y = periodic
 //              left|right|bottom|top =
 //                  transmissive | reflective | noslip | analytic |
-//                  inflow X   (noslip = viscous wall, needs mu > 0)
+//                  inflow X   (noslip = viscous wall, needs mu > 0;
+//                  noslip [speed U] [T TW | flux Q]: moving / isothermal /
+//                  heat-flux wall)
 //                  [if x|y < val else <spec>]
 //
 // The key idea: `analytic` ghosts re-evaluate the (time-dependent)
@@ -55,6 +57,7 @@ public:
     int nx = 64, ny = 64;
     bool periodicX = false, periodicY = false;
     Real gx = 0, gy = 0; // gravity ([physics] gravity = gx gy)
+    Real mu = 0;         // dynamic viscosity (top-level `mu`)
     Real bodyGx_ = 0, bodyGy_ = 0; // [solid] body_gravity (free bodies)
 
     static CaseDef parse(const Config& cfg) {
@@ -67,6 +70,7 @@ public:
             throw std::runtime_error("[domain] x1/y1 must exceed x0/y0");
         c.nx = cfg.getInt("grid.nx", 64);
         c.ny = cfg.getInt("grid.ny", 64);
+        c.mu = Real(cfg.getReal("mu", 0));
 
         if (cfg.has("physics.gravity")) {
             const auto g = tokens_(cfg.requireString("physics.gravity"));
@@ -732,9 +736,11 @@ public:
                 const Spec& sp = k ? sides_[d].b : sides_[d].a;
                 switch (sp.type) {
                 case Bc::Transmissive:
-                case Bc::NoSlip:
                 case Bc::Analytic:
                 case Bc::Inflow:
+                    break;
+                case Bc::NoSlip: // moving / heated: built from the state
+                    if (!sp.wallPlain()) return false;
                     break;
                 case Bc::Reflective: // hydrostatic extrapolation under gravity
                     if ((d < 2 ? gx : gy) != 0) return false;
@@ -787,6 +793,12 @@ private:
         Real inflowY = 0;               // its mass fraction of gas 2
         Real pAmb = 0;                  // outflow: ambient pressure
         Real relax = 0;                 // outflow: relaxation time (0: none)
+        // noslip: tangential velocity of the wall (along +y on left/right,
+        // +x on bottom/top), and its thermal condition: 0 adiabatic,
+        // 1 temperature wallT = p/rho imposed, 2 heat flux wallQ let in
+        Real wallU = 0, wallT = 0, wallQ = 0;
+        int wallHeat = 0;
+        bool wallPlain() const { return wallU == 0 && wallHeat == 0; }
         // backpressure : schedule (t0,p0, t1,p1, ...) linéaire par morceaux,
         // maintenu avant t0 / après le dernier (plateaux = pauses de régime)
         std::vector<Real> bp;
@@ -1263,7 +1275,32 @@ private:
         const std::string& t = toks[i];
         if (t == "transmissive") s.type = Bc::Transmissive;
         else if (t == "reflective") s.type = Bc::Reflective;
-        else if (t == "noslip") s.type = Bc::NoSlip;
+        else if (t == "noslip") {
+            // noslip [speed U] [T TW | flux Q]
+            s.type = Bc::NoSlip;
+            if ((end - i) % 2 == 0)
+                throw std::runtime_error(
+                    "noslip [speed U] [T TW | flux Q]");
+            for (std::size_t k = i + 1; k < end; k += 2) {
+                const std::string& o = toks[k];
+                const Real v = num_(toks[k + 1]);
+                if (o == "speed") s.wallU = v;
+                else if ((o == "T" || o == "flux") && s.wallHeat == 0) {
+                    s.wallHeat = o == "T" ? 1 : 2;
+                    (o == "T" ? s.wallT : s.wallQ) = v;
+                    if (o == "T" && !(v > 0))
+                        throw std::runtime_error(
+                            "noslip T: the temperature must be > 0");
+                    if (o == "flux" && !(mu > 0))
+                        throw std::runtime_error(
+                            "noslip flux needs mu > 0 (the conductivity "
+                            "comes from it)");
+                } else
+                    throw std::runtime_error(
+                        "noslip: unknown or repeated option '" + o +
+                        "' (speed U, then T TW or flux Q)");
+            }
+        }
         else if (t == "analytic") s.type = Bc::Analytic;
         else if (t == "inflow") {
             s.type = Bc::Inflow;
@@ -1429,6 +1466,27 @@ private:
                     Cons c = g.at(mi, mj);
                     c.mx = -c.mx;
                     c.my = -c.my;
+                    if (!sp.wallPlain()) {
+                        // moving and/or heated wall: the ghost is such
+                        // that the mean with its mirror cell is the wall
+                        // value (velocity, temperature), or that their
+                        // difference carries the heat flux; same pressure.
+                        Prim w = toPrim(g.at(mi, mj));
+                        w.u = (xSide ? Real(0) : 2 * sp.wallU) - w.u;
+                        w.v = (xSide ? 2 * sp.wallU : Real(0)) - w.v;
+                        if (sp.wallHeat) {
+                            const Real Ti = w.p / w.rho;
+                            const Real d = (2 * k + 1) * (xSide ? g.dx : g.dy);
+                            const Real Tg =
+                                sp.wallHeat == 1
+                                    ? 2 * sp.wallT - Ti
+                                    : Ti + sp.wallQ * d * (GAMMA - 1) *
+                                               PRANDTL / (mu * GAMMA);
+                            // a ghost temperature stays a temperature
+                            w.rho = w.p / std::max(Tg, Real(0.2) * Ti);
+                        }
+                        c = toCons(w);
+                    }
                     g.at(i, j) = c;
                     break;
                 }
