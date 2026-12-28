@@ -136,6 +136,10 @@ public:
     bool species() const { return cfg_.species; }
     std::vector<Real>& basePhi() { return basePhi_; }
     Real injectGm() const { return gas_.Gamma(injectY); } // Gamma of the jet
+    // Gamma of every cell of a grid, for bodyLoads: Gm[gmStride() * cell]
+    const Real* gmBase() const { return baseGm_.data(); }
+    const Real* gmPatch(int, const Patch& p) const { return p.Gmf.data(); }
+    static int gmStride() { return 1; }
     std::vector<Real>& baseGm() { return baseGm_; }
     const std::vector<Real>& basePhi() const { return basePhi_; }
     const std::vector<Real>& baseGm() const { return baseGm_; }

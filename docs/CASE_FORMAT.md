@@ -52,9 +52,9 @@ quasi-conservative `Gamma` closure). Incompatible with `mu > 0`.
 
 With bodies: `solid_method = cutcell` (not the staircase mask), `rect`,
 `triangle` and `polygon` regions, fixed or moving (`velocity.N`, `spin.N`,
-`mass.N`), `backend = cpu`, no `[reaction]`. A body blows the gas of its
-injected state (`inject.N`): give that state `gas = 2` and the exhaust is
-gas 2. See `cases/rocket_twogas.ini`.
+`mass.N`), `backend = cpu` or `hybrid`, no `[reaction]`. A body blows the
+gas of its injected state (`inject.N`): give that state `gas = 2` and the
+exhaust is gas 2. See `cases/rocket_twogas.ini`.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -253,8 +253,7 @@ inject.1 = 1 jet         # edge 1 of region 1 blows the state `jet`
   whatever the motion.
 
 Limits: `scheme = muscl`, one injected state (and one ramp) per case; with
-two gases (`[species]`) the gas blown is the `gas` of `STATE`, on
-`backend = cpu`; the viscous wall traction is kept on the injecting edge when `mu > 0`;
+two gases (`[species]`) the gas blown is the `gas` of `STATE`; the viscous wall traction is kept on the injecting edge when `mu > 0`;
 the motion is prescribed (the thrust does not drive the body).
 See `cases/jet_cutcell.ini`, `cases/rocket_ignition.ini` (a rocket on its
 pad, with a flame deflector) and `cases/rocket_liftoff.ini` (the same rocket
@@ -287,8 +286,8 @@ region.2 = rect 18 60 1 9   # no velocity: static (a tunnel, a wall)
 The wall does work on the gas (moving-wall flux), cells are covered and
 uncovered conservatively, and the refined band follows the body. Limits of the
 moving path: `rect`, `triangle` and `polygon` regions only (every region of
-the case, moving or not), `scheme = muscl`; two gases (`[species]`) on
-`backend = cpu`, without `mu`. With `mu > 0` the moving wall is
+the case, moving or not), `scheme = muscl`; two gases (`[species]`)
+without `mu`. With `mu > 0` the moving wall is
 no-slip (the gas sticks to it and receives the work of the wall shear),
 second-order like the static cut cells. It runs on the
 multi-level classes (`cpu` and `hybrid`), and the time step is also limited so
@@ -318,7 +317,7 @@ ramp.1 = 0.05               # optional: smooth start, as for velocity.N
   file.
 
 Same limits as the translation (`rect`, `triangle`, `polygon` regions,
-`scheme = muscl`, multi-level classes; two gases on `backend = cpu`). The time step also keeps the
+`scheme = muscl`, multi-level classes). The time step also keeps the
 fastest corner from crossing more than half a cell per step.
 
 ### Free bodies: `mass.N`

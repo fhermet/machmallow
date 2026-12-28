@@ -23,6 +23,7 @@
 #include "core/Grid.hpp"
 #include "geometry/CutCell.hpp"
 #include "solver/CutCellMoving.hpp"
+#include "solver/CutCellSpecies.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -61,6 +62,7 @@ public:
         std::vector<Cons> old;   // own state at parent-substep start (subcycle)
         std::vector<Cons> nw;    // own state at the end of its step, pre-reflux
         MvWin mvWin;             // moving path: state of the slot's pack
+        std::vector<Cons> oldS, nwS; // two gases: as old / nw, the scalars
     };
 
     struct Level { // level l >= 1, stored at lvls_[l-1]
@@ -72,6 +74,7 @@ public:
         bool mvMaps = false; // GPU ghost-exchange maps up to date
         bool mvGhostGpu = false; // state ghosts filled on the GPU
         std::vector<MvStageCell> mvStageCells; // cf. stageGhosts_
+        std::vector<MvStageCell> mvStageCellsS; // the same for the scalars
     };
 
     std::function<void(GridRef&, double)> fillPhysicalGhosts;
@@ -98,6 +101,26 @@ public:
     // of AmrML::bodiesAt (1st order, or 2nd order with cfg.cutCellO2; Euler).
     std::function<std::vector<cutcell::Polygon>(double)> bodiesAt;
 
+    // Two gases (cfg.species; moving path only, Euler): GPU mirror of the
+    // two-gas moving path of AmrML (solver/CutCellSpecies.hpp). The scalars
+    // of a cell are packed in a Cons, {phi = rho Y, Gamma, 0, 0}, in a
+    // buffer of their own next to the state. `injectY`: mass fraction of
+    // gas 2 in what the injecting pieces blow.
+    Real injectY = 0;
+    bool species() const { return cfg_.species; }
+    const GasPair& gas() const { return gas_; }
+    Real injectGm() const { return gas_.Gamma(injectY); }
+    const Cons* baseScalars() const { return coarse_.mvS(-1); }
+    const Cons* patchScalars(int l, const Patch& p) const {
+        return lvls_[l - 1].pool->mvS(p.slot);
+    }
+    // Gamma of every cell of a grid, for bodyLoads: Gm[gmStride() * cell]
+    const Real* gmBase() const { return &baseScalars()->mx; }
+    const Real* gmPatch(int l, const Patch& p) const {
+        return &patchScalars(l, p)->mx;
+    }
+    static int gmStride() { return 4; }
+
     AmrGpuMLCut(MetalContext& ctx, int nx, int ny, Real x0, Real y0, Real lx,
                 Real ly, AmrConfig cfg)
         : ctx_(ctx), cfg_(cfg), x0_(x0), y0_(y0), nx_(nx), ny_(ny),
@@ -107,6 +130,14 @@ public:
         assert(cfg.maxLevels >= 1);
         ptx_ = nf_ + 2 * NG;
         ctxs_ = nx_ + 2 * NG;
+        gas_ = GasPair{cfg_.gamma1, cfg_.gamma2};
+        const moving::ScalarBounds sb(gas_);
+        if (cfg_.species) {
+            coarse_.enableSpecies();
+            coarse_.setGas(sb.Glo, sb.Ghi, cfg_.cutCellO2);
+            std::fill(coarse_.mvS(-1), coarse_.mvS(-1) + coarseN_(),
+                      Cons{0, gas_.Gamma(0), 0, 0});
+        }
         lvls_.resize(cfg.maxLevels - 1);
         for (int l = 1; l < cfg.maxLevels; ++l) {
             Level& L = lvls_[l - 1];
@@ -117,6 +148,10 @@ public:
             L.pool = std::make_unique<CutCell2DGpu>(ctx, nf_, nf_, dxAt_(l),
                                                     dyAt_(l));
             L.pool->enablePool(cap);
+            if (cfg_.species) {
+                L.pool->enableSpeciesPool();
+                L.pool->setGas(sb.Glo, sb.Ghi, cfg_.cutCellO2);
+            }
             for (int s = cap - 1; s >= 0; --s) L.freeSlots.push_back(s);
         }
     }
@@ -157,20 +192,34 @@ public:
 
     template <class IC>
     void init(IC ic) {
+        init(ic, [](Real, Real) { return Real(0); });
+    }
+    // Two-gas init: icY gives the mass fraction Y of gas 2.
+    template <class IC, class ICY>
+    void init(IC ic, ICY icY) {
+        const bool sp = cfg_.species;
         GridRef b = coarseRef();
-        for (int j = NG; j < NG + ny_; ++j)
-            for (int i = NG; i < NG + nx_; ++i)
-                b.at(i, j) = ic(b.xc(i), b.yc(j));
+        const auto set = [&](GridRef& g, Cons* S) {
+            for (int j = NG; j < NG + g.ny; ++j)
+                for (int i = NG; i < NG + g.nx; ++i) {
+                    g.at(i, j) = ic(g.xc(i), g.yc(j));
+                    if (sp) {
+                        const Real Y = icY(g.xc(i), g.yc(j));
+                        S[g.idx(i, j)] =
+                            Cons{g.at(i, j).rho * Y, gas_.Gamma(Y), 0, 0};
+                    }
+                }
+        };
+        set(b, sp ? coarse_.mvS(-1) : nullptr);
         buildBaseGeo_();
         fillPhysicalGhosts(b, 0);
+        if (sp) baseScalarGhosts_(coarse_.mvS(-1));
         for (int pass = 1; pass < cfg_.maxLevels; ++pass) {
             regrid();
             for (Level& L : lvls_)
                 for (Patch& p : L.patches) {
                     GridRef g = patchRefFor_(L, p);
-                    for (int j = NG; j < NG + nf_; ++j)
-                        for (int i = NG; i < NG + nf_; ++i)
-                            g.at(i, j) = ic(g.xc(i), g.yc(j));
+                    set(g, sp ? L.pool->mvS(p.slot) : nullptr);
                 }
             for (int l = cfg_.maxLevels - 1; l >= 1; --l) restrictLevel_(l);
         }
@@ -179,12 +228,16 @@ public:
     Real maxStableDtAll(Real cfl) const {
         // convective limit + explicit diffusion limit (as maxStableDt)
         const Real mu = cfg_.mu;
-        const auto waveDt = [&](const GridRef& g) {
+        const auto waveDt = [&](const GridRef& g, const Cons* S) {
             Real sx = 0, sy = 0, nuMax = 0;
             for (int j = NG; j < NG + g.ny; ++j)
                 for (int i = NG; i < NG + g.nx; ++i) {
-                    const Prim w = toPrim(g.at(i, j));
-                    const Real c = soundSpeed(w);
+                    // (two gases: the Gamma of the cell, as maxStableDtY)
+                    const Real G = S ? S[g.idx(i, j)].mx : Real(0);
+                    const Prim w =
+                        S ? toPrimG(g.at(i, j), G) : toPrim(g.at(i, j));
+                    const Real c = S ? soundSpeedG(w, 1 + 1 / G)
+                                     : soundSpeed(w);
                     sx = std::max(sx, std::fabs(w.u) + c);
                     sy = std::max(sy, std::fabs(w.v) + c);
                     if (mu > 0) nuMax = std::max(nuMax, mu / w.rho);
@@ -199,10 +252,12 @@ public:
             }
             return dt;
         };
-        Real dt = waveDt(coarseRef());
+        const bool sp = cfg_.species;
+        Real dt = waveDt(coarseRef(), sp ? baseScalars() : nullptr);
         for (std::size_t k = 0; k < lvls_.size(); ++k)
             for (const Patch& p : lvls_[k].patches) {
-                Real dtl = waveDt(patchRef(int(k) + 1, p));
+                Real dtl = waveDt(patchRef(int(k) + 1, p),
+                                  sp ? patchScalars(int(k) + 1, p) : nullptr);
                 if (cfg_.subcycle) dtl *= Real(1 << (k + 1));
                 dt = std::min(dt, dtl);
             }
@@ -212,11 +267,49 @@ public:
     const cutcell::Geometry& baseGeo() const { return baseGeo_; }
 
     void step(Real dt, double t) {
+        if (cfg_.species && !movingOn_())
+            throw std::runtime_error(
+                "two gases with cut cells: give the bodies through bodiesAt "
+                "(the static cut path is single gas)");
         if (movingOn_() && baseGeo_.cell.empty()) tGeo_ = t;
         if (baseGeo_.cell.empty()) buildBaseGeo_();
         GridRef b = coarseRef();
         fillPhysicalGhosts(b, t);
+        if (cfg_.species) baseScalarGhosts_(coarse_.mvS(-1));
         advanceTree_(0, dt, t, 0, 1);
+    }
+
+    // Mass of gas 2 in the fluid (leaf cells, kappa-weighted).
+    double totalSpeciesMass() const {
+        if (!cfg_.species) return 0;
+        double m = 0;
+        const GridRef b = coarseRef();
+        const double Vb = double(b.dx) * b.dy;
+        const Cons* S = baseScalars();
+        for (int j = 0; j < ny_; ++j)
+            for (int i = 0; i < nx_; ++i) {
+                if (cfg_.maxLevels >= 2 &&
+                    covered(1, i / cfg_.blockC, j / cfg_.blockC))
+                    continue;
+                m += double(S[cidx_(NG + i, NG + j)].rho) * Vb *
+                     double(baseGeo_.at(NG + i, NG + j).vol);
+            }
+        for (int l = 1; l < cfg_.maxLevels; ++l) {
+            const double Vl = Vb / double(1 << (2 * l));
+            for (const Patch& p : lvls_[l - 1].patches) {
+                const Cons* Sp = patchScalars(l, p);
+                for (int j = 0; j < nf_; ++j)
+                    for (int i = 0; i < nf_; ++i) {
+                        const int gi = 2 * p.ci0 + i, gj = 2 * p.cj0 + j;
+                        if (l < cfg_.maxLevels - 1 &&
+                            covered(l + 1, gi / cfg_.blockC, gj / cfg_.blockC))
+                            continue;
+                        m += double(Sp[pidx_(NG + i, NG + j)].rho) * Vl *
+                             double(p.geo.at(NG + i, NG + j).vol);
+                    }
+            }
+        }
+        return m;
     }
 
     double totalMass() const {
@@ -257,6 +350,7 @@ public:
         const GridRef b = coarseRef();
         s.base.assign(b.q, b.q + std::size_t(b.totx()) * b.toty());
         s.stepCounts = stepCounts_;
+        if (cfg_.species) s.baseS = pairS_(baseScalars(), coarseN_());
         if (movingOn_()) {
             s.baseGeo = baseGeo_.cell;
             s.tGeo = tGeo_;
@@ -270,7 +364,8 @@ public:
                     {p.bi, p.bj,
                      std::vector<Cons>(g.q,
                                        g.q + std::size_t(g.totx()) * g.toty()),
-                     {},
+                     cfg_.species ? pairS_(patchScalars(int(k) + 1, p), poolN_())
+                                  : std::vector<Real>{},
                      movingOn_() ? p.geo.cell : std::vector<CellMoments>{}});
             }
         return s;
@@ -285,6 +380,7 @@ public:
             throw std::runtime_error(
                 "checkpoint: grid or levels differ from the current case");
         std::copy(s.base.begin(), s.base.end(), b.q);
+        if (cfg_.species) splitS_(s.baseS, coarse_.mvS(-1), coarseN_());
         stepCounts_ = s.stepCounts;
         tGeo_ = s.tGeo;
         horizon_ = s.horizon;
@@ -316,6 +412,8 @@ public:
                 Patch p = makePatch_(l, sp.bi, sp.bj);
                 const GridRef g = patchRef(l, p);
                 std::copy(sp.q.begin(), sp.q.end(), g.q);
+                if (cfg_.species)
+                    splitS_(sp.s, L.pool->mvS(p.slot), poolN_());
                 if (movingOn_()) {
                     setGeo_(p.geo, sp.geo);
                     L.pool->setPoolGeometry(p.slot, p.geo,
@@ -332,6 +430,67 @@ public:
     }
 
 private:
+    // (phi, Gamma) of every cell, interleaved (TreeState, as AmrML)
+    static std::vector<Real> pairS_(const Cons* S, std::size_t n) {
+        std::vector<Real> s(2 * n);
+        for (std::size_t k = 0; k < n; ++k) {
+            s[2 * k] = S[k].rho;
+            s[2 * k + 1] = S[k].mx;
+        }
+        return s;
+    }
+    static void splitS_(const std::vector<Real>& s, Cons* S, std::size_t n) {
+        if (s.size() != 2 * n)
+            throw std::runtime_error(
+                "checkpoint: no two-gas fields (saved without [species]?)");
+        for (std::size_t k = 0; k < n; ++k)
+            S[k] = Cons{s[2 * k], s[2 * k + 1], 0, 0};
+    }
+    // Transmissive physical ghosts of a field on the given sides of a grid
+    // of nx x ny cells (AmrML::scalarPhysicalSides_). T: the packed scalars,
+    // or cell indices (to derive the copies the GPU has to make).
+    template <class T>
+    static void scalarSides_(T* f, int nx, int ny, unsigned sides) {
+        const int tx = nx + 2 * NG, ty = ny + 2 * NG;
+        const auto at = [&](int i, int j) -> T& {
+            return f[std::size_t(j) * tx + i];
+        };
+        for (int j = 0; j < ty; ++j)
+            for (int k = 0; k < NG; ++k) {
+                if (sides & SideLeft) at(k, j) = at(NG, j);
+                if (sides & SideRight) at(NG + nx + k, j) = at(NG + nx - 1, j);
+            }
+        for (int i = 0; i < tx; ++i)
+            for (int k = 0; k < NG; ++k) {
+                if (sides & SideBottom) at(i, k) = at(i, NG);
+                if (sides & SideTop) at(i, NG + ny + k) = at(i, NG + ny - 1);
+            }
+    }
+    // Base-grid ghosts of the scalars: periodic image, transmissive on the
+    // physical sides (AmrML::baseScalarGhosts_).
+    template <class T>
+    void baseScalarGhosts_(T* f) const {
+        const int tx = ctxs_, ty = ny_ + 2 * NG;
+        const auto at = [&](int i, int j) -> T& {
+            return f[std::size_t(j) * tx + i];
+        };
+        if (cfg_.periodicX)
+            for (int j = 0; j < ty; ++j)
+                for (int k = 0; k < NG; ++k) {
+                    at(k, j) = at(nx_ + k, j);
+                    at(NG + nx_ + k, j) = at(NG + k, j);
+                }
+        if (cfg_.periodicY)
+            for (int i = 0; i < tx; ++i)
+                for (int k = 0; k < NG; ++k) {
+                    at(i, k) = at(i, ny_ + k);
+                    at(i, NG + ny_ + k) = at(i, NG + k);
+                }
+        const unsigned sides =
+            (cfg_.periodicX ? 0u : (SideLeft | SideRight)) |
+            (cfg_.periodicY ? 0u : (SideBottom | SideTop));
+        if (sides) scalarSides_(f, nx_, ny_, sides);
+    }
     static void setGeo_(cutcell::Geometry& geo,
                         const std::vector<CellMoments>& cell) {
         if (cell.size() != geo.cell.size())
@@ -500,6 +659,7 @@ private:
     void advanceMovingLevel_(int l, Real dt, double t, Real thBase,
                              Real thSpan) {
         const bool o2 = cfg_.cutCellO2;
+        const bool sp = cfg_.species; // two gases: cf. CutCellSpecies.hpp
         struct Unit {
             GridRef g;
             int slot; // -1: base
@@ -643,6 +803,7 @@ private:
             if (l == 0) {
                 GridRef b = coarseRef();
                 fillPhysicalGhosts(b, tt);
+                if (sp) baseScalarGhosts_(coarse_.mvS(-1));
             } else {
                 fillLevelGhosts_(l, tt, th);
             }
@@ -696,6 +857,22 @@ private:
                         Prim{gx[id].rho, gx[id].mx, gx[id].my, gx[id].E},
                         Prim{gy[id].rho, gy[id].mx, gy[id].my, gy[id].E}};
                 };
+                if (sp) {
+                    Cons* S = dev->mvS(u.slot);
+                    any = moving::extendGWith(
+                              u.g, u.M, stage ? u.M.g1 : u.M.g0, o2, gradAt,
+                              [&](int i, int j) {
+                                  return interior(u.g, i, j);
+                              },
+                              [&](std::size_t id) -> Real& {
+                                  return S[id].rho;
+                              },
+                              [&](std::size_t id) -> Real& {
+                                  return S[id].mx;
+                              }) ||
+                          any;
+                    continue;
+                }
                 any = moving::extendWith(
                           u.g, u.M, stage ? u.M.g1 : u.M.g0, o2, gradAt,
                           [&](int i, int j) { return interior(u.g, i, j); }) ||
@@ -716,14 +893,21 @@ private:
                 dev->mvFlush(); // (also: the update before read `extra`)
                 const std::size_t n =
                     std::size_t(us[0].g.totx()) * us[0].g.toty();
-                for (Unit& u : us)
+                for (Unit& u : us) {
                     std::memset(dev->mvExtra(u.slot), 0, n * sizeof(Cons));
+                    if (sp)
+                        std::memset(dev->mvExtraS(u.slot), 0,
+                                    n * sizeof(Cons));
+                }
                 for (Unit& u : us) {
                     if (u.skip) continue;
                     const GridRef& g = u.g;
                     const Real V = g.dx * g.dy;
                     const Cons* dUa = dev->mvDU(u.slot);
                     const Cons* dUb = dev->mvDUb(u.slot);
+                    const Cons* dSa = sp ? dev->mvDS(u.slot) : nullptr;
+                    const Cons* dSb = sp ? dev->mvDSb(u.slot) : nullptr;
+                    const Cons* S = sp ? dev->mvS(u.slot) : nullptr;
                     const auto own = [&](int i, int j) {
                         return u.own[g.idx(i, j)] != 0;
                     };
@@ -741,6 +925,17 @@ private:
                                 M1 = M1 + Real(k0 * double(V)) * g.at(i, j);
                             moving::handOver(g, u.M, i, j, M1, own,
                                              dev->mvExtra(u.slot));
+                            if (!sp) continue;
+                            // the scalars it still holds, as its energy
+                            // (moving::conservativeS)
+                            Cons S1 =
+                                dt * (second ? Real(0.5) * (dSa[id] + dSb[id])
+                                             : dSa[id]);
+                            if (k0 > 1e-9)
+                                S1 = S1 + Real(k0 * double(V)) *
+                                              Cons{S[id].rho, S[id].mx, 0, 0};
+                            moving::handOver(g, u.M, i, j, S1, own,
+                                             dev->mvExtraS(u.slot));
                         }
                 }
                 for (Unit& u : us) { // extra in ghosts -> owning sibling
@@ -755,16 +950,27 @@ private:
                             if (!q) continue;
                             Cons& d = dev->mvExtra(q->slot)[pidx_(si, sj)];
                             d = d + ex[pidx_(i, j)];
+                            if (sp) {
+                                Cons& ds =
+                                    dev->mvExtraS(q->slot)[pidx_(si, sj)];
+                                ds = ds + dev->mvExtraS(u.slot)[pidx_(i, j)];
+                            }
                         }
                 }
-                if (l == 0 && cfg_.periodicX) baseFoldX_(dev->mvExtra(-1));
+                if (l == 0 && cfg_.periodicX) {
+                    baseFoldX_(dev->mvExtra(-1));
+                    if (sp) baseFoldX_(dev->mvExtraS(-1));
+                }
             }
             dev->mvUpdatePhase(dt, act);
         };
         if (!needHand) { // `extra` stays zero for the whole step
             const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
-            for (Unit& u : us)
+            for (Unit& u : us) {
                 std::memset(dev->mvExtra(u.slot), 0, n * sizeof(Cons));
+                if (sp)
+                    std::memset(dev->mvExtraS(u.slot), 0, n * sizeof(Cons));
+            }
         }
 
         // Injection: the rate of the few injecting cells is corrected by the
@@ -779,6 +985,29 @@ private:
                 const GridRef& g = u.g;
                 const Cons* gx = dev->mvGdx(u.slot);
                 const Cons* gy = dev->mvGdy(u.slot);
+                if (sp) { // + the composition of what is blown
+                    const Cons* S = dev->mvS(u.slot);
+                    moving::injectGWith(
+                        u.M, stage ? u.M.g1 : u.M.g0, g.dx, g.dy, o2,
+                        [&](int i, int j) { return g.at(i, j); },
+                        [&](int i, int j) {
+                            const std::size_t id = g.idx(i, j);
+                            return PrimGrad{
+                                Prim{gx[id].rho, gx[id].mx, gx[id].my,
+                                     gx[id].E},
+                                Prim{gy[id].rho, gy[id].mx, gy[id].my,
+                                     gy[id].E}};
+                        },
+                        [&](int i) { return g.xc(i); },
+                        [&](int j) { return g.yc(j); },
+                        [&](std::size_t id) { return S[id].rho; },
+                        [&](std::size_t id) { return S[id].mx; }, gas_, u.inj,
+                        injectState, injectY,
+                        second ? const_cast<Cons*>(dev->mvDUb(u.slot))
+                               : dev->mvDU(u.slot),
+                        second ? dev->mvDSb(u.slot) : dev->mvDS(u.slot));
+                    continue;
+                }
                 moving::injectWith(
                     u.M, stage ? u.M.g1 : u.M.g0, g.dx, g.dy, o2,
                     [&](int i, int j) { return g.at(i, j); },
@@ -818,6 +1047,10 @@ private:
             for (const Unit& u : us) {
                 avgInPlace_(dev->mvFx(u.slot), dev->mvF1x(u.slot), n);
                 avgInPlace_(dev->mvFy(u.slot), dev->mvF1y(u.slot), n);
+                if (sp) { // species fluxes of the registers
+                    avgInPlace_(dev->mvFSx(u.slot), dev->mvF1Sx(u.slot), n);
+                    avgInPlace_(dev->mvFSy(u.slot), dev->mvF1Sy(u.slot), n);
+                }
             }
         } else {
             dev->mvRatePhase(0, false, act);
@@ -854,9 +1087,26 @@ private:
         std::vector<std::uint32_t> gm, dm, sm, pm, im;
         std::vector<std::uint8_t> kind;
         std::vector<std::uint32_t> src, sgn;
+        // two gases: the same three lists for the scalars. Their physical
+        // ghosts are copies whatever the case (transmissive, periodic image):
+        // the fill is run on cell indices to get the source of each.
+        const bool sp = cfg_.species;
+        std::vector<std::uint32_t> smS, pmS, imS, cellOf;
         if (l == 0) {
             const std::size_t n = coarseN_();
             baseMvStageCells_.clear();
+            if (sp) {
+                cellOf.resize(n);
+                for (std::size_t c = 0; c < n; ++c)
+                    cellOf[c] = std::uint32_t(c);
+                baseScalarGhosts_(cellOf.data());
+                for (std::size_t c = 0; c < n; ++c)
+                    if (cellOf[c] != c) {
+                        pmS.push_back(std::uint32_t(c));
+                        pmS.push_back(cellOf[c]);
+                        pmS.push_back(0);
+                    }
+            }
             baseMvGhostGpu_ =
                 ghostsCopyOrData &&
                 probeGhosts_(
@@ -879,6 +1129,12 @@ private:
             coarse_.mvSetMap(2, sm);
             coarse_.mvSetMap(3, pm);
             coarse_.mvSetMap(4, im);
+            if (sp) {
+                if (!baseMvGhostGpu_) pmS.clear();
+                coarse_.mvSetMap(5, smS);
+                coarse_.mvSetMap(6, pmS);
+                coarse_.mvSetMap(7, imS);
+            }
             if (cfg_.mu > 0) {
                 for (int j = 0; j < ny_ + 2 * NG; ++j)
                     for (int i = 0; i < ctxs_; ++i) {
@@ -910,11 +1166,20 @@ private:
         Level& L = lvls_[l - 1];
         const std::size_t n = poolN_();
         L.mvStageCells.clear();
+        L.mvStageCellsS.clear();
         L.mvGhostGpu = ghostsCopyOrData;
         for (std::size_t pi = 0; pi < L.patches.size(); ++pi) {
             const Patch& p = L.patches[pi];
             const unsigned sides =
                 fillPatchPhysical ? domainSides_(l, p) : 0u;
+            Cons* dcS = sp ? L.pool->mvDcS(p.slot) : nullptr;
+            if (sp) {
+                cellOf.resize(n);
+                for (std::size_t c = 0; c < n; ++c)
+                    cellOf[c] = std::uint32_t(c);
+                if (const unsigned sd = domainSides_(l, p))
+                    scalarSides_(cellOf.data(), nf_, nf_, sd);
+            }
             if (sides && L.mvGhostGpu)
                 L.mvGhostGpu = probeGhosts_(
                     patchRef(l, p),
@@ -933,6 +1198,22 @@ private:
                         Cons{0, 0, 0, 0};
                     int si, sj;
                     const Patch* q = siblingCell_(l, p, i, j, si, sj);
+                    if (sp) {
+                        dcS[pidx_(i, j)] = Cons{0, 0, 0, 0};
+                        const std::uint32_t from = cellOf[pidx_(i, j)];
+                        if (from != pidx_(i, j)) { // physical side: copy
+                            pmS.push_back(dst);
+                            pmS.push_back(base + from);
+                            pmS.push_back(0);
+                        } else if (q) {
+                            smS.push_back(dst);
+                            smS.push_back(
+                                std::uint32_t(q->slot * n + pidx_(si, sj)));
+                        } else { // prolonged from the parent level
+                            imS.push_back(dst);
+                            L.mvStageCellsS.push_back({int(pi), i, j, false});
+                        }
+                    }
                     const std::uint8_t kd =
                         sides && L.mvGhostGpu ? kind[pidx_(i, j)] : 0;
                     if (kd == 1) { // physical condition: copy with signs
@@ -966,6 +1247,12 @@ private:
         L.pool->mvSetMap(2, sm);
         L.pool->mvSetMap(3, pm);
         L.pool->mvSetMap(4, im);
+        if (sp) {
+            if (!L.mvGhostGpu) { smS.clear(); pmS.clear(); imS.clear(); }
+            L.pool->mvSetMap(5, smS);
+            L.pool->mvSetMap(6, pmS);
+            L.pool->mvSetMap(7, imS);
+        }
     }
 
     // What does a ghost-filling callback do to each cell of grid `g`? Run on
@@ -1061,6 +1348,20 @@ private:
             const int cgj = (gfj >= 0) ? gfj / 2 : (gfj - 1) / 2;
             out[k] = prolong_(l, home, cg, cgj, gfi - 2 * cg, gfj - 2 * cgj,
                               theta);
+        }
+        if (!cfg_.species) return;
+        Cons* outS = L.pool->mvStageS();
+        for (std::size_t k = 0; k < L.mvStageCellsS.size(); ++k) {
+            const MvStageCell& c = L.mvStageCellsS[k];
+            const Patch& p = L.patches[std::size_t(c.patch)];
+            const Patch* home =
+                l >= 2 ? ownerAt_(l - 1, p.ci0, p.cj0) : nullptr;
+            const int gfi = 2 * p.ci0 + (c.i - NG);
+            const int gfj = 2 * p.cj0 + (c.j - NG);
+            const int cg = (gfi >= 0) ? gfi / 2 : (gfi - 1) / 2;
+            const int cgj = (gfj >= 0) ? gfj / 2 : (gfj - 1) / 2;
+            outS[k] = prolong_(l, home, cg, cgj, gfi - 2 * cg, gfj - 2 * cgj,
+                               theta, true);
         }
     }
 
@@ -1305,14 +1606,22 @@ private:
         return (1 - theta) * oldArr[idx] + theta * cur;
     }
 
-    Cons parentVal_(int l, const Patch* home, int cg, int cgj,
-                    Real theta) const {
+    // `sc`: the packed scalars of the two gases instead of the state (the
+    // same limited slopes, component by component: AmrML::scalarProlong_).
+    Cons parentVal_(int l, const Patch* home, int cg, int cgj, Real theta,
+                    bool sc = false) const {
         const int nxp = nxAt_(l - 1), nyp = nyAt_(l - 1);
         if (cfg_.periodicX) cg = (cg % nxp + nxp) % nxp;
         if (cfg_.periodicY) cgj = (cgj % nyp + nyp) % nyp;
+        const auto ptr = [](const std::vector<Cons>& v) {
+            return v.empty() ? nullptr : v.data();
+        };
         if (l == 1) {
             const GridRef b = coarseRef();
             const std::size_t id = b.idx(NG + cg, NG + cgj);
+            if (sc)
+                return blend_(baseScalars()[id], ptr(baseOldS_), ptr(baseNewS_), id,
+                              theta);
             return blend_(b.at(NG + cg, NG + cgj),
                           baseOld_.empty() ? nullptr : baseOld_.data(),
                           baseNew_.empty() ? nullptr : baseNew_.data(), id,
@@ -1325,20 +1634,23 @@ private:
         const GridRef g = patchRef(l - 1, *Q);
         const std::size_t id = g.idx(NG + cg - 2 * Q->ci0,
                                      NG + cgj - 2 * Q->cj0);
+        if (sc)
+            return blend_(patchScalars(l - 1, *Q)[id], ptr(Q->oldS), ptr(Q->nwS),
+                          id, theta);
         return blend_(g.at(NG + cg - 2 * Q->ci0, NG + cgj - 2 * Q->cj0),
                       Q->old.empty() ? nullptr : Q->old.data(),
                       Q->nw.empty() ? nullptr : Q->nw.data(), id, theta);
     }
 
     Cons prolong_(int l, const Patch* home, int cg, int cgj, int ox, int oy,
-                  Real theta) const {
-        const Cons q0 = parentVal_(l, home, cg, cgj, theta);
-        const Cons dqx = limitedSlope(parentVal_(l, home, cg - 1, cgj, theta),
-                                      q0,
-                                      parentVal_(l, home, cg + 1, cgj, theta));
-        const Cons dqy = limitedSlope(parentVal_(l, home, cg, cgj - 1, theta),
-                                      q0,
-                                      parentVal_(l, home, cg, cgj + 1, theta));
+                  Real theta, bool sc = false) const {
+        const Cons q0 = parentVal_(l, home, cg, cgj, theta, sc);
+        const Cons dqx =
+            limitedSlope(parentVal_(l, home, cg - 1, cgj, theta, sc), q0,
+                         parentVal_(l, home, cg + 1, cgj, theta, sc));
+        const Cons dqy =
+            limitedSlope(parentVal_(l, home, cg, cgj - 1, theta, sc), q0,
+                         parentVal_(l, home, cg, cgj + 1, theta, sc));
         const Real sx = ox ? Real(0.25) : Real(-0.25);
         const Real sy = oy ? Real(0.25) : Real(-0.25);
         return q0 + sx * dqx + sy * dqy;
@@ -1351,6 +1663,7 @@ private:
             const Patch* home =
                 l >= 2 ? ownerAt_(l - 1, p.ci0, p.cj0) : nullptr;
             GridRef g = patchRef(l, p);
+            Cons* S = cfg_.species ? lv.pool->mvS(p.slot) : nullptr;
             const auto fillCell = [&](int i, int j) {
                 int gfi = 2 * p.ci0 + (i - NG);
                 int gfj = 2 * p.cj0 + (j - NG);
@@ -1361,12 +1674,18 @@ private:
                         const GridRef sg = patchRef(l, *s);
                         g.at(i, j) = sg.at(NG + gfi - 2 * s->ci0,
                                            NG + gfj - 2 * s->cj0);
+                        if (S)
+                            S[pidx_(i, j)] = lv.pool->mvS(s->slot)[pidx_(
+                                NG + gfi - 2 * s->ci0, NG + gfj - 2 * s->cj0)];
                         return;
                     }
                 const int cg = (gfi >= 0) ? gfi / 2 : (gfi - 1) / 2;
                 const int cgj = (gfj >= 0) ? gfj / 2 : (gfj - 1) / 2;
                 g.at(i, j) = prolong_(l, home, cg, cgj, gfi - 2 * cg,
                                       gfj - 2 * cgj, theta);
+                if (S)
+                    S[pidx_(i, j)] = prolong_(l, home, cg, cgj, gfi - 2 * cg,
+                                              gfj - 2 * cgj, theta, true);
             };
             for (int j = 0; j < NG; ++j)
                 for (int i = 0; i < g.totx(); ++i) fillCell(i, j);
@@ -1379,6 +1698,9 @@ private:
             if (fillPatchPhysical)
                 if (const unsigned sides = domainSides_(l, p))
                     fillPatchPhysical(g, t, sides);
+            if (S)
+                if (const unsigned sides = domainSides_(l, p))
+                    scalarSides_(S, nf_, nf_, sides);
         }
     }
 
@@ -1387,12 +1709,16 @@ private:
         if (l == 0) {
             const GridRef b = coarseRef();
             baseOld_.assign(b.q, b.q + std::size_t(b.totx()) * b.toty());
+            if (cfg_.species)
+                baseOldS_.assign(baseScalars(), baseScalars() + coarseN_());
             return;
         }
         Level& L = lvls_[l - 1];
         for (Patch& p : L.patches) {
             const Cons* q = L.pool->poolData(p.slot);
             p.old.assign(q, q + std::size_t(ptx_) * ptx_);
+            if (cfg_.species)
+                p.oldS.assign(patchScalars(l, p), patchScalars(l, p) + poolN_());
         }
     }
 
@@ -1400,12 +1726,16 @@ private:
         if (l == 0) {
             const GridRef b = coarseRef();
             baseNew_.assign(b.q, b.q + std::size_t(b.totx()) * b.toty());
+            if (cfg_.species)
+                baseNewS_.assign(baseScalars(), baseScalars() + coarseN_());
             return;
         }
         Level& L = lvls_[l - 1];
         for (Patch& p : L.patches) {
             const Cons* q = L.pool->poolData(p.slot);
             p.nw.assign(q, q + std::size_t(ptx_) * ptx_);
+            if (cfg_.species)
+                p.nwS.assign(patchScalars(l, p), patchScalars(l, p) + poolN_());
         }
     }
 
@@ -1454,17 +1784,56 @@ private:
         const Cons *Fx, *Fy;
         int li, lj;
         const cutcell::Geometry* geo;
+        // two gases (null otherwise): scalars, face scalars (.rho = species
+        // flux of the registers)
+        Cons* S = nullptr;
+        const Cons *FSx = nullptr, *FSy = nullptr;
     };
     ParentCell parentCell_(int lp, int cg, int cgj) {
+        const bool sp = cfg_.species;
         if (lp == 0)
             return ParentCell{coarseRef(), coarse_.fxData(), coarse_.fyData(),
-                              NG + cg, NG + cgj, &baseGeo_};
+                              NG + cg, NG + cgj, &baseGeo_,
+                              sp ? coarse_.mvS(-1) : nullptr,
+                              sp ? coarse_.mvFSx(-1) : nullptr,
+                              sp ? coarse_.mvFSy(-1) : nullptr};
         Patch* Q = ownerAt_(lp, cg, cgj);
         assert(Q != nullptr);
         Level& L = lvls_[lp - 1];
         return ParentCell{patchRef(lp, *Q), L.pool->poolFx(Q->slot),
                           L.pool->poolFy(Q->slot), NG + cg - 2 * Q->ci0,
-                          NG + cgj - 2 * Q->cj0, &Q->geo};
+                          NG + cgj - 2 * Q->cj0, &Q->geo,
+                          sp ? L.pool->mvS(Q->slot) : nullptr,
+                          sp ? L.pool->mvFSx(Q->slot) : nullptr,
+                          sp ? L.pool->mvFSy(Q->slot) : nullptr};
+    }
+    // The same for the species mass phi (two gases): redistributed as the
+    // mass is (AmrML::cutRefluxCorrPhi_).
+    void cutRefluxCorrS_(ParentCell& pc, const cutcell::Geometry& geo,
+                         Real dflux, Real dt) {
+        const GridRef& g = pc.g;
+        const int i = pc.li, j = pc.lj;
+        const double V = double(g.dx) * double(g.dy);
+        const double kc = double(geo.at(i, j).vol);
+        if (kc <= 1e-9) return;
+        const Real Dc = Real(1.0 / (kc * V)) * dflux;
+        if (kc >= 1.0 - 1e-9) {
+            pc.S[g.idx(i, j)].rho += dt * Dc;
+            return;
+        }
+        double S = 0;
+        for (int dj = -1; dj <= 1; ++dj)
+            for (int di = -1; di <= 1; ++di) {
+                const double kk = double(geo.at(i + di, j + dj).vol);
+                if (kk > 1e-9) S += kk;
+            }
+        const Real Dnc = Real(kc / S) * Dc;
+        const Real dD = Real(kc * (1 - kc) / S) * (Dc - Dnc);
+        pc.S[g.idx(i, j)].rho += dt * (Real(kc) * Dc + Real(1 - kc) * Dnc);
+        for (int dj = -1; dj <= 1; ++dj)
+            for (int di = -1; di <= 1; ++di)
+                if (double(geo.at(i + di, j + dj).vol) > 1e-9)
+                    pc.S[g.idx(i + di, j + dj)].rho += dt * dD;
     }
 
     // Cut-aware reflux correction: pass the extensive increment through the
@@ -1563,6 +1932,17 @@ private:
                     else
                         d = Real(-1) * pc.Fy[parentIdx_(pc, pc.li, pc.lj - 1)];
                     cutRefluxCorr_(pc, geo, d, dtParent);
+                    if (pc.S) {
+                        const Real dp =
+                            dir == 0 ? pc.FSx[parentIdx_(pc, pc.li, pc.lj)].rho
+                            : dir == 1
+                                ? -pc.FSx[parentIdx_(pc, pc.li - 1, pc.lj)].rho
+                            : dir == 2
+                                ? pc.FSy[parentIdx_(pc, pc.li, pc.lj)].rho
+                                : -pc.FSy[parentIdx_(pc, pc.li, pc.lj - 1)]
+                                       .rho;
+                        cutRefluxCorrS_(pc, geo, dp, dtParent);
+                    }
                 }
             }
     }
@@ -1599,6 +1979,14 @@ private:
                     cutRefluxCorr_(pc, geo,
                                    (dir == 0 || dir == 2) ? Real(-1) * sf : sf,
                                    dtChild);
+                    if (pc.S) {
+                        const Cons* FS = dir < 2 ? L.pool->mvFSx(p.slot)
+                                                 : L.pool->mvFSy(p.slot);
+                        const Real fp = FS[a].rho + FS[b].rho;
+                        cutRefluxCorrS_(pc, geo,
+                                        (dir == 0 || dir == 2) ? -fp : fp,
+                                        dtChild);
+                    }
                 }
             }
     }
@@ -1612,6 +2000,7 @@ private:
         Level& L = lvls_[l - 1];
         for (const Patch& p : L.patches) {
             const GridRef g = patchRef(l, p);
+            const Cons* Sf = cfg_.species ? L.pool->mvS(p.slot) : nullptr;
             for (int b = 0; b < bC; ++b)
                 for (int a = 0; a < bC; ++a) {
                     const int fi = NG + 2 * a, fj = NG + 2 * b;
@@ -1619,6 +2008,7 @@ private:
                     const cutcell::Geometry& geo = *pc.geo;
                     if (double(geo.at(pc.li, pc.lj).vol) <= 1e-9) continue;
                     double nr = 0, nmx = 0, nmy = 0, nE = 0, den = 0;
+                    double np = 0, ng = 0; // two gases: phi, Gamma
                     for (int dj = 0; dj < 2; ++dj)
                         for (int di = 0; di < 2; ++di) {
                             const double kk =
@@ -1630,11 +2020,20 @@ private:
                             nmy += kk * double(q.my);
                             nE += kk * double(q.E);
                             den += kk;
+                            if (Sf) {
+                                const Cons& sc = Sf[pidx_(fi + di, fj + dj)];
+                                np += kk * double(sc.rho);
+                                ng += kk * double(sc.mx);
+                            }
                         }
-                    if (den > 1e-12)
+                    if (den > 1e-12) {
                         pc.g.at(pc.li, pc.lj) =
                             Cons{Real(nr / den), Real(nmx / den),
                                  Real(nmy / den), Real(nE / den)};
+                        if (Sf)
+                            pc.S[parentIdx_(pc, pc.li, pc.lj)] =
+                                Cons{Real(np / den), Real(ng / den), 0, 0};
+                    }
                 }
         }
     }
@@ -1812,6 +2211,17 @@ private:
                 g.at(i, j) = prolong_(l, home, gfi / 2, gfj / 2, gfi & 1,
                                       gfj & 1, Real(-1));
             }
+        if (cfg_.species) { // as AmrML: gas 1 in the ghosts to start with
+            Cons* S = L.pool->mvS(slot);
+            std::fill(S, S + poolN_(), Cons{0, gas_.Gamma(0), 0, 0});
+            for (int j = NG; j < NG + nf_; ++j)
+                for (int i = NG; i < NG + nf_; ++i) {
+                    const int gfi = 2 * ci0 + (i - NG);
+                    const int gfj = 2 * cj0 + (j - NG);
+                    S[pidx_(i, j)] = prolong_(l, home, gfi / 2, gfj / 2,
+                                              gfi & 1, gfj & 1, Real(-1), true);
+                }
+        }
         p.geo = buildGeo_(nf_, nf_, x0_ + ci0 * dxAt_(l - 1),
                           y0_ + cj0 * dyAt_(l - 1), nf_ * dxAt_(l),
                           nf_ * dyAt_(l));
@@ -1893,6 +2303,8 @@ private:
     cutcell::Geometry baseGeo_;
     std::vector<cutcell::InjCell> baseInj_;
     std::vector<Cons> baseOld_, baseNew_;
+    GasPair gas_;                            // two gases
+    std::vector<Cons> baseOldS_, baseNewS_;  // as baseOld_ / baseNew_
     std::vector<int> stepCounts_ = std::vector<int>(16, 0);
     bool baseMvMaps_ = false, baseMvGhostGpu_ = false;
     std::vector<MvStageCell> baseMvStageCells_;

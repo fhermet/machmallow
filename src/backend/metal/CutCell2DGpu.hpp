@@ -89,6 +89,15 @@ public:
                  {mv_[k].grad, mv_[k].fluxX, mv_[k].fluxY, mv_[k].du,
                   mv_[k].dc, mv_[k].hybrid, mv_[k].apply})
                 if (p) p->release();
+            for (MTL::Buffer* b :
+                 {sp_[k].S, sp_[k].Sn, sp_[k].dSa, sp_[k].dSb, sp_[k].DcS,
+                  sp_[k].DS, sp_[k].extraS, sp_[k].FSx, sp_[k].FSy,
+                  sp_[k].f1Sx, sp_[k].f1Sy})
+                if (b) b->release();
+            for (MTL::ComputePipelineState* p :
+                 {sp_[k].grad, sp_[k].fluxX, sp_[k].fluxY, sp_[k].du,
+                  sp_[k].apply})
+                if (p) p->release();
         }
         lib_->release();
     }
@@ -454,6 +463,7 @@ public:
         float dx, dy, dt;
         std::int32_t stride, stage, avg;
         float mu = 0, kT = 0;
+        float gLo = 0, gHi = 0, sHalf = 0; // two gases (cf. MVP)
     };
 
     // Pack a MovingGeometry for the kernels, with the arithmetic of
@@ -538,6 +548,39 @@ public:
         enableMoving_(1, std::size_t(tx_) * ty_ * nSlots_);
     }
 
+    // Two gases on the moving path (solver/CutCellSpecies.hpp): the scalars
+    // of a cell in a float4, S = {phi, Gamma, 0, 0}. Once enabled (the pool:
+    // after enablePool), the phases of the moving path below carry them.
+    // [gLo, gHi]: guard on Gamma (moving::ScalarBounds); `o2`: face values
+    // of Y and Gamma with MC slopes.
+    void enableSpecies() { enableSpecies_(0, std::size_t(tx_) * ty_); }
+    void enableSpeciesPool() {
+        enableSpecies_(1, std::size_t(tx_) * ty_ * nSlots_);
+    }
+    void setGas(Real gLo, Real gHi, bool o2) {
+        gLo_ = gLo; gHi_ = gHi; sHalf_ = o2 ? Real(0.5) : Real(0);
+    }
+    bool species(int slot = -1) const { return spBuf_(slot).S != nullptr; }
+    Cons* mvS(int slot = -1) { return at_<Cons>(spBuf_(slot).S, slot); }
+    const Cons* mvS(int slot = -1) const {
+        return at_<Cons>(spBuf_(slot).S, slot);
+    }
+    Cons* mvDS(int slot = -1) { return at_<Cons>(spBuf_(slot).dSa, slot); }
+    Cons* mvDSb(int slot = -1) { return at_<Cons>(spBuf_(slot).dSb, slot); }
+    Cons* mvExtraS(int slot = -1) {
+        return at_<Cons>(spBuf_(slot).extraS, slot);
+    }
+    Cons* mvDcS(int slot = -1) { return at_<Cons>(spBuf_(slot).DcS, slot); }
+    // face scalars: .rho = extensive species flux (for the flux registers)
+    Cons* mvFSx(int slot = -1) { return at_<Cons>(spBuf_(slot).FSx, slot); }
+    Cons* mvFSy(int slot = -1) { return at_<Cons>(spBuf_(slot).FSy, slot); }
+    const Cons* mvF1Sx(int slot = -1) {
+        return at_<Cons>(spBuf_(slot).f1Sx, slot);
+    }
+    const Cons* mvF1Sy(int slot = -1) {
+        return at_<Cons>(spBuf_(slot).f1Sy, slot);
+    }
+
     MVMom* mvMom(int slot = -1) { return at_<MVMom>(mvBuf_(slot).M, slot); }
     Cons* mvDU(int slot = -1) { return at_<Cons>(mvBuf_(slot).dUa, slot); }
     Cons* mvExtra(int slot = -1) { return at_<Cons>(mvBuf_(slot).extra, slot); }
@@ -555,6 +598,9 @@ public:
     void mvSaveRef(int slot = -1) {
         std::memcpy(at_<Cons>(slot < 0 ? qn_ : qnP_, slot), mvState(slot),
                     std::size_t(tx_) * ty_ * sizeof(Cons));
+        if (species(slot))
+            std::memcpy(at_<Cons>(spBuf_(slot).Sn, slot), mvS(slot),
+                        std::size_t(tx_) * ty_ * sizeof(Cons));
     }
     void mvRestoreRef(int slot = -1) {
         std::memcpy(mvState(slot), at_<Cons>(slot < 0 ? qn_ : qnP_, slot),
@@ -566,8 +612,14 @@ public:
         const Mv& m = mvOf_(active);
         const MVParams p = mvParams_(active, 0, stage, 0);
         MTL::CommandBuffer* cmd = mvCmd_();
-        mvEncode_(cmd, m.grad, {q(active), m.M, gx(active), gy(active)}, p,
-                  nx_, ny_, active);
+        const Sp& sp = sp_[active ? 1 : 0];
+        if (sp.S)
+            mvEncode_(cmd, sp.grad,
+                      {q(active), m.M, sp.S, gx(active), gy(active)}, p, nx_,
+                      ny_, active);
+        else
+            mvEncode_(cmd, m.grad, {q(active), m.M, gx(active), gy(active)},
+                      p, nx_, ny_, active);
         mvCopy_(cmd, gx(active), 0);
         mvCopy_(cmd, gy(active), 0);
         mvDone_(cmd);
@@ -598,15 +650,19 @@ public:
     // src, sign bits) of the copy-type physical boundary conditions; which =
     // 4: plain list of the coarse-fine ghost cells, whose values the caller
     // writes in mvStage() before each step. 2-4 are used by mvGhostPhase.
+    // which = 5, 6, 7: the same three as 2, 3, 4 for the scalars of the two
+    // gases (values of 7 in mvStageS()).
     void mvSetMap(int which, const std::vector<std::uint32_t>& pairs) {
         Map& m = map_[which];
-        m.n = pairs.size() / (which == 3 ? 3 : which == 4 ? 1 : 2);
-        if (which == 4 && m.n > 0) {
+        const bool put = which == 4 || which == 7;
+        m.n = pairs.size() / (which == 3 || which == 6 ? 3 : put ? 1 : 2);
+        if (put && m.n > 0) {
+            MTL::Buffer*& st = which == 4 ? stage_ : stageS_;
             const std::size_t vb = m.n * sizeof(Cons);
-            if (!stage_ || stage_->length() < vb) {
-                if (stage_) stage_->release();
-                stage_ = ctx_.device()->newBuffer(
-                    vb, MTL::ResourceStorageModeShared);
+            if (!st || st->length() < vb) {
+                if (st) st->release();
+                st = ctx_.device()->newBuffer(vb,
+                                              MTL::ResourceStorageModeShared);
             }
         }
         if (pairs.empty()) return;
@@ -621,31 +677,38 @@ public:
     Cons* mvStage() {
         return stage_ ? static_cast<Cons*>(stage_->contents()) : nullptr;
     }
+    Cons* mvStageS() {
+        return stageS_ ? static_cast<Cons*>(stageS_->contents()) : nullptr;
+    }
     // State ghosts between two stages, in the order of the CPU fill:
     // sibling copies, coarse-fine values (mvStage), physical conditions.
     void mvGhostPhase(const std::vector<int>* active = nullptr) {
         MTL::CommandBuffer* cmd = mvCmd_();
-        MTL::Buffer* f = q(active);
-        mvCopy_(cmd, f, 2);
-        if (map_[4].n > 0) {
-            MTL::ComputeCommandEncoder* enc = cmd->computeCommandEncoder();
-            enc->setComputePipelineState(mvPutPso_);
-            enc->setBuffer(f, 0, 0);
-            enc->setBuffer(map_[4].buf, 0, 1);
-            enc->setBuffer(stage_, 0, 2);
-            enc->dispatchThreads(MTL::Size(map_[4].n, 1, 1),
-                                 MTL::Size(64, 1, 1));
-            enc->endEncoding();
-        }
-        if (map_[3].n > 0) {
-            MTL::ComputeCommandEncoder* enc = cmd->computeCommandEncoder();
-            enc->setComputePipelineState(mvCopySPso_);
-            enc->setBuffer(f, 0, 0);
-            enc->setBuffer(map_[3].buf, 0, 1);
-            enc->dispatchThreads(MTL::Size(map_[3].n, 1, 1),
-                                 MTL::Size(64, 1, 1));
-            enc->endEncoding();
-        }
+        const auto fill = [&](MTL::Buffer* f, int sib, int phys, int put,
+                              MTL::Buffer* vals) {
+            mvCopy_(cmd, f, sib);
+            if (map_[put].n > 0) {
+                MTL::ComputeCommandEncoder* enc = cmd->computeCommandEncoder();
+                enc->setComputePipelineState(mvPutPso_);
+                enc->setBuffer(f, 0, 0);
+                enc->setBuffer(map_[put].buf, 0, 1);
+                enc->setBuffer(vals, 0, 2);
+                enc->dispatchThreads(MTL::Size(map_[put].n, 1, 1),
+                                     MTL::Size(64, 1, 1));
+                enc->endEncoding();
+            }
+            if (map_[phys].n > 0) {
+                MTL::ComputeCommandEncoder* enc = cmd->computeCommandEncoder();
+                enc->setComputePipelineState(mvCopySPso_);
+                enc->setBuffer(f, 0, 0);
+                enc->setBuffer(map_[phys].buf, 0, 1);
+                enc->dispatchThreads(MTL::Size(map_[phys].n, 1, 1),
+                                     MTL::Size(64, 1, 1));
+                enc->endEncoding();
+            }
+        };
+        fill(q(active), 2, 3, 4, stage_);
+        if (MTL::Buffer* S = sp_[active ? 1 : 0].S) fill(S, 5, 6, 7, stageS_);
         mvDone_(cmd);
     }
     // Flux registers -> their stage-1 copy (read back with mvF1x / mvF1y),
@@ -657,15 +720,19 @@ public:
         const int k = active ? 1 : 0;
         MTL::Buffer* F = active ? FxP_ : Fx_;
         MTL::Buffer* H = active ? FyP_ : Fy_;
-        if (active)
-            for (int sl : *active) {
-                enc->copyFromBuffer(F, sl * n, f1x_[k], sl * n, n);
-                enc->copyFromBuffer(H, sl * n, f1y_[k], sl * n, n);
+        const Sp& sp = sp_[k];
+        const auto copy = [&](std::size_t off) {
+            enc->copyFromBuffer(F, off, f1x_[k], off, n);
+            enc->copyFromBuffer(H, off, f1y_[k], off, n);
+            if (sp.S) {
+                enc->copyFromBuffer(sp.FSx, off, sp.f1Sx, off, n);
+                enc->copyFromBuffer(sp.FSy, off, sp.f1Sy, off, n);
             }
-        else {
-            enc->copyFromBuffer(F, 0, f1x_[k], 0, n);
-            enc->copyFromBuffer(H, 0, f1y_[k], 0, n);
-        }
+        };
+        if (active)
+            for (int sl : *active) copy(sl * n);
+        else
+            copy(0);
         enc->endEncoding();
         mvDone_(cmd);
     }
@@ -676,11 +743,16 @@ public:
         MTL::CommandBuffer* cmd = mvCmd_();
         MTL::BlitCommandEncoder* enc = cmd->blitCommandEncoder();
         const std::size_t n = std::size_t(tx_) * ty_ * sizeof(Cons);
+        const Sp& sp = sp_[active ? 1 : 0];
         if (active)
-            for (int sl : *active)
+            for (int sl : *active) {
                 enc->copyFromBuffer(qnP_, sl * n, qP_, sl * n, n);
-        else
+                if (sp.S) enc->copyFromBuffer(sp.Sn, sl * n, sp.S, sl * n, n);
+            }
+        else {
             enc->copyFromBuffer(qn_, 0, q_, 0, n);
+            if (sp.S) enc->copyFromBuffer(sp.Sn, 0, sp.S, 0, n);
+        }
         enc->endEncoding();
         mvDone_(cmd);
     }
@@ -694,6 +766,24 @@ public:
         MTL::Buffer* F = active ? FxP_ : Fx_;
         MTL::Buffer* H = active ? FyP_ : Fy_;
         MTL::CommandBuffer* cmd = mvCmd_();
+        const Sp& sp = sp_[active ? 1 : 0];
+        if (sp.S) { // two gases: + face scalars and the rate of the scalars
+            mvEncode_(cmd, sp.fluxX,
+                      {q(active), m.M, gx(active), gy(active), sp.S, F,
+                       sp.FSx},
+                      p, nx_ + 1, ny_, active);
+            mvEncode_(cmd, sp.fluxY,
+                      {q(active), m.M, gx(active), gy(active), sp.S, H,
+                       sp.FSy},
+                      p, nx_, ny_ + 1, active);
+            mvEncode_(cmd, sp.du,
+                      {q(active), m.M, gx(active), gy(active), sp.S, F, H,
+                       sp.FSx, sp.FSy, second ? m.dUb : m.dUa,
+                       second ? sp.dSb : sp.dSa},
+                      p, nx_, ny_, active);
+            mvDone_(cmd);
+            return;
+        }
         mvEncode_(cmd, m.fluxX, {q(active), m.M, gx(active), gy(active), F},
                   p, nx_ + 1, ny_, active);
         mvEncode_(cmd, m.fluxY, {q(active), m.M, gx(active), gy(active), H},
@@ -714,6 +804,12 @@ public:
                   {q(active), m.M, m.dUa, m.dUb, active ? DcP_ : Dc_}, p, nx_,
                   ny_, active);
         mvCopy_(cmd, active ? DcP_ : Dc_, 1);
+        const Sp& sp = sp_[active ? 1 : 0];
+        if (sp.S) { // the scalars go through the formula of the state
+            mvEncode_(cmd, m.dc, {sp.S, m.M, sp.dSa, sp.dSb, sp.DcS}, p, nx_,
+                      ny_, active);
+            mvCopy_(cmd, sp.DcS, 1);
+        }
         mvDone_(cmd);
     }
     const Cons* mvDUb(int slot = -1) {
@@ -728,8 +824,17 @@ public:
         MTL::Buffer* D = active ? DP_ : D_;
         MTL::CommandBuffer* cmd = mvCmd_();
         mvEncode_(cmd, m.hybrid, {m.M, Dc, D}, p, nx_, ny_, active);
-        mvEncode_(cmd, m.apply, {q(active), m.M, D, m.extra}, p, nx_, ny_,
-                  active);
+        const Sp& sp = sp_[active ? 1 : 0];
+        if (sp.S) {
+            mvEncode_(cmd, m.hybrid, {m.M, sp.DcS, sp.DS}, p, nx_, ny_,
+                      active);
+            mvEncode_(cmd, sp.apply,
+                      {q(active), sp.S, m.M, D, m.extra, sp.DS, sp.extraS}, p,
+                      nx_, ny_, active);
+        } else {
+            mvEncode_(cmd, m.apply, {q(active), m.M, D, m.extra}, p, nx_, ny_,
+                      active);
+        }
         mvDone_(cmd);
     }
 
@@ -743,9 +848,41 @@ private:
                     *extra = nullptr;
     };
     Mv mv_[2];
+    struct Sp { // two gases: [0] plain grid, [1] pool
+        MTL::Buffer *S = nullptr, *Sn = nullptr, *dSa = nullptr,
+                    *dSb = nullptr, *DcS = nullptr, *DS = nullptr,
+                    *extraS = nullptr, *FSx = nullptr, *FSy = nullptr,
+                    *f1Sx = nullptr, *f1Sy = nullptr;
+        MTL::ComputePipelineState *grad = nullptr, *fluxX = nullptr,
+                                  *fluxY = nullptr, *du = nullptr,
+                                  *apply = nullptr;
+    };
+    Sp sp_[2];
+    Real gLo_ = 0, gHi_ = 0, sHalf_ = 0;
+    const Sp& spBuf_(int slot) const { return sp_[slot < 0 ? 0 : 1]; }
+    void enableSpecies_(int k, std::size_t n) {
+        Sp& sp = sp_[k];
+        if (sp.S) return;
+        const char* sfx = k ? "_pool" : "";
+        const auto pso = [&](const char* name) {
+            return ctx_.makePipeline(lib_, (std::string(name) + sfx).c_str());
+        };
+        sp.grad = pso("mv_grad_g");
+        sp.fluxX = pso("mv_flux_x_g");
+        sp.fluxY = pso("mv_flux_y_g");
+        sp.du = pso("mv_du_g");
+        sp.apply = pso("mv_apply_g");
+        for (MTL::Buffer** b :
+             {&sp.S, &sp.Sn, &sp.dSa, &sp.dSb, &sp.DcS, &sp.DS, &sp.extraS,
+              &sp.FSx, &sp.FSy, &sp.f1Sx, &sp.f1Sy}) {
+            *b = ctx_.device()->newBuffer(n * sizeof(Cons),
+                                          MTL::ResourceStorageModeShared);
+            std::memset((*b)->contents(), 0, n * sizeof(Cons));
+        }
+    }
     struct Map { MTL::Buffer* buf = nullptr; std::size_t n = 0; };
-    Map map_[5];
-    MTL::Buffer* stage_ = nullptr;
+    Map map_[8];
+    MTL::Buffer *stage_ = nullptr, *stageS_ = nullptr;
     MTL::Buffer *f1x_[2] = {nullptr, nullptr}, *f1y_[2] = {nullptr, nullptr};
     MTL::ComputePipelineState *mvPutPso_ = nullptr, *mvCopySPso_ = nullptr;
     MTL::ComputePipelineState* mvCopyPso_ = nullptr;
@@ -792,7 +929,7 @@ private:
                        int avg) const {
         return MVParams{tx_, ty_, nx_, ny_, float(dx_), float(dy_), float(dt),
                         active ? tx_ * ty_ : 0, stage, avg, float(mu_),
-                        float(kT_)};
+                        float(kT_), float(gLo_), float(gHi_), float(sHalf_)};
     }
     void mvEncode_(MTL::CommandBuffer* cmd, MTL::ComputePipelineState* pso,
                    std::initializer_list<MTL::Buffer*> bufs, const MVParams& p,
