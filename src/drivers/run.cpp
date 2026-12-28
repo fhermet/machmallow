@@ -117,14 +117,12 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
         } else {
             amr.init(ic);
         }
-    } else if (cd.species()) {
-        throw std::runtime_error(
-            "restart with [species] is not supported yet");
     } else if constexpr (requires { amr.patches; }) {
         amr.init(ic);
         t = loadCheckpoint(restart, amr);
-        std::printf("restarted from %s at t = %.6f\n", restart.c_str(),
-                    t);
+        step0 = amr.stepCount(); // base steps done (gentle start: not again)
+        std::printf("restarted from %s at t = %.6f (step %d)\n",
+                    restart.c_str(), t, step0);
     } else if constexpr (requires { amr.snapshot(); }) {
         // multi-level classes: hierarchy, step and frame counters, bodies.
         // The bodies first: the geometry the patches are rebuilt with reads
@@ -140,18 +138,17 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
         frame0 = ck.frame;
         std::printf("restarted from %s at t = %.6f (step %d, %d frames "
                     "written)\n", restart.c_str(), t, step0, frame0);
-    } else {
-        throw std::runtime_error(
-            "restart: not with this class yet (backend = hybrid, more than "
-            "2 levels or two gases, without solid_method = cutcell)");
     }
     const double m0 = amr.totalMass();
 
     // Run log: integral diagnostics + solver state, every N base steps.
     const int diagEvery = cfg.getInt("diagnostics.every", 0);
     DiagLog log;
+    double wall0 = 0; // restart: wall time of the log so far
     if (diagEvery > 0)
-        log.open(cfg.getString("diagnostics.file", prefix + "_log.csv"));
+        wall0 = log.open(cfg.getString("diagnostics.file",
+                                       prefix + "_log.csv"),
+                         restart.empty() ? -1.0 : t);
 
     double nextFrame = frames > 0 ? tEnd / frames : 1e30;
     while (frames > 0 && nextFrame <= t) nextFrame += tEnd / frames;
@@ -232,12 +229,12 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
         double sm = 0;
         if constexpr (requires { amr.totalSpeciesMass(); })
             if (cd.species()) sm = amr.totalSpeciesMass();
-        log.row(steps, t, dt, computeResiduals(amr, prevBase, dt),
+        log.row(step0 + steps, t, dt, computeResiduals(amr, prevBase, dt),
                 amr.cellCount(), patchTotal(amr),
-                computeDiagnostics(amr), sm, wall,
+                computeDiagnostics(amr), sm, wall0 + wall,
                 wall > 0 ? cellSteps / wall / 1e6 : 0);
     };
-    if (log.active()) logRow(0); // initial state
+    if (log.active() && restart.empty()) logRow(0); // initial state
     // Checkpoint: at the end of the run, and every `checkpoint_every` base
     // steps (the same file, replaced).
     const std::string ckPath = cfg.getString("output.checkpoint", "");
@@ -248,12 +245,6 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
         if constexpr (requires { amr.patches; }) {
             saveCheckpoint(ckPath, amr, t);
         } else if constexpr (requires { amr.snapshot(); }) {
-            if (cd.species()) {
-                if (last)
-                    std::printf("warning: no checkpoint with [species] yet "
-                                "— skipped\n");
-                return;
-            }
             RunCheckpoint ck;
             ck.t = t;
             ck.steps = step0 + steps;
@@ -261,13 +252,6 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
             if (dyn) ck.bodies = dyn->state();
             ck.tree = amr.snapshot();
             writeRunCheckpoint(ckPath, ck);
-        } else {
-            if (last)
-                std::printf("warning: no checkpoint with this class yet "
-                            "(backend = hybrid, more than 2 levels or two "
-                            "gases, without solid_method = cutcell) — "
-                            "skipped\n");
-            return;
         }
         if (last)
             std::printf("checkpoint: %s (restart = %s to resume)\n",
@@ -318,7 +302,7 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
         cellSteps += amr.cellCount();
         maxPatches = std::max(maxPatches, patchTotal(amr));
         if (log.active() &&
-            (steps % diagEvery == 0 || t >= tEnd * (1 - 1e-9) ||
+            ((step0 + steps) % diagEvery == 0 || t >= tEnd * (1 - 1e-9) ||
              (maxSteps > 0 && steps >= maxSteps)))
             logRow(dt);
         if (view && steps % renderEvery == 0) {

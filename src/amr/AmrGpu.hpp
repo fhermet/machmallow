@@ -15,6 +15,7 @@
 #include "numerics/Limiter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -246,6 +247,23 @@ public:
     int blockCount() const { return nbx_ * nby_; }
     int fineCells() const { return nf_; }
     int stepCount() const { return stepCount_; }
+
+    // Checkpoint: the wave speeds step() left behind for the next time step
+    // (measured inside the step: reducing them again from the saved state
+    // gives another last digit, and a restart that is not bit for bit).
+    // {valid, sxC, syC, sxF, syF, rhoMin}
+    std::array<Real, 6> waveCache() const {
+        return {haveWave_ ? Real(1) : Real(0), sxC_, syC_, sxF_, syF_,
+                rhoMin_};
+    }
+    void setWaveCache(const std::array<Real, 6>& w) {
+        haveWave_ = w[0] != 0;
+        sxC_ = w[1];
+        syC_ = w[2];
+        sxF_ = w[3];
+        syF_ = w[4];
+        rhoMin_ = w[5];
+    }
 
     // Rebuild the patch set at the given blocks (checkpoint restart).
     // Patch data is prolongated then expected to be overwritten by the
