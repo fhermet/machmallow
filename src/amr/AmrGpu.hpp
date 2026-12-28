@@ -43,6 +43,18 @@ public:
     // through the coarse step, the patch pool, restriction, refluxing,
     // prolongation and boundary tagging — the GPU mirror of Amr2.
     std::function<std::uint8_t(Real, Real)> solidAt;
+    // Optional tight walls: true where (x, y) lies beyond a side of the
+    // domain that is a wall carrying no convective flux (CaseDef::wallAt).
+    // Such ghost cells get the mask value 2: the step gives their faces the
+    // wall flux of the interior state (no mass through them), the viscous
+    // flux still reads their values (wall velocity, temperature). Geometric
+    // queries (restriction, reflux, tagging) do not see them.
+    std::function<bool(Real, Real)> wallAt;
+    std::uint8_t maskAt_(Real x, Real y) const {
+        const std::uint8_t s = solidAt ? solidAt(x, y) : std::uint8_t(0);
+        return s ? s : std::uint8_t(wallAt && wallAt(x, y) ? 2 : 0);
+    }
+    bool masked_() const { return bool(solidAt) || bool(wallAt); }
 
     // Cumulative wall time per step section (seconds).
     struct Timings {
@@ -379,10 +391,10 @@ private:
     // --- immersed-solid mask helpers (mirror Amr2) ---
     bool solCoarse_(int i, int j) const {
         return !coarseSolidMask_.empty() &&
-               coarseSolidMask_[std::size_t(j) * ctotx_ + i] != 0;
+               coarseSolidMask_[std::size_t(j) * ctotx_ + i] == 1;
     }
     const std::uint8_t* psolid_(const Patch& p) const {
-        return solidAt ? static_cast<const std::uint8_t*>(
+        return masked_() ? static_cast<const std::uint8_t*>(
                              smaskP_->contents()) +
                              std::size_t(p.slot) * stride_
                        : nullptr;
@@ -390,26 +402,26 @@ private:
     // Sample the mask onto the coarse grid: CPU mirror (for restriction /
     // reflux / prolong / tagging) AND the GPU buffer (for the coarse step).
     void buildCoarseSolid_() {
-        if (!solidAt) { coarseSolidMask_.clear(); return; }
+        if (!masked_()) { coarseSolidMask_.clear(); return; }
         GridRef c = coarseRef();
         coarseSolidMask_.assign(std::size_t(ctotx_) * ctoty_, 0);
         auto* gpu = coarse_.solidData();
         for (int j = 0; j < ctoty_; ++j)
             for (int i = 0; i < ctotx_; ++i) {
-                const std::uint8_t s = solidAt(c.xc(i), c.yc(j));
+                const std::uint8_t s = maskAt_(c.xc(i), c.yc(j));
                 coarseSolidMask_[std::size_t(j) * ctotx_ + i] = s;
                 gpu[std::size_t(j) * ctotx_ + i] = s;
             }
     }
     // Sample the mask onto a patch's pool slot (ghosts included).
     void buildPatchSolid_(const Patch& p) {
-        if (!solidAt) return;
+        if (!masked_()) return;
         GridRef g = patchRef(p);
         auto* m = static_cast<std::uint8_t*>(smaskP_->contents()) +
                   std::size_t(p.slot) * stride_;
         for (int j = 0; j < g.toty(); ++j)
             for (int i = 0; i < g.totx(); ++i)
-                m[std::size_t(j) * pTot_ + i] = solidAt(g.xc(i), g.yc(j));
+                m[std::size_t(j) * pTot_ + i] = maskAt_(g.xc(i), g.yc(j));
     }
 
     void fillAllPatchGhosts_(double t, Real theta) {

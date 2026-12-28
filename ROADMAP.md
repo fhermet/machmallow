@@ -1674,7 +1674,8 @@ normal velocity, slip). First brick laid:
   - GPU: `AmrGpuML` against `AmrML`, square with the four kinds of wall,
     2 subcycled levels, 1672 steps: 4.0e-6 (gate 1e-4). Ghosts filled on
     the CPU (they are built from the state).
-  - Limits. (a) An isothermal wall under shear is not tight: mass enters
+  - Limits. (a) [lifted by the next entry] An isothermal wall under shear
+    is not tight: mass enters
     at a constant rate (Couette, 16 cells: +3.2e-3 at t = 5, +7.9e-3 at
     t = 40, +1.3e-2 at t = 80; 32 cells: +1.3e-3 at t = 40; 64: +3.9e-4;
     cavity +2.2e-3 over t = 100). Cause: the ghost cells are not the
@@ -1684,14 +1685,44 @@ normal velocity, slip). First brick laid:
     flow stalls at 3e-4 on u (updates under the rounding of the
     momentum). (c) Constant mu, Pr, wall velocity and temperature; walls
     of the domain only (not the immersed or cut-cell bodies).
+- **Boundary conditions: tight walls** ✅ (`feature/bc-wall-tight`; gates
+  `bc_wall`, CI CPU, and `bc_wall_gpu`, CI GPU). The walls with options
+  (`noslip speed / T / flux`) let no mass through any more. It lifts
+  limit (a) above.
+  - Cause of the leak, measured before the fix. The ghost cells of such a
+    wall are not the mirror of the interior, so the Riemann flux of the
+    wall face is not that of a wall: an isothermal wall under shear let
+    mass in at a constant rate (Couette, 16 cells: +7.9e-3 at t = 40,
+    +1.3e-2 at t = 80), and a moving ADIABATIC lid leaked too in a cavity
+    (-2.6e-4 over t = 1, through the corners; not seen on the Couette
+    flow, which is why the previous lot called it tight).
+  - Fix. The ghost cells of these walls carry the value 2 in the solid
+    mask (`CaseDef::wallAt` -> `wallAt` hook of `Amr2`, `AmrML`, `AmrGpu`,
+    `AmrGpuML`). The step treats them as a body for the convective flux
+    (wall flux of the interior state, no mass, no energy) and the viscous
+    flux reads their values as those of fluid cells (`addViscousFluxes`,
+    `viscFluxX/Y` of `euler2d.metal`: mask == 1 for a body). The
+    geometric queries of the classes (restriction, reflux, tagging) do
+    not see them. No new kernel, no layout change.
+  - Measured. Couette, 16 cells: mass drift +2.1e-6 at t = 40 and at
+    t = 80 (3700 times less, and it no longer grows); 8 to 64 cells:
+    2e-7 to 2e-5. Errors unchanged or better (32 cells: 8.5e-5 on u,
+    6.6e-5 on T, order 1.88). Square with the four kinds of wall: -5.9e-8
+    for -2.5e-4. `cases/cavity.ini`: 1.6e-5 over 61000 steps for 2.2e-3;
+    centre-line minimum -0.2117 U (Ghia -0.2109; -0.2094 before), v
+    +0.1774 / -0.2497 U (+0.1753 / -0.2453).
+  - GPU: `AmrGpuML` against `AmrML` 4.4e-6, and now `AmrGpu` against
+    `Amr2` 4.3e-6 (the classes the runner picks for a 2-level case).
+  - Limits: not done for WENO nor for cut cells (the runner prints a
+    note; these walls stay ghost-cell walls there). Plain `noslip` and
+    `reflective` are unchanged (exact mirrors, tight by symmetry).
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
-a tight isothermal wall (wall flux on the sides of the domain instead
-of ghost cells, cf. the limit above); isothermal / moving walls on the
-bodies; open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
+tight walls with options under WENO and cut cells; isothermal / moving
+walls on the bodies; open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
 the free stream of Blasius (both exist, neither tried there); an open
 side for a blast that is still leaving (the exterior is not at the
 ambient pressure: the rocket, cf. above); Richardson tagging;

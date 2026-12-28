@@ -188,34 +188,36 @@ inline float4 viscCoreY(float4 w00, float4 w01, float4 wp0, float4 wm0,
 // Viscous flux through the x face (i+1/2, j) of cell `id`, from t^n cell
 // values. A solid neighbour becomes a no-slip ghost (mirror of the face's
 // fluid cell) so the wall is adherent; a solid/solid face carries none.
+// Mask 1 = body; mask 2 = ghost cell of a tight wall of the domain, whose
+// own values are read (mirrors the CPU addViscousFluxes).
 inline float4 viscFluxX(device const float4* q, device const uchar* solid,
                         constant Params& P, int id) {
-    const bool sl = solid[id] != 0, sr = solid[id + 1] != 0;
+    const bool sl = solid[id] == 1, sr = solid[id + 1] == 1;
     if (sl && sr) return float4(0.0f);
     const float4 f00 = toPrim(q[id]);
     const float4 f10 = toPrim(q[id + 1]);
     const float4 refF = sl ? f10 : f00;
     return viscCoreX(
         sl ? nsGhost(f10) : f00, sr ? nsGhost(f00) : f10,
-        solid[id + P.tx] ? nsGhost(refF) : toPrim(q[id + P.tx]),
-        solid[id - P.tx] ? nsGhost(refF) : toPrim(q[id - P.tx]),
-        solid[id + P.tx + 1] ? nsGhost(refF) : toPrim(q[id + P.tx + 1]),
-        solid[id - P.tx + 1] ? nsGhost(refF) : toPrim(q[id - P.tx + 1]), P);
+        solid[id + P.tx] == 1 ? nsGhost(refF) : toPrim(q[id + P.tx]),
+        solid[id - P.tx] == 1 ? nsGhost(refF) : toPrim(q[id - P.tx]),
+        solid[id + P.tx + 1] == 1 ? nsGhost(refF) : toPrim(q[id + P.tx + 1]),
+        solid[id - P.tx + 1] == 1 ? nsGhost(refF) : toPrim(q[id - P.tx + 1]), P);
 }
 
 inline float4 viscFluxY(device const float4* q, device const uchar* solid,
                         constant Params& P, int id) {
-    const bool sb = solid[id] != 0, st = solid[id + P.tx] != 0;
+    const bool sb = solid[id] == 1, st = solid[id + P.tx] == 1;
     if (sb && st) return float4(0.0f);
     const float4 f00 = toPrim(q[id]);
     const float4 f01 = toPrim(q[id + P.tx]);
     const float4 refF = sb ? f01 : f00;
     return viscCoreY(
         sb ? nsGhost(f01) : f00, st ? nsGhost(f00) : f01,
-        solid[id + 1] ? nsGhost(refF) : toPrim(q[id + 1]),
-        solid[id - 1] ? nsGhost(refF) : toPrim(q[id - 1]),
-        solid[id + P.tx + 1] ? nsGhost(refF) : toPrim(q[id + P.tx + 1]),
-        solid[id + P.tx - 1] ? nsGhost(refF) : toPrim(q[id + P.tx - 1]), P);
+        solid[id + 1] == 1 ? nsGhost(refF) : toPrim(q[id + 1]),
+        solid[id - 1] == 1 ? nsGhost(refF) : toPrim(q[id - 1]),
+        solid[id + P.tx + 1] == 1 ? nsGhost(refF) : toPrim(q[id + P.tx + 1]),
+        solid[id + P.tx - 1] == 1 ? nsGhost(refF) : toPrim(q[id + P.tx - 1]), P);
 }
 
 // Mask-free variants (two-gas path: no immersed bodies there).

@@ -717,21 +717,39 @@ int main(int argc, char** argv) {
         }
 
         // Common ghost-fill wiring, applied to any AMR instance.
-        const auto wireCpu = [&cd](auto& amr) {
+        // Viscous walls with options (noslip speed / T / flux) are made tight
+        // by the classes that step with the masked MUSCL scheme; elsewhere
+        // (WENO, cut cells, two gases) they stay ghost-cell walls.
+        const bool tightWalls = cd.hasTightWalls() && !acfg.weno &&
+                                !acfg.species && !cutCell && !moving;
+        if (cd.hasTightWalls() && !tightWalls)
+            std::printf("note: walls with options (noslip speed / T / flux) "
+                        "are not made tight with WENO or cut cells: a little "
+                        "mass crosses them (cf. docs/CASE_FORMAT.md)\n");
+        const auto wireWalls = [&cd, tightWalls](auto& amr) {
+            if constexpr (requires { amr.wallAt; })
+                if (tightWalls)
+                    amr.wallAt = [&cd](Real x, Real y) {
+                        return cd.wallAt(x, y);
+                    };
+        };
+        const auto wireCpu = [&cd, &wireWalls](auto& amr) {
             amr.fillPhysicalGhosts = [&cd](Grid& g, double t) {
                 cd.fillGhosts(g, t);
             };
             amr.fillPatchPhysical = [&cd](Grid& g, double t, unsigned s) {
                 cd.fillGhostSides(g, t, s);
             };
+            wireWalls(amr);
         };
-        const auto wireGpu = [&cd](auto& amr) {
+        const auto wireGpu = [&cd, &wireWalls](auto& amr) {
             amr.fillPhysicalGhosts = [&cd](GridRef& g, double t) {
                 cd.fillGhosts(g, t);
             };
             amr.fillPatchPhysical = [&cd](GridRef& g, double t, unsigned s) {
                 cd.fillGhostSides(g, t, s);
             };
+            wireWalls(amr);
         };
         // Two gases: the sides built from the waves (outflow, farfield,
         // reservoir, backpressure) need the Gamma of the cells, and set

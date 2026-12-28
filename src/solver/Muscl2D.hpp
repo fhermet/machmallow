@@ -88,8 +88,11 @@ inline void addViscousFluxes(const Grid& g, std::vector<Cons>& Fx,
                              int ext = 0) {
     const Real kT = heatConductivity(mu);
     const Real c23 = Real(2.0 / 3.0), c43 = Real(4.0 / 3.0);
+    // mask 1 = body (no-slip ghost of the fluid cell); mask 2 = ghost cell
+    // of a tight wall of the domain: its own values are the wall's (velocity,
+    // temperature), read as those of a fluid cell
     const auto sol = [&](int ii, int jj) {
-        return solid != nullptr && solid[g.idx(ii, jj)] != 0;
+        return solid != nullptr && solid[g.idx(ii, jj)] == 1;
     };
     const auto NS = [](Prim w) { w.u = -w.u; w.v = -w.v; return w; };
 

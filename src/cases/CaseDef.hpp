@@ -715,6 +715,35 @@ public:
         }
     }
 
+    // Tight walls: the viscous walls with options (`noslip speed / T /
+    // flux`). Their ghost cells are not the mirror of the interior (other
+    // tangential velocity, other density), so the Riemann flux of the wall
+    // face is not exactly that of a wall; the AMR classes give these faces
+    // the wall flux instead (their `wallAt` hook) and keep the ghost cells
+    // for the viscous flux only.
+    // wallAt: true where (x, y) lies beyond such a side of the domain.
+    bool wallAt(Real x, Real y) const {
+        const auto heated = [&](int d, Real coord) {
+            const Side& sd = sides_[d];
+            const Spec& sp = (sd.split && coord >= sd.splitAt) ? sd.b : sd.a;
+            return sp.type == Bc::NoSlip && !sp.wallPlain();
+        };
+        return (!periodicX && ((x < x0 && heated(0, y)) ||
+                               (x > x0 + lx && heated(1, y)))) ||
+               (!periodicY && ((y < y0 && heated(2, x)) ||
+                               (y > y0 + ly && heated(3, x))));
+    }
+    bool hasTightWalls() const {
+        for (int d = 0; d < 4; ++d) {
+            if (d < 2 ? periodicX : periodicY) continue;
+            for (int k = 0; k < (sides_[d].split ? 2 : 1); ++k) {
+                const Spec& sp = k ? sides_[d].b : sides_[d].a;
+                if (sp.type == Bc::NoSlip && !sp.wallPlain()) return true;
+            }
+        }
+        return false;
+    }
+
     // True if a side is built from the waves (cf. fillGhostSidesSpecies).
     bool hasWaveSides() const {
         for (int d = 0; d < 4; ++d) {

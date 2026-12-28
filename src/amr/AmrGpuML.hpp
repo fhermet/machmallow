@@ -65,6 +65,18 @@ public:
     // through every level (base + pooled patches), the GPU multi-level
     // mirror of AmrML / AmrGpu.
     std::function<std::uint8_t(Real, Real)> solidAt;
+    // Optional tight walls: true where (x, y) lies beyond a side of the
+    // domain that is a wall carrying no convective flux (CaseDef::wallAt).
+    // Such ghost cells get the mask value 2: the step gives their faces the
+    // wall flux of the interior state (no mass through them), the viscous
+    // flux still reads their values (wall velocity, temperature). Geometric
+    // queries (restriction, reflux, tagging) do not see them.
+    std::function<bool(Real, Real)> wallAt;
+    std::uint8_t maskAt_(Real x, Real y) const {
+        const std::uint8_t s = solidAt ? solidAt(x, y) : std::uint8_t(0);
+        return s ? s : std::uint8_t(wallAt && wallAt(x, y) ? 2 : 0);
+    }
+    bool masked_() const { return bool(solidAt) || bool(wallAt); }
 
     AmrGpuML(MetalContext& ctx, int nx, int ny, Real x0, Real y0, Real lx,
              Real ly, AmrConfig cfg)
@@ -554,19 +566,19 @@ private:
         auto* m = coarse_.solidData();
         const int tx = b.totx(), ty = b.toty();
         std::memset(m, 0, std::size_t(tx) * ty);
-        if (!solidAt) return;
+        if (!masked_()) return;
         for (int j = 0; j < ty; ++j)
             for (int i = 0; i < tx; ++i)
-                m[std::size_t(j) * tx + i] = solidAt(b.xc(i), b.yc(j));
+                m[std::size_t(j) * tx + i] = maskAt_(b.xc(i), b.yc(j));
     }
     void buildPatchSolid_(int l, const Patch& p) const { // fill slot mask
         auto* m = psolidML_(p);
         std::memset(m, 0, std::size_t(stride_));
-        if (!solidAt) return;
+        if (!masked_()) return;
         const GridRef g = patchRef(l, p);
         for (int j = 0; j < g.toty(); ++j)
             for (int i = 0; i < g.totx(); ++i)
-                m[std::size_t(j) * pTot_ + i] = solidAt(g.xc(i), g.yc(j));
+                m[std::size_t(j) * pTot_ + i] = maskAt_(g.xc(i), g.yc(j));
     }
 
     // ---- geometry --------------------------------------------------------
@@ -1392,7 +1404,7 @@ private:
         for (const Patch& p : lvls_[l - 1].patches) {
             const GridRef g = patchRef(l, p);
             const PhiG* ps = cfg_.species ? sOf(p) : nullptr;
-            const std::uint8_t* sm = solidAt ? psolidML_(p) : nullptr;
+            const std::uint8_t* sm = masked_() ? psolidML_(p) : nullptr;
             for (int b = 0; b < bC; ++b)
                 for (int a = 0; a < bC; ++a) {
                     const int fi = NG + 2 * a, fj = NG + 2 * b;
