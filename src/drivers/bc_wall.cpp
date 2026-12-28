@@ -11,7 +11,9 @@
 //   3. conduction in a gas at rest between a wall that lets a heat flux Q
 //      in and a wall at the temperature 1:  T = 1 + Q (1 - y) / k;
 //   4. test 1 on two levels (fine patches against both walls: they fill
-//      their own physical ghosts).
+//      their own physical ghosts);
+//   5. test 1 with the WENO5 scheme and with the cut-cell scheme (no body:
+//      every cell is full), where these walls are tight too.
 //
 // Also printed: the observed order of test 1, what a wall without the
 // option gives, and the drift of mass. Walls with options are TIGHT: the AMR
@@ -20,6 +22,11 @@
 // under shear, at a constant rate (the ghost cells are not the mirror of the
 // interior: the half-step predictor heats them and the wall face sees a
 // pressure jump): kept as the witness of the gate.
+// WENO and cut cells have no predictor: left as ghost-cell walls they only
+// leak while the flow settles (about 1.3e-5 here), which the wall flux
+// removes. Test 5 also holds the SSP-RK3 stage combination of WENO: written
+// a u0 + b adv, its fp32 weights 1/3 and 2/3 sum to 1 + 3e-8 and the mass
+// grew by that much per step (+1.5e-4 here, walls tight or not).
 
 #include "amr/AmrML.hpp"
 #include "cases/CaseDef.hpp"
@@ -50,10 +57,10 @@ struct Out {
     std::size_t fine = 0;
 };
 
-// `tight` = false: the walls with options left as plain ghost-cell walls (what
-// the runner does with WENO or cut cells), for the record.
+// `tight` = false: the walls with options left as plain ghost-cell walls, for
+// the record. `scheme`: 0 MUSCL, 1 WENO5, 2 cut cells (2nd order, no body).
 Out run(const std::string& bc, int ny, double tEnd, int levels = 1,
-        bool tight = true) {
+        bool tight = true, int scheme = 0) {
     const int nx = 8;
     const std::string path =
         (std::filesystem::temp_directory_path() / "mm_bc_wall.ini").string();
@@ -73,12 +80,21 @@ Out run(const std::string& bc, int ny, double tEnd, int levels = 1,
     a.periodicX = cd.periodicX;
     a.periodicY = cd.periodicY;
     a.mu = Real(MU);
+    a.weno = scheme == 1;
+    a.cutCell = a.cutCellO2 = scheme == 2;
+    // cut cells take the tight walls side by side, the others face by face
+    if (scheme == 2 && tight) a.tightSides = cd.tightSides();
     AmrML amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, a);
     amr.fillPhysicalGhosts = [&cd](Grid& g, double t) { cd.fillGhosts(g, t); };
     amr.fillPatchPhysical = [&cd](Grid& g, double t, unsigned s) {
         cd.fillGhostSides(g, t, s);
     };
-    if (tight) amr.wallAt = [&cd](Real x, Real y) { return cd.wallAt(x, y); };
+    if (scheme == 2)
+        amr.momentFn = [&cd](double xa, double xb, double ya, double yb) {
+            return cd.cutCellMoments(xa, xb, ya, yb);
+        };
+    else if (tight)
+        amr.wallAt = [&cd](Real x, Real y) { return cd.wallAt(x, y); };
     amr.init([](Real, Real) { return toCons(Prim{1, 0, 0, 1}); });
 
     const auto mass = [&] {
@@ -221,10 +237,27 @@ int main() {
     ok = ok && o4.fine > 0 && e4.u < 5e-4 && e4.T < Real(0.7) * e1[1].T &&
          std::fabs(o4.mass) < 1e-4;
 
+    // ---- 5. WENO5 and cut cells -------------------------------------------
+    std::printf("5. test 1 with the other schemes, ny = 16, t = 40 (MUSCL: "
+                "error on u %.2e, on T %.2e)\n", e1[1].u, e1[1].T);
+    for (int sch = 1; sch <= 2; ++sch) {
+        const Out o = run(bc1, 16, 40, 1, true, sch);
+        const Out l = run(bc1, 16, 40, 1, false, sch);
+        const Err e = errors(o, uC, T1);
+        std::printf("   %s: error on u %.2e, on T %.2e, mass drift %+.1e; "
+                    "left as ghost-cell walls: %+.1e\n",
+                    sch == 1 ? "WENO5    " : "cut cells", e.u, e.T, o.mass,
+                    l.mass);
+        ok = ok && e.u < 1e-4 && e.T < 5e-4 && std::fabs(o.mass) < 3e-6 &&
+             std::fabs(l.mass) > 5 * std::fabs(o.mass);
+    }
+
     std::printf("gates at ny = 32: u 5e-4, T 5e-4 (1e-3 in tests 2 and "
                 "3), order of T > 1.5, mass drift 1e-4 on every grid (2e-4 "
                 "in test 2) and 50 times the one of ghost-cell walls, heat "
                 "balance 5e-3, the options matter, T better "
-                "on 2 levels than on one\n%s\n", ok ? "PASS" : "FAIL");
+                "on 2 levels than on one; test 5: u 1e-4, T 5e-4, mass "
+                "drift 3e-6 and 5 times the one of ghost-cell walls\n%s\n",
+                ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

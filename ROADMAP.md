@@ -1713,8 +1713,8 @@ normal velocity, slip). First brick laid:
     +0.1774 / -0.2497 U (+0.1753 / -0.2453).
   - GPU: `AmrGpuML` against `AmrML` 4.4e-6, and now `AmrGpu` against
     `Amr2` 4.3e-6 (the classes the runner picks for a 2-level case).
-  - Limits: not done for WENO nor for cut cells (the runner prints a
-    note; these walls stay ghost-cell walls there). Plain `noslip` and
+  - Limits: not done for WENO nor for cut cells (lifted since, see
+    below). Plain `noslip` and
     `reflective` are unchanged (exact mirrors, tight by symmetry).
 - **A blast that is still leaving: refinement box and buffer** ✅
   (`feature/bc-open-blast`; gates `refine_box`, CI CPU, `refine_box_gpu`,
@@ -1758,13 +1758,58 @@ normal velocity, slip). First brick laid:
   - Limits: a box only (one rectangle); the buffer costs what its base
     cells cost (the levels are not subcycled in the rocket cases); its
     width is chosen by hand.
+- **Tight walls with WENO and cut cells; WENO mass drift** ✅
+  (`feature/bc-wall-tight-weno`; gates `bc_wall` test 5, CI CPU, and
+  `bc_wall_gpu`, CI GPU, three more pairs of classes and the moving body).
+  Lifts the limit left by the tight walls.
+  - Measured first, on `cases/cavity.ini` (t = 20, 2 levels): mass drift
+    4.1e-4 with WENO and 2.3e-5 with cut cells (a square body in the
+    middle), both growing with time, for 1.5e-7 with MUSCL.
+  - Found on the way: under WENO the walls were NOT the main cause. The
+    SSP-RK3 stages were coded a u0 + b adv; in fp32 the weights 1/3 and 2/3
+    sum to 1 + 3e-8, so the mass grew by 3e-8 per step whatever the
+    boundaries (Couette flow, 16 cells: +1.5e-4 over 5000 steps, tight or
+    not). Now adv + a (u0 - adv), in `Weno2D.hpp`, `AmrML` and the Metal
+    kernels (`rkUpdateBody`, `rkUpdateYBody`): every WENO case changes at
+    rounding level.
+  - What the walls did leak. WENO and cut cells have no half-step
+    predictor: left as ghost-cell walls they leak only while the flow
+    settles, not at a constant rate as MUSCL did. Couette flow, t = 40:
+    -1.2e-5 (WENO), -1.3e-5 (cut cells). The earlier text of
+    `docs/CASE_FORMAT.md` gave them the MUSCL figures (+7.9e-3): wrong,
+    corrected.
+  - Fix. WENO5: the faces of mask value 2 get the wall flux of the
+    reconstructed interior state (`wenoFluxes`, `wenoFluxBody`; same
+    `wallAt` hook as MUSCL). Cut cells: the side mask their fluxes already
+    receive carries, 4 bits higher, the sides that are tight walls
+    (`CaseDef::tightSides` -> `AmrConfig::tightSides`; `cutCellDcO2`,
+    `moving::rate`, `ccFlux*o2Body`, and `MV_WALLX/Y` flags for the moving
+    kernels), on `Amr2`, `AmrML`, `AmrGpuCut`, `AmrGpuMLCut`.
+  - Measured after. Couette flow: +3.8e-7 (WENO), +4.9e-7 (cut cells),
+    errors unchanged (2.1e-5 on u, 2.3e-4 on T). Cavity, t = 20, 2 levels:
+    WENO 1.3e-6 on CPU and on GPU (4.1e-4 before); cut cells 1.7e-6 on
+    CPU, 2.9e-6 on GPU (2.3e-5 before), and no longer growing.
+  - GPU lock-step, start from rest in a square with the four kinds of
+    wall: WENO 1.3e-6; cut cells with a body at rest 1.8e-5 (`AmrGpuMLCut`
+    / `AmrML` and `AmrGpuCut` / `Amr2`); moving body 1.1e-6.
+  - Also fixed: `AmrGpuCut` never told its patches which of their edges
+    are physical sides (constant reconstruction there, as `Amr2` does);
+    it does now.
+  - Limits. Not with two gases (the runner prints a note). With cut cells
+    a side with two conditions of which only one is such a wall stays a
+    ghost-cell wall (note printed). NOT fixed, and not the walls: with
+    cut cells on 3 levels the same cavity drifts by 7e-5 on CPU (5e-5
+    without the tight walls) and 1.5e-4 on GPU; cause not looked for
+    (backlog).
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
-tight walls with options under WENO and cut cells; isothermal / moving
-walls on the bodies; open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
+tight walls with options with two gases; the mass drift of cut cells
+around a body on 3 levels and more (7e-5 at t = 20 on a cavity with a
+square body, 2e-6 on 2 levels; not the walls, cause not looked for);
+isothermal / moving walls on the bodies; open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
 the free stream of Blasius (both exist, neither tried there); Richardson tagging;
 perf (GPU pipelining, GPU ghost fill, multi-level
 syncs); GPU kernel for the sides built from the waves and the walls with

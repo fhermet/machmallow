@@ -37,11 +37,17 @@ public:
         float dx, dy, dt;
         std::int32_t stride; // cells per pool slot (0 = plain)
         float mu = 0, kT = 0; // viscosity + heat conductivity (0 = inviscid)
+        std::uint32_t tight = 0; // plain grid: sides that are tight walls
     };
 
     // Enable the viscous (Stokes/Fourier + no-slip EB) terms in the 2nd-order
     // path. kT = mu*GAMMA/((GAMMA-1)*Pr) (pass heatConductivity(mu)).
     void setViscosity(Real mu, Real kT) { mu_ = mu; kT_ = kT; }
+    // Sides of the plain grid (mm::Side bits) that are tight walls: their
+    // faces get the wall flux (2nd-order path). A pool slot carries them in
+    // its side mask (setPoolSides, withTightSides); the moving path in the
+    // side mask given to packMoving.
+    void setTightSides(unsigned tight) { tight_ = tight; }
 
     CutCell2DGpu(MetalContext& ctx, int nx, int ny, Real dx, Real dy)
         : ctx_(ctx), nx_(nx), ny_(ny), tx_(nx + 2 * NG), ty_(ny + 2 * NG),
@@ -205,7 +211,7 @@ public:
     void divO2(const std::function<void()>& afterGrad = {},
                const std::function<void()>& afterDc = {}) {
         const Params p{tx_,  ty_,        nx_,        ny_, float(dx_),
-                       float(dy_), 0, 0, float(mu_), float(kT_)};
+                       float(dy_), 0, 0, float(mu_), float(kT_), tight_};
         MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
         const auto sync = [&](const std::function<void()>& f) {
             if (!f) return;
@@ -456,7 +462,7 @@ public:
     };
     enum : std::int32_t {
         MV_OWN = 1, MV_ALIVE = 2, MV_CUT0 = 4, MV_CUT1 = 8, MV_CONSTX = 16,
-        MV_CONSTY = 32
+        MV_CONSTY = 32, MV_WALLX = 64, MV_WALLY = 128
     };
     struct MVParams {
         std::int32_t tx, ty, nx, ny;
@@ -537,6 +543,13 @@ public:
                 if ((j < NG && (physSides & SideBottom)) ||
                     (j + 1 >= NG + ny_ && (physSides & SideTop)))
                     m.flags |= MV_CONSTY;
+                const unsigned tight = physSides >> SideTightShift;
+                if ((i < NG && (tight & SideLeft)) ||
+                    (i + 1 >= NG + nx_ && (tight & SideRight)))
+                    m.flags |= MV_WALLX;
+                if ((j < NG && (tight & SideBottom)) ||
+                    (j + 1 >= NG + ny_ && (tight & SideTop)))
+                    m.flags |= MV_WALLY;
                 out[id] = m;
             }
     }
@@ -1026,6 +1039,7 @@ private:
     int nx_, ny_, tx_, ty_;
     Real dx_, dy_;
     Real mu_ = 0, kT_ = 0; // viscous terms (0 = inviscid)
+    std::uint32_t tight_ = 0; // tight walls of the plain grid
     MTL::Library* lib_ = nullptr;
     MTL::ComputePipelineState *fluxX_ = nullptr, *fluxY_ = nullptr,
                               *dc_ = nullptr, *hybrid_ = nullptr,

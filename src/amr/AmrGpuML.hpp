@@ -1150,10 +1150,12 @@ private:
                                   sFyP_},
                                  p, nf_, nf_);
                 } else {
-                    encodePoolP_(cmd, l, wfluxXP_, {qP_, FxP_, FxAP_}, p,
-                                 nf_ + 1, nf_);
-                    encodePoolP_(cmd, l, wfluxYP_, {qP_, FyP_, FyAP_}, p,
-                                 nf_, nf_ + 1);
+                    encodePoolP_(cmd, l, wfluxXP_,
+                                 {qP_, FxP_, FxAP_, smaskP_}, p, nf_ + 1,
+                                 nf_);
+                    encodePoolP_(cmd, l, wfluxYP_,
+                                 {qP_, FyP_, FyAP_, smaskP_}, p, nf_,
+                                 nf_ + 1);
                     encodePoolP_(cmd, l, rkUpdP_, {qP_, u0P_, FxP_, FyP_},
                                  p, nf_, nf_);
                 }

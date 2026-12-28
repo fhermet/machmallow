@@ -148,7 +148,8 @@ inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
 // `grad` = LSQ gradients of `g` on `geo` (nullptr: 1st order); an AMR patch
 // passes them with the ghosts filled from its siblings. `physSides`: grid
 // edges that are physical boundaries (constant reconstruction there, as in
-// cutCellDcO2). Fx/Fy (optional) record the extensive face fluxes, indexed by
+// cutCellDcO2, tight walls included: bits shifted by SideTightShift).
+// Fx/Fy (optional) record the extensive face fluxes, indexed by
 // the lower cell of each face, for the AMR flux registers.
 // `mu` > 0 (needs the gradients): Navier-Stokes. Face fluxes get the Stokes +
 // Fourier terms of cutCellDcO2 through the averaged apertures, and the wall
@@ -191,8 +192,14 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
             const bool wall = (i < NG && (physSides & SideLeft)) ||
                               (i + 1 >= NG + g.nx && (physSides & SideRight));
             const Real ox = wall ? Real(0) : hx;
-            Cons f = (a * dy) * hllcFluxX(state(i, j, ox, 0),
-                                          state(i + 1, j, -ox, 0));
+            const unsigned tight = physSides >> SideTightShift;
+            const Prim wL = state(i, j, ox, 0), wR = state(i + 1, j, -ox, 0);
+            Cons f = (a * dy) *
+                     (i < NG && (tight & SideLeft)
+                          ? wallFluxX(wR, -wR.u)
+                          : i + 1 >= NG + g.nx && (tight & SideRight)
+                                ? wallFluxX(wL, wL.u)
+                                : hllcFluxX(wL, wR));
             if (visc) { // Stokes + Fourier (as cutCellDcO2)
                 const Prim a0 = toPrim(g.at(i, j)), a1 = toPrim(g.at(i + 1, j));
                 const PrimGrad& ga = (*gradIn)[g.idx(i, j)];
@@ -220,8 +227,14 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
             const bool wall = (j < NG && (physSides & SideBottom)) ||
                               (j + 1 >= NG + g.ny && (physSides & SideTop));
             const Real oy = wall ? Real(0) : hy;
-            Cons f = (a * dx) * hllcFluxY(state(i, j, 0, oy),
-                                          state(i, j + 1, 0, -oy));
+            const unsigned tight = physSides >> SideTightShift;
+            const Prim wB = state(i, j, 0, oy), wT = state(i, j + 1, 0, -oy);
+            Cons f = (a * dx) *
+                     (j < NG && (tight & SideBottom)
+                          ? wallFluxY(wT, -wT.v)
+                          : j + 1 >= NG + g.ny && (tight & SideTop)
+                                ? wallFluxY(wB, wB.v)
+                                : hllcFluxY(wB, wT));
             if (visc) {
                 const Prim a0 = toPrim(g.at(i, j)), a1 = toPrim(g.at(i, j + 1));
                 const PrimGrad& ga = (*gradIn)[g.idx(i, j)];

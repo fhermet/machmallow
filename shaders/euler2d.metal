@@ -903,8 +903,11 @@ inline float weno5rec(float v0, float v1, float v2, float v3, float v4) {
     return (w0 * q0 + w1 * q1 + w2 * q2) / (w0 + w1 + w2);
 }
 
+// `wall`: 2 in the ghost cells of a tight wall of the domain; their faces
+// get the wall flux of the reconstructed interior state (cf. wenoFluxes).
 inline void wenoFluxBody(device const float4* q, device float4* F,
-                         device float4* FA, constant Params& P, int base,
+                         device float4* FA, device const uchar* wall,
+                         constant Params& P, int base,
                          int i, int j, int str, bool xDir) {
     const int id = base + j * P.tx + i;
     float4 w[6];
@@ -917,7 +920,15 @@ inline void wenoFluxBody(device const float4* q, device float4* F,
     }
     L.x = max(L.x, RHO_FLOOR); L.w = max(L.w, P_FLOOR);
     R.x = max(R.x, RHO_FLOOR); R.w = max(R.w, P_FLOOR);
-    float4 out = xDir ? hllcFluxX(L, R) : hllcFluxY(L, R);
+    const bool wl = wall[id] == 2, wr = wall[id + str] == 2;
+    float4 out;
+    if (wl != wr) {
+        const float4 W = wr ? L : R;
+        const float un = xDir ? W.y : W.z;
+        out = xDir ? wallFluxX(W, wr ? un : -un) : wallFluxY(W, wr ? un : -un);
+    } else {
+        out = xDir ? hllcFluxX(L, R) : hllcFluxY(L, R);
+    }
 
     // viscous flux: same 2nd-order central stencil as the MUSCL path
     // (Stokes stress + Fourier heat flux), evaluated from this stage's
@@ -981,26 +992,30 @@ inline void rkUpdateBody(device float4* q, device float4* u0,
     const float4 adv = qc +
                        (P.dt / P.dx) * (Fx[id - 1] - Fx[id]) +
                        (P.dt / P.dy) * (Fy[id - P.tx] - Fy[id]);
-    q[id] = P.rka * u0[id] + P.rkb * adv;
+    // adv + a (u0 - adv), not a u0 + b adv: the fp32 weights of the last
+    // stage sum to 1 + 3e-8, a mass gain of that much per step
+    q[id] = adv + P.rka * (u0[id] - adv);
 }
 
 kernel void weno_flux_x(device const float4* q [[buffer(0)]],
                         device float4* Fx [[buffer(1)]],
                         device float4* FxA [[buffer(2)]],
-                        constant Params& P [[buffer(3)]],
+                        device const uchar* wall [[buffer(3)]],
+                        constant Params& P [[buffer(4)]],
                         uint2 g [[thread_position_in_grid]])
 {
-    wenoFluxBody(q, Fx, FxA, P, 0, int(g.x) + NG - 1, int(g.y) + NG, 1,
+    wenoFluxBody(q, Fx, FxA, wall, P, 0, int(g.x) + NG - 1, int(g.y) + NG, 1,
                  true);
 }
 
 kernel void weno_flux_y(device const float4* q [[buffer(0)]],
                         device float4* Fy [[buffer(1)]],
                         device float4* FyA [[buffer(2)]],
-                        constant Params& P [[buffer(3)]],
+                        device const uchar* wall [[buffer(3)]],
+                        constant Params& P [[buffer(4)]],
                         uint2 g [[thread_position_in_grid]])
 {
-    wenoFluxBody(q, Fy, FyA, P, 0, int(g.x) + NG, int(g.y) + NG - 1,
+    wenoFluxBody(q, Fy, FyA, wall, P, 0, int(g.x) + NG, int(g.y) + NG - 1,
                  P.tx, false);
 }
 
@@ -1017,22 +1032,24 @@ kernel void rk_update(device float4* q [[buffer(0)]],
 kernel void weno_flux_x_pool(device const float4* q [[buffer(0)]],
                              device float4* Fx [[buffer(1)]],
                              device float4* FxA [[buffer(2)]],
-                             constant Params& P [[buffer(3)]],
-                             device const uint* slots [[buffer(4)]],
+                             device const uchar* wall [[buffer(3)]],
+                             constant Params& P [[buffer(4)]],
+                             device const uint* slots [[buffer(5)]],
                              uint3 g [[thread_position_in_grid]])
 {
-    wenoFluxBody(q, Fx, FxA, P, int(slots[g.z]) * P.stride,
+    wenoFluxBody(q, Fx, FxA, wall, P, int(slots[g.z]) * P.stride,
                  int(g.x) + NG - 1, int(g.y) + NG, 1, true);
 }
 
 kernel void weno_flux_y_pool(device const float4* q [[buffer(0)]],
                              device float4* Fy [[buffer(1)]],
                              device float4* FyA [[buffer(2)]],
-                             constant Params& P [[buffer(3)]],
-                             device const uint* slots [[buffer(4)]],
+                             device const uchar* wall [[buffer(3)]],
+                             constant Params& P [[buffer(4)]],
+                             device const uint* slots [[buffer(5)]],
                              uint3 g [[thread_position_in_grid]])
 {
-    wenoFluxBody(q, Fy, FyA, P, int(slots[g.z]) * P.stride,
+    wenoFluxBody(q, Fy, FyA, wall, P, int(slots[g.z]) * P.stride,
                  int(g.x) + NG, int(g.y) + NG - 1, P.tx, false);
 }
 
@@ -1122,7 +1139,9 @@ inline void rkUpdateYBody(device float4* q, device float2* sc,
     if (P.rks == 0) { u0[id] = q[id]; s0[id] = sc[id]; }
     const float4 adv = q[id] + lx * (Fx[iw] - Fx[id]) +
                        ly * (Fy[js] - Fy[id]);
-    q[id] = P.rka * u0[id] + P.rkb * adv;
+    // adv + a (u0 - adv), not a u0 + b adv: the fp32 weights of the last
+    // stage sum to 1 + 3e-8, a mass gain of that much per step
+    q[id] = adv + P.rka * (u0[id] - adv);
     const float2 sv = sc[id];
     const float phiAdv = sv.x + lx * (sFx[iw].x - sFx[id].x) +
                          ly * (sFy[js].x - sFy[id].x);
@@ -1130,8 +1149,8 @@ inline void rkUpdateYBody(device float4* q, device float2* sc,
         sv.y - lx * (sFx[id].z - sFx[iw].z -
                      sv.y * (sFx[id].y - sFx[iw].y)) -
         ly * (sFy[id].z - sFy[js].z - sv.y * (sFy[id].y - sFy[js].y));
-    sc[id] = float2(P.rka * s0[id].x + P.rkb * phiAdv,
-                    clamp(P.rka * s0[id].y + P.rkb * GmAdv, Gmin, Gmax));
+    sc[id] = float2(phiAdv + P.rka * (s0[id].x - phiAdv),
+                    clamp(GmAdv + P.rka * (s0[id].y - GmAdv), Gmin, Gmax));
 }
 
 kernel void weno_flux_x_y(device const float4* q [[buffer(0)]],

@@ -722,7 +722,9 @@ private:
         for (Patch& p : ps) fillPatchGradGhosts_(l, p);
         for (Patch& p : ps) {
             p.cutDc = cutCellDcO2(p.grid, p.geo, p.cutGrad, p.Fx, p.Fy,
-                                  domainSides_(l, p), cfg_.mu);
+                                  withTightSides(domainSides_(l, p),
+                                                 cfg_.tightSides),
+                                  cfg_.mu);
             injectDcO2(p.grid, p.geo, p.cutGrad, p.inj, injectState, p.cutDc);
         }
         for (Patch& p : ps) fillPatchDcGhosts_(l, p);
@@ -748,7 +750,9 @@ private:
     std::vector<Cons> baseDcO2_(const std::vector<PrimGrad>& grad) {
         std::vector<Cons> Dc =
             cutCellDcO2(base, baseGeo_, grad, baseFx_, baseFy_,
-                        SideLeft | SideRight | SideBottom | SideTop, cfg_.mu);
+                        withTightSides(SideLeft | SideRight | SideBottom |
+                                           SideTop, cfg_.tightSides),
+                        cfg_.mu);
         injectDcO2(base, baseGeo_, grad, baseInj_, injectState, Dc);
         return Dc;
     }
@@ -926,8 +930,9 @@ private:
                 } else {
                     d = moving::rate(
                         *u.g, u.s->M, end ? u.s->M.g1 : u.s->M.g0,
-                        o2 ? u.grad : nullptr, u.sides, u.Fx, u.Fy, pw,
-                        cfg_.mu);
+                        o2 ? u.grad : nullptr,
+                        withTightSides(u.sides, cfg_.tightSides), u.Fx, u.Fy,
+                        pw, cfg_.mu);
                     moving::inject(*u.g, u.s->M, end ? u.s->M.g1 : u.s->M.g0,
                                    o2 ? u.grad : nullptr, u.s->inj,
                                    injectState, d);
@@ -1600,13 +1605,14 @@ private:
         const auto stageGrid = [&](Grid& g, std::vector<Cons>& u0,
                                    std::vector<Cons>& Fxa,
                                    std::vector<Cons>& Fya, const St& st,
-                                   bool first) {
+                                   bool first,
+                                   const std::uint8_t* wall) {
             if (first) {
                 u0 = g.q;
                 Fxa.assign(g.q.size(), Cons{});
                 Fya.assign(g.q.size(), Cons{});
             }
-            wenoFluxes(g, scratchW_, cfg_.mu);
+            wenoFluxes(g, scratchW_, cfg_.mu, wall);
             const Real lx = dt / g.dx, ly = dt / g.dy;
             for (int j = NG - 1; j < NG + g.ny; ++j)
                 for (int i = NG - 1; i < NG + g.nx; ++i) {
@@ -1623,7 +1629,9 @@ private:
                               scratchW_.Fx[id]) +
                         ly * (scratchW_.Fy[g.idx(i, j - 1)] -
                               scratchW_.Fy[id]);
-                    g.q[id] = st.a * u0[id] + st.b * adv;
+                    // not a u0 + b adv: in fp32 the weights of the last
+                    // stage sum to 1 + 3e-8 (mass gain at every step)
+                    g.q[id] = adv + st.a * (u0[id] - adv);
                 }
         };
 
@@ -1666,11 +1674,11 @@ private:
                         const Cons adv = g.q[id] +
                                          lx * (w.Fx[iw] - w.Fx[id]) +
                                          ly * (w.Fy[js] - w.Fy[id]);
-                        g.q[id] = st.a * u0[id] + st.b * adv;
+                        g.q[id] = adv + st.a * (u0[id] - adv);
                         const Real phiAdv =
                             phi[id] + lx * (w.Fpx[iw] - w.Fpx[id]) +
                             ly * (w.Fpy[js] - w.Fpy[id]);
-                        phi[id] = st.a * phi0[id] + st.b * phiAdv;
+                        phi[id] = phiAdv + st.a * (phi0[id] - phiAdv);
                         const Real GmAdv =
                             Gm[id] -
                             lx * (w.Fgx[id] - w.Fgx[iw] -
@@ -1678,7 +1686,7 @@ private:
                             ly * (w.Fgy[id] - w.Fgy[js] -
                                   Gm[id] * (w.Ssy[id] - w.Ssy[js]));
                         Gm[id] = std::clamp(
-                            st.a * Gm0[id] + st.b * GmAdv, Gmin, Gmax);
+                            GmAdv + st.a * (Gm0[id] - GmAdv), Gmin, Gmax);
                     }
             };
 
@@ -1706,10 +1714,12 @@ private:
                                    p.rkGm0, p.Fx, p.Fy, p.Fpx, p.Fpy, st,
                                    s == 0);
             } else if (l == 0) {
-                stageGrid(base, rkB0_, wFxB_, wFyB_, st, s == 0);
+                stageGrid(base, rkB0_, wFxB_, wFyB_, st, s == 0,
+                          coarseSolid_());
             } else {
                 for (Patch& p : lvls_[l - 1].patches)
-                    stageGrid(p.grid, p.rk0, p.Fx, p.Fy, st, s == 0);
+                    stageGrid(p.grid, p.rk0, p.Fx, p.Fy, st, s == 0,
+                              psolid_(p));
             }
         }
     }

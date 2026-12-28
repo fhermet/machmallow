@@ -193,8 +193,8 @@ public:
         p.rka = A[stage];
         p.rkb = B[stage];
         p.rkw = W[stage];
-        encode(cmd, wfluxX_, {q_, Fx_, FxA_}, p, nx_ + 1, ny_);
-        encode(cmd, wfluxY_, {q_, Fy_, FyA_}, p, nx_, ny_ + 1);
+        encode(cmd, wfluxX_, {q_, Fx_, FxA_, smask_}, p, nx_ + 1, ny_);
+        encode(cmd, wfluxY_, {q_, Fy_, FyA_, smask_}, p, nx_, ny_ + 1);
         encode(cmd, rkUpd_, {q_, u0_, Fx_, Fy_}, p, nx_, ny_);
     }
     // RK-weighted flux sums (what AMR refluxing consumes in WENO mode)

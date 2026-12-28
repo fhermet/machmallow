@@ -384,7 +384,9 @@ inline std::vector<Cons> cutCellDc(const Grid& g, const cutcell::Geometry& geo,
 // reconstruction there, ox=0, to avoid a wall leak). Default = all four edges
 // (single-grid behaviour). An AMR patch passes only its true domain-boundary
 // sides, so its sibling seams / coarse-fine edges reconstruct at 2nd order
-// (with gradient ghosts filled from siblings).
+// (with gradient ghosts filled from siblings). Its bits shifted by
+// SideTightShift mark the sides that are tight walls (wall flux: no mass, no
+// energy through the face; the viscous flux still reads the ghost cells).
 inline std::vector<Cons> cutCellDcO2(const Grid& g,
                                      const cutcell::Geometry& geo,
                                      const std::vector<PrimGrad>& grad,
@@ -412,7 +414,13 @@ inline std::vector<Cons> cutCellDcO2(const Grid& g,
                                         grad[g.idx(i, j)], ox, 0);
             const Prim wR = reconstruct(toPrim(g.at(i + 1, j)),
                                         grad[g.idx(i + 1, j)], -ox, 0);
-            Cons f = (a * dy) * hllcFluxX(wL, wR);
+            const unsigned tight = physSides >> SideTightShift;
+            Cons f = (a * dy) *
+                     (i < NG && (tight & SideLeft)
+                          ? wallFluxX(wR, -wR.u)
+                          : i + 1 >= NG + g.nx && (tight & SideRight)
+                                ? wallFluxX(wL, wL.u)
+                                : hllcFluxX(wL, wR));
             if (mu > 0) { // Stokes + Fourier
                 const Prim a0 = toPrim(g.at(i, j)), a1 = toPrim(g.at(i + 1, j));
                 const PrimGrad& ga = grad[g.idx(i, j)];
@@ -444,7 +452,13 @@ inline std::vector<Cons> cutCellDcO2(const Grid& g,
                                         grad[g.idx(i, j)], 0, oy);
             const Prim wT = reconstruct(toPrim(g.at(i, j + 1)),
                                         grad[g.idx(i, j + 1)], 0, -oy);
-            Cons f = (a * dx) * hllcFluxY(wB, wT);
+            const unsigned tight = physSides >> SideTightShift;
+            Cons f = (a * dx) *
+                     (j < NG && (tight & SideBottom)
+                          ? wallFluxY(wT, -wT.v)
+                          : j + 1 >= NG + g.ny && (tight & SideTop)
+                                ? wallFluxY(wB, wB.v)
+                                : hllcFluxY(wB, wT));
             if (mu > 0) {
                 const Prim a0 = toPrim(g.at(i, j)), a1 = toPrim(g.at(i, j + 1));
                 const PrimGrad& ga = grad[g.idx(i, j)];
