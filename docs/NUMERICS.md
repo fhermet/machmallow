@@ -163,12 +163,22 @@ $u_{n,g} = -u_{n,i}$; then
 - imposed heat flux $Q$ let in: $T_g = T_i + Q\,d/\kappa$.
 
 ($T_g$ is kept above $0.2\,T_i$.) Gate `bc_wall`: exact Couette and
-conduction solutions, order 1.9 on the temperature. A ghost whose density
-is not that of its mirror cell is not a mirror state: under shear the
-half-step predictor heats the ghost cells of an isothermal wall
-($2\mu u'^2$), the pressures on the two sides of the wall face differ and
-mass enters, at a constant rate that falls as $h^2$. A wall flux instead of
-ghost cells would be tight; not done.
+conduction solutions, order 1.9 on the temperature.
+
+Such a ghost is not the mirror of its cell (other tangential velocity,
+other density). Left to the Riemann solver, the wall face then lets mass
+through: under shear the half-step predictor heats the ghost cells of an
+isothermal wall ($2\mu u'^2$) and the pressures on the two sides of the
+face differ; next to a moving lid the kinetic energies differ. The leak is
+steady and falls as $h^2$ (measured: +0.8 % of the mass at $t = 40$ on a
+Couette flow with 16 cells). So these walls are **tight**: their ghost
+cells carry the value 2 in the solid mask (`wallAt` hook of the AMR
+classes); the step gives the wall face the wall flux of the interior
+state, $(0, p^*, 0, 0)$, as for an immersed body (mask 1), and the viscous
+flux reads the ghost values as those of fluid cells. Mass drift of the
+same flow: 2e-6, constant in time. Same arithmetic in the Metal kernels
+(`bc_wall_gpu`). Not done for WENO and cut cells, where these walls stay
+ghost-cell walls.
 
 The (convective) wall flux is *not* the HLLC of the mirror state: for a flow
 that is **normal-supersonic** (un > c), HLLC's PVRS wave-speed estimate keeps

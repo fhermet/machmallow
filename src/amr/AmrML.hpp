@@ -96,6 +96,18 @@ public:
     // through every level — base + patch steps, restriction, refluxing,
     // prolongation and boundary tagging (the N-level mirror of Amr2).
     std::function<std::uint8_t(Real, Real)> solidAt;
+    // Optional tight walls: true where (x, y) lies beyond a side of the
+    // domain that is a wall carrying no convective flux (CaseDef::wallAt).
+    // Such ghost cells get the mask value 2: the step gives their faces the
+    // wall flux of the interior state (no mass through them), the viscous
+    // flux still reads their values (wall velocity, temperature). Geometric
+    // queries (restriction, reflux, tagging) do not see them.
+    std::function<bool(Real, Real)> wallAt;
+    std::uint8_t maskAt_(Real x, Real y) const {
+        const std::uint8_t s = solidAt ? solidAt(x, y) : std::uint8_t(0);
+        return s ? s : std::uint8_t(wallAt && wallAt(x, y) ? 2 : 0);
+    }
+    bool masked_() const { return bool(solidAt) || bool(wallAt); }
 
     // Cut-cell embedded boundary: analytic moments for the cell box
     // [x0,x1] x [y0,y1]. With cfg.cutCell, every level uses aperture-weighted
@@ -478,20 +490,20 @@ private:
         return p.solid.empty() ? nullptr : p.solid.data();
     }
     void buildCoarseSolid_() {
-        if (!solidAt) { coarseSolidMask_.clear(); return; }
+        if (!masked_()) { coarseSolidMask_.clear(); return; }
         coarseSolidMask_.assign(base.q.size(), 0);
         for (int j = 0; j < base.toty(); ++j)
             for (int i = 0; i < base.totx(); ++i)
                 coarseSolidMask_[base.idx(i, j)] =
-                    solidAt(base.xc(i), base.yc(j));
+                    maskAt_(base.xc(i), base.yc(j));
     }
     void buildPatchSolid_(Patch& p) const {
-        if (!solidAt) { p.solid.clear(); return; }
+        if (!masked_()) { p.solid.clear(); return; }
         p.solid.assign(p.grid.q.size(), 0);
         for (int j = 0; j < p.grid.toty(); ++j)
             for (int i = 0; i < p.grid.totx(); ++i)
                 p.solid[p.grid.idx(i, j)] =
-                    solidAt(p.grid.xc(i), p.grid.yc(j));
+                    maskAt_(p.grid.xc(i), p.grid.yc(j));
     }
 
     // ---- geometry helpers ----------------------------------------------

@@ -414,16 +414,21 @@ e.g. the bottom of the DMR: `analytic if x < 0.1667 else reflective`.
 `T` and `flux` exclude each other) and can differ on the two parts of a
 split side. Measured against exact solutions between two plates (gate
 `bc_wall`, 32 cells across): Couette flow with viscous heating between
-isothermal walls, 2e-5 on the velocity and 8e-5 on the temperature (order
+isothermal walls, 9e-5 on the velocity and 7e-5 on the temperature (order
 1.9); adiabatic moving wall, recovery temperature to 3e-4; imposed flux,
-3e-4 on the temperature and heat balance to 1.4e-3. `cases/cavity.ini`
+3e-4 on the temperature and heat balance to 1.3e-3. `cases/cavity.ini`
 (lid-driven cavity, Re = 100, Mach 0.25): smallest u on the centre line
-−0.209 U for −0.211 in the incompressible reference. Limits:
-- an **isothermal wall under shear is not exactly tight**: mass enters at a
-  constant rate that falls as h² (Couette at U = 1.5, μ = 0.05: +1.3e-3 of
-  the mass over t = 40 with 32 cells, +7.9e-3 with 16; cavity: +2e-3 over
-  t = 100). Adiabatic walls, moving or not, and walls of a gas at rest stay
-  tight (1e-5);
+−0.212 U for −0.211 in the incompressible reference. These walls are
+**tight**: no mass crosses them (the wall face carries the pressure of the
+interior state only; the ghost cells serve the viscous flux). Mass drift
+of the Couette flow: 2e-6 at t = 40 and at t = 80; of the cavity: 2e-5
+over 61000 steps (rounding). Limits:
+- with **WENO or cut cells** (`scheme = weno5`, `solid_method = cutcell`)
+  these walls stay plain ghost-cell walls, which are not exactly tight:
+  the ghost cells are not the mirror of the interior and mass crosses the
+  wall face, at a constant rate that falls as h² (Couette at U = 1.5, μ =
+  0.05, 16 cells: +7.9e-3 of the mass at t = 40, +1.3e-2 at t = 80; a
+  moving lid: −2.6e-4 over t = 1). The runner says so;
 - constant μ and Pr; the wall velocity and temperature are constants (no
   law in time, no profile); one gas only (`mu > 0` excludes `[species]`);
 - on `backend = hybrid` these ghosts are filled on the CPU.

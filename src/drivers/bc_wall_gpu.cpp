@@ -1,11 +1,17 @@
 // Lock-step gate of the viscous walls with options on the GPU:
 // `noslip [speed U] [T TW | flux Q]` (cf. bc_wall.cpp for the exact
-// solutions). AmrGpuML against AmrML on a start from rest in a square: the
+// solutions). AmrGpuML against AmrML, and AmrGpu against Amr2 (the 2-level
+// classes the runner picks for such a case), on a start from rest in a
+// square: the
 // upper wall moves and is isothermal, the lower one lets a heat flux in,
 // the left one is isothermal, the right one moves and is adiabatic; 2
 // subcycled levels with fine patches against the walls. These ghosts are
-// built from the state: the hybrid class fills them on the CPU.
+// built from the state: the hybrid classes fill them on the CPU. These
+// walls are tight (`wallAt`): mask value 2 on their ghost cells, wall flux
+// in the Metal kernels as on the CPU.
 
+#include "amr/Amr2.hpp"
+#include "amr/AmrGpu.hpp"
 #include "amr/AmrGpuML.hpp"
 #include "amr/AmrML.hpp"
 #include "backend/metal/MetalContext.hpp"
@@ -22,8 +28,85 @@
 
 using namespace mm;
 
+namespace {
+
+constexpr int N = 32;
+
+// One class pair advanced step by step with the same dt.
+template <class Cpu, class Gpu>
+bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
+             const AmrConfig& cfg) {
+    Cpu cpu(N, N, 0, 0, 1, 1, cfg);
+    Gpu gpu(ctx, N, N, 0, 0, 1, 1, cfg);
+    const auto wire = [&](auto& amr) {
+        amr.fillPhysicalGhosts = [&cd](auto& g, double t) {
+            cd.fillGhosts(g, t);
+        };
+        amr.fillPatchPhysical = [&cd](auto& g, double t, unsigned s) {
+            cd.fillGhostSides(g, t, s);
+        };
+        amr.wallAt = [&cd](Real x, Real y) { return cd.wallAt(x, y); };
+        amr.init([](Real, Real) { return toCons(Prim{1, 0, 0, 1}); });
+    };
+    wire(cpu);
+    wire(gpu);
+    const auto baseOf = [](auto& a) -> auto& {
+        if constexpr (requires { a.base; }) return a.base;
+        else return a.coarse;
+    };
+    const auto fineOf = [](const auto& a) {
+        if constexpr (requires { a.patchCount(1); }) return a.patchCount(1);
+        else return a.patches.size();
+    };
+
+    double gap = 0, t = 0, umax = 0, Tmax = 0, mass = 0, mass0 = 0;
+    bool same = true;
+    int steps = 0;
+    std::size_t fine = 0;
+    const auto& b = baseOf(cpu);
+    for (int j = NG; j < NG + N; ++j)
+        for (int i = NG; i < NG + N; ++i) mass0 += double(b.at(i, j).rho);
+    while (t < 1.0 - 1e-12) {
+        Real dt = cpu.maxStableDtAll(Real(0.4));
+        if (t + double(dt) > 1.0) dt = Real(1.0 - t);
+        cpu.step(dt, t);
+        gpu.step(dt, t);
+        t += double(dt);
+        ++steps;
+        const GridRef gb = gpu.coarseRef();
+        for (int j = NG; j < NG + N; ++j)
+            for (int i = NG; i < NG + N; ++i) {
+                const Cons& a = b.at(i, j);
+                const Cons& c = gb.at(i, j);
+                gap = std::max(
+                    {gap,
+                     std::fabs(double(a.rho) - double(c.rho)) / double(a.rho),
+                     std::fabs(double(a.mx) - double(c.mx)) / double(a.rho),
+                     std::fabs(double(a.my) - double(c.my)) / double(a.rho),
+                     std::fabs(double(a.E) - double(c.E)) / double(a.E)});
+            }
+        same = same && fineOf(cpu) == fineOf(gpu);
+        fine = std::max(fine, fineOf(gpu));
+    }
+    for (int j = NG; j < NG + N; ++j)
+        for (int i = NG; i < NG + N; ++i) {
+            const Prim w = toPrim(b.at(i, j));
+            mass += double(w.rho);
+            umax = std::max(umax, std::hypot(double(w.u), double(w.v)));
+            Tmax = std::max(Tmax, std::fabs(double(w.p / w.rho) - 1));
+        }
+    std::printf("  %s: %d steps, up to %zu fine patches, largest speed %.3f "
+                "and |T - 1| %.3f at t = 1, mass drift %+.1e\n    state "
+                "%.2e (gate 1e-4), same hierarchy: %s\n",
+                name, steps, fine, umax, Tmax, mass / mass0 - 1, gap,
+                same ? "yes" : "NO");
+    return gap < 1e-4 && same && fine > 0 && umax > 0.1 && Tmax > 0.05 &&
+           std::fabs(mass / mass0 - 1) < 1e-4;
+}
+
+} // namespace
+
 int main() {
-    constexpr int N = 32, LEVELS = 2;
     const std::string path =
         (std::filesystem::temp_directory_path() / "mm_bc_wall_gpu.ini")
             .string();
@@ -37,67 +120,18 @@ int main() {
 
     AmrConfig cfg;
     cfg.blockC = 8;
-    cfg.maxLevels = LEVELS;
+    cfg.maxLevels = 2;
     cfg.tagThreshold = Real(0.01);
     cfg.regridEvery = 2;
     cfg.subcycle = true;
     cfg.mu = Real(0.02);
 
     MetalContext ctx;
-    AmrML cpu(N, N, 0, 0, 1, 1, cfg);
-    AmrGpuML gpu(ctx, N, N, 0, 0, 1, 1, cfg);
-    const auto wire = [&](auto& amr) {
-        amr.fillPhysicalGhosts = [&cd](auto& g, double t) {
-            cd.fillGhosts(g, t);
-        };
-        amr.fillPatchPhysical = [&cd](auto& g, double t, unsigned s) {
-            cd.fillGhostSides(g, t, s);
-        };
-        amr.init([](Real, Real) { return toCons(Prim{1, 0, 0, 1}); });
-    };
-    wire(cpu);
-    wire(gpu);
-
-    double gap = 0, t = 0, umax = 0, Tmax = 0;
-    bool same = true;
-    int steps = 0;
-    std::size_t fine = 0;
-    while (t < 1.0 - 1e-12) {
-        Real dt = cpu.maxStableDtAll(Real(0.4));
-        if (t + double(dt) > 1.0) dt = Real(1.0 - t);
-        cpu.step(dt, t);
-        gpu.step(dt, t);
-        t += double(dt);
-        ++steps;
-        const GridRef gb = gpu.coarseRef();
-        for (int j = NG; j < NG + N; ++j)
-            for (int i = NG; i < NG + N; ++i) {
-                const Cons& a = cpu.base.at(i, j);
-                const Cons& b = gb.at(i, j);
-                gap = std::max(
-                    {gap,
-                     std::fabs(double(a.rho) - double(b.rho)) / double(a.rho),
-                     std::fabs(double(a.mx) - double(b.mx)) / double(a.rho),
-                     std::fabs(double(a.my) - double(b.my)) / double(a.rho),
-                     std::fabs(double(a.E) - double(b.E)) / double(a.E)});
-            }
-        same = same && cpu.patchCount(1) == gpu.patchCount(1);
-        fine = std::max(fine, gpu.patchCount(1));
-    }
-    for (int j = NG; j < NG + N; ++j)
-        for (int i = NG; i < NG + N; ++i) {
-            const Prim w = toPrim(cpu.base.at(i, j));
-            umax = std::max(umax, std::hypot(double(w.u), double(w.v)));
-            Tmax = std::max(Tmax, std::fabs(double(w.p / w.rho) - 1));
-        }
     std::printf("viscous walls with options (moving, isothermal, heat "
-                "flux), start from rest in a square, 2 subcycled levels, "
-                "AmrGpuML against AmrML\n  %d steps, up to %zu fine patches, "
-                "largest speed %.3f and |T - 1| %.3f at t = 1\n  state %.2e "
-                "(gate 1e-4), same hierarchy: %s\n",
-                steps, fine, umax, Tmax, gap, same ? "yes" : "NO");
-    const bool ok = gap < 1e-4 && same && fine > 0 && umax > 0.1 &&
-                    Tmax > 0.05;
+                "flux; tight), start from rest in a square, "
+                "2 subcycled levels\n");
+    bool ok = compare<AmrML, AmrGpuML>(ctx, "AmrGpuML against AmrML", cd, cfg);
+    ok = compare<Amr2, AmrGpu>(ctx, "AmrGpu against Amr2", cd, cfg) && ok;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

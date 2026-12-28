@@ -14,11 +14,12 @@
 //      their own physical ghosts).
 //
 // Also printed: the observed order of test 1, what a wall without the
-// option gives, and the drift of mass. An isothermal wall under shear is
-// not exactly tight: its ghost cells are not the mirror of the interior
-// (temperature reflected about TW), the half-step predictor heats them
-// (2 mu u'^2) and the pressure jump at the wall face lets mass in, at a
-// constant rate that falls as h^2. Measured, not hidden: gate on its size.
+// option gives, and the drift of mass. Walls with options are TIGHT: the AMR
+// class gives their faces the wall flux (`wallAt` hook), the ghost cells
+// serving the viscous flux only. As plain ghost-cell walls they let mass in
+// under shear, at a constant rate (the ghost cells are not the mirror of the
+// interior: the half-step predictor heats them and the wall face sees a
+// pressure jump): kept as the witness of the gate.
 
 #include "amr/AmrML.hpp"
 #include "cases/CaseDef.hpp"
@@ -49,7 +50,10 @@ struct Out {
     std::size_t fine = 0;
 };
 
-Out run(const std::string& bc, int ny, double tEnd, int levels = 1) {
+// `tight` = false: the walls with options left as plain ghost-cell walls (what
+// the runner does with WENO or cut cells), for the record.
+Out run(const std::string& bc, int ny, double tEnd, int levels = 1,
+        bool tight = true) {
     const int nx = 8;
     const std::string path =
         (std::filesystem::temp_directory_path() / "mm_bc_wall.ini").string();
@@ -74,6 +78,7 @@ Out run(const std::string& bc, int ny, double tEnd, int levels = 1) {
     amr.fillPatchPhysical = [&cd](Grid& g, double t, unsigned s) {
         cd.fillGhostSides(g, t, s);
     };
+    if (tight) amr.wallAt = [&cd](Real x, Real y) { return cd.wallAt(x, y); };
     amr.init([](Real, Real) { return toCons(Prim{1, 0, 0, 1}); });
 
     const auto mass = [&] {
@@ -157,8 +162,13 @@ int main() {
                 "record: the fp32 steady state stalls at about 3e-4 on u "
                 "there)\n", ordT);
     const double mA = run(bc1, 16, 5).mass, mB = run(bc1, 16, 80).mass;
+    const double lA = run(bc1, 16, 40, 1, false).mass,
+                 lB = run(bc1, 16, 80, 1, false).mass;
     std::printf("   mass drift at ny = 16 against time: t = 5: %+.2e, t = "
-                "40: %+.2e, t = 80: %+.2e\n", mA, o1[1].mass, mB);
+                "40: %+.2e, t = 80: %+.2e\n   the same walls left as "
+                "ghost-cell walls (not tight): t = 40: %+.2e, t = 80: "
+                "%+.2e\n", mA, o1[1].mass, mB, lA, lB);
+    ok = ok && std::fabs(mB) < 1e-4 && std::fabs(lA) > 50 * std::fabs(mB);
     {
         // for the record: the wall options left out
         const Err a = errors(run("top = noslip speed 1.5\nbottom = noslip\n",
@@ -167,9 +177,8 @@ int main() {
                     "heats up): error on T at t = 40 %.2e\n", a.T);
         ok = ok && a.T > 20 * e1[2].T;
     }
-    ok = ok && e1[2].u < 5e-4 && e1[2].T < 5e-4 && ordT > 1.5 &&
-         std::fabs(o1[2].mass) < 5e-3 &&
-         std::fabs(o1[2].mass) < std::fabs(o1[1].mass);
+    ok = ok && e1[2].u < 5e-4 && e1[2].T < 5e-4 && ordT > 1.5;
+    for (int k = 0; k < 4; ++k) ok = ok && std::fabs(o1[k].mass) < 1e-4;
 
     // ---- 2. adiabatic moving wall ------------------------------------------
     const auto T2 = [&](double y) { return 1 + A * (2 * y - y * y); };
@@ -179,7 +188,7 @@ int main() {
                 "ny = 32, t = 80\n   error on u %.2e, on T %.2e; temperature "
                 "next to the moving wall %.5f (recovery %.5f), mass drift "
                 "%+.1e\n", e2.u, e2.T, o2.T.back(), 1 + A, o2.mass);
-    ok = ok && e2.u < 5e-4 && e2.T < 1e-3;
+    ok = ok && e2.u < 5e-4 && e2.T < 1e-3 && std::fabs(o2.mass) < 2e-4;
 
     // ---- 3. conduction, imposed heat flux -----------------------------------
     const double Q = 0.05;
@@ -209,11 +218,13 @@ int main() {
                 "patches): error on u %.2e, on T %.2e (one level: %.2e, "
                 "%.2e), mass drift %+.1e\n", o4.fine, e4.u, e4.T, e1[1].u,
                 e1[1].T, o4.mass);
-    ok = ok && o4.fine > 0 && e4.u < 5e-4 && e4.T < Real(0.7) * e1[1].T;
+    ok = ok && o4.fine > 0 && e4.u < 5e-4 && e4.T < Real(0.7) * e1[1].T &&
+         std::fabs(o4.mass) < 1e-4;
 
     std::printf("gates at ny = 32: u 5e-4, T 5e-4 (1e-3 in tests 2 and "
-                "3), order of T > 1.5, mass drift 5e-3 and smaller than at "
-                "ny = 16, heat balance 5e-3, the options matter, T better "
+                "3), order of T > 1.5, mass drift 1e-4 on every grid (2e-4 "
+                "in test 2) and 50 times the one of ghost-cell walls, heat "
+                "balance 5e-3, the options matter, T better "
                 "on 2 levels than on one\n%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

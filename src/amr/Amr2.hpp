@@ -88,6 +88,18 @@ public:
     // Refinement near solids is not yet supported — the case runner
     // disables AMR when solids are present, so only the coarse grid runs.
     std::function<std::uint8_t(Real, Real)> solidAt;
+    // Optional tight walls: true where (x, y) lies beyond a side of the
+    // domain that is a wall carrying no convective flux (CaseDef::wallAt).
+    // Such ghost cells get the mask value 2: the step gives their faces the
+    // wall flux of the interior state (no mass through them), the viscous
+    // flux still reads their values (wall velocity, temperature). Geometric
+    // queries (restriction, reflux, tagging) do not see them.
+    std::function<bool(Real, Real)> wallAt;
+    std::uint8_t maskAt_(Real x, Real y) const {
+        const std::uint8_t s = solidAt ? solidAt(x, y) : std::uint8_t(0);
+        return s ? s : std::uint8_t(wallAt && wallAt(x, y) ? 2 : 0);
+    }
+    bool masked_() const { return bool(solidAt) || bool(wallAt); }
 
     // Cut-cell embedded boundary: analytic moments for the cell box
     // [x0,x1] x [y0,y1] (fluid volume fraction, face apertures, EB face).
@@ -323,12 +335,12 @@ private:
     // Sample the solid mask onto every coarse cell (ghosts included, so
     // step2D's neighbour lookups stay in range). No-op without solidAt.
     void buildCoarseSolid_() {
-        if (!solidAt) { coarseSolidMask_.clear(); return; }
+        if (!masked_()) { coarseSolidMask_.clear(); return; }
         coarseSolidMask_.assign(coarse.q.size(), 0);
         for (int j = 0; j < coarse.toty(); ++j)
             for (int i = 0; i < coarse.totx(); ++i)
                 coarseSolidMask_[coarse.idx(i, j)] =
-                    solidAt(coarse.xc(i), coarse.yc(j));
+                    maskAt_(coarse.xc(i), coarse.yc(j));
     }
 
     void fillAllPatchGhosts_(double t, Real theta) {
@@ -346,19 +358,19 @@ private:
     }
     bool solCoarse_(int i, int j) const {
         return !coarseSolidMask_.empty() &&
-               coarseSolidMask_[coarse.idx(i, j)] != 0;
+               coarseSolidMask_[coarse.idx(i, j)] == 1;
     }
     static const std::uint8_t* psolid_(const Patch& p) {
         return p.solid.empty() ? nullptr : p.solid.data();
     }
     // Sample the solid mask onto a patch (ghosts included). No-op if unset.
     void buildPatchSolid_(Patch& p) const {
-        if (!solidAt) { p.solid.clear(); return; }
+        if (!masked_()) { p.solid.clear(); return; }
         p.solid.assign(p.grid.q.size(), 0);
         for (int j = 0; j < p.grid.toty(); ++j)
             for (int i = 0; i < p.grid.totx(); ++i)
                 p.solid[p.grid.idx(i, j)] =
-                    solidAt(p.grid.xc(i), p.grid.yc(j));
+                    maskAt_(p.grid.xc(i), p.grid.yc(j));
     }
 
     void stepSingleRate_(Real dt, double t) {
