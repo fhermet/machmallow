@@ -20,6 +20,8 @@
 //      interfaces entering and leaving through far-field sides.
 //   6. `outflow P relax T`: a stream that keeps leaving settles at the
 //      ambient pressure, and a short wave still leaves.
+//   7. subsonic inlets `inlet NAME` and `massflow NAME`: steady states,
+//      piston problem, mass let in.
 //
 // The older types (`transmissive`, `inflow`, `backpressure`) run the same
 // tests, for the record: the numbers printed are the measured ones.
@@ -59,6 +61,7 @@ struct Out {
     std::vector<Prim> w; // interior cells of the base grid, row by row
     std::vector<Real> Y; // two gases: their mass fraction of gas 2
     double pDev = 0;     // largest |p - 1| seen at the end of a step
+    double mass = 0, smass = 0; // gain of mass / of mass of gas 2 (1 level)
     int nx = 0, ny = 0, steps = 0;
     std::size_t maxPatches = 0, fineFills = 0;
     const Prim& at(int i, int j) const {
@@ -125,6 +128,19 @@ Out run(const Box& b, const std::string& ini,
                  icY);
     else
         amr.init([&](Real x, Real y) { return toCons(ic(x, y)); });
+    const auto masses = [&](double& m, double& sm) {
+        const Grid& g = amr.base;
+        m = sm = 0;
+        for (int j = NG; j < NG + g.ny; ++j)
+            for (int i = NG; i < NG + g.nx; ++i) {
+                m += double(g.at(i, j).rho);
+                if (sp) sm += double(amr.basePhi()[g.idx(i, j)]);
+            }
+        m *= double(g.dx) * double(g.dy);
+        sm *= double(g.dx) * double(g.dy);
+    };
+    double m0, sm0;
+    masses(m0, sm0);
     const auto prim = [&](int i, int j) {
         const Grid& g = amr.base;
         return sp ? toPrimG(g.at(i, j), amr.baseGm()[g.idx(i, j)])
@@ -146,6 +162,9 @@ Out run(const Box& b, const std::string& ini,
                 o.pDev = std::max(
                     o.pDev, std::fabs(double(prim(NG + i, NG + j).p) - 1));
     }
+    masses(o.mass, o.smass);
+    o.mass -= m0;
+    o.smass -= sm0;
     const Grid& g = amr.base;
     o.nx = g.nx;
     o.ny = g.ny;
@@ -539,6 +558,150 @@ bool relaxed() {
     return ok;
 }
 
+// ---- 7. subsonic inlets ----------------------------------------------------
+// `inlet NAME` (velocity and temperature imposed) and `massflow NAME` (mass
+// flux and temperature imposed): the pressure comes from the interior.
+bool inlets() {
+    const Box b{0, 1, 0, 0.04, 200, 8};
+    const double g = double(GAMMA);
+    std::printf("7. subsonic inlets (`inlet`, `massflow`), duct of 200 "
+                "cells\n");
+    const std::string jet =
+        std::string(kAmb) + "[state.jet]\nrho = 1\nu = 0.3\nv = 0\np = 1\n";
+    const auto rest = [](Real, Real) { return Prim{1, 0, 0, 1}; };
+    const auto bc = [](const std::string& left, const std::string& right) {
+        return "[bc]\ny = periodic\nleft = " + left + "\nright = " + right +
+               "\n";
+    };
+
+    // (a) against an exit that holds a pressure of 1.2 (not that of the
+    // state): the duct must settle at the state the inlet imposes,
+    //   inlet:    u = 0.3,  T = 1  ->  (1.2, 0.3,  1.2)
+    //   massflow: rho u = 0.3, T = 1  ->  (1.2, 0.25, 1.2)
+    const auto steady = [&](const char* left, double rho, double u) {
+        const Out o = run(b, jet + bc(std::string(left) + " jet",
+                                      "outflow 1.2 relax 0.5"),
+                          rest, 40);
+        double d = 0;
+        for (const Prim& w : o.w)
+            d = std::max({d, std::fabs(double(w.rho) - rho),
+                          std::fabs(double(w.u) - u),
+                          std::fabs(double(w.p) - 1.2)});
+        return d;
+    };
+    const double sI = steady("inlet", 1.2, 0.3);
+    const double sM = steady("massflow", 1.2, 0.25);
+    const Out oD = run(b, jet + bc("inflow jet", "outflow 1.2 relax 0.5"),
+                       rest, 40);
+    std::printf("   exit held at p = 1.2, t = 40, distance to the state "
+                "imposed: inlet %.2e (to (1.2, 0.3, 1.2)) | massflow %.2e "
+                "(to (1.2, 0.25, 1.2)) | `inflow` settles at rho u = %.4f, "
+                "u = %.4f\n",
+                sI, sM, double(oD.at(100, 0).rho * oD.at(100, 0).u),
+                double(oD.at(100, 0).u));
+
+    // (b) inlet started at once in gas at rest = a piston: shock ahead,
+    // contact with the gas let in (hotter: T = 1.5) behind
+    const double U = 0.3, Te = 1.5, T = 0.4;
+    const exact::State L{1, 2 * U, 1}, R{1, 0, 1};
+    const double pS = exact::sample(L, R, U + 1e-9).p;
+    const Out oP = run(b,
+                       std::string(kAmb) + "[state.hot]\nrho = 0.8\nu = 0.3\n"
+                                           "v = 0\np = 1.2\n" +
+                           bc("inlet hot", "transmissive"),
+                       rest, T);
+    double eP = 0;
+    for (int i = 0; i < b.nx; ++i) {
+        const double x = (i + 0.5) / b.nx;
+        const double rho = x < U * T ? pS / Te : exact::sample(L, R, x / T).rho;
+        eP += std::fabs(double(oP.at(i, 0).rho) - rho);
+    }
+    eP /= b.nx;
+    std::printf("   inlet started at once (piston, exact solution): L1 "
+                "error on the density %.2e, pressure behind the shock %.5f "
+                "(exact %.5f)\n", eP, double(oP.at(10, 0).p), pS);
+
+    // (c) duct closed at the other end: the mass let in by `massflow` is
+    // rho u x time, whatever the pressure does
+    const auto gain = [&](const char* left) {
+        const Out o = run(b, jet + bc(std::string(left) + " jet",
+                                      "reflective"), rest, 2);
+        return std::pair<double, double>{o.mass / (0.3 * 0.04 * 2) - 1,
+                                         double(o.at(100, 0).p)};
+    };
+    const auto gM = gain("massflow"), gI = gain("inlet"), gD = gain("inflow");
+    std::printf("   closed duct, t = 2 (pressure %.2f at the end), mass let "
+                "in / (rho u t) - 1: massflow %+.2e | inlet %+.2e | inflow "
+                "%+.2e\n", gM.second, gM.first, gI.first, gD.first);
+
+    // (d) two gases: gas 2 (gamma 1.25) let in a closed duct of a gas 1
+    // whose gamma (1.6) is not the default one
+    const Out o2 = run(
+        b,
+        "[species]\ngamma1 = 1.6\ngamma2 = 1.25\n" + jet +
+            "[state.jet2]\nrho = 1\nu = 0.3\nv = 0\np = 1\ngas = 2\n" +
+            bc("massflow jet2", "reflective"),
+        rest, 2, 1, Real(0.01), [](Real, Real) { return Real(0); });
+    const double g2m = o2.mass / (0.3 * 0.04 * 2) - 1,
+                 g2s = o2.smass / (0.3 * 0.04 * 2) - 1;
+    std::printf("   the same with gas 2 let in gas 1: mass %+.2e, mass of "
+                "gas 2 %+.2e\n", g2m, g2s);
+
+    // (e) a uniform flow equal to the state of the inlet goes through
+    const Out oU = run(b, jet + "[ic]\ndefault = jet\n" +
+                              bc("inlet jet", "farfield jet"),
+                       [](Real, Real) { return Prim{1, 0.3, 0, 1}; }, 2);
+    const Out oV = run(b, jet + "[ic]\ndefault = jet\n" +
+                              bc("massflow jet", "farfield jet"),
+                       [](Real, Real) { return Prim{1, 0.3, 0, 1}; }, 2);
+    double dU = 0;
+    for (const Out* o : {&oU, &oV})
+        for (const Prim& w : o->w)
+            dU = std::max({dU, std::fabs(double(w.rho) - 1),
+                           std::fabs(double(w.u) - 0.3),
+                           std::fabs(double(w.p) - 1)});
+    std::printf("   uniform flow equal to the state, t = 2: largest "
+                "deviation %.2e\n", dU);
+
+    // (f) for the record: an acoustic pulse reaching an inlet (gas moving
+    // to the left at 0.1, inlet on the right)
+    const double c0 = std::sqrt(g);
+    const auto ic = [=](Real x, Real) {
+        const double e = (double(x) - 0.6) / 0.04;
+        const double c = c0 * (1 + 0.01 * std::exp(-e * e));
+        return Prim{Real(std::pow(c / c0, 2 / (g - 1))),
+                    Real(-0.1 + 2 * (c - c0) / (g - 1)), 0,
+                    Real(std::pow(c / c0, 2 * g / (g - 1)))};
+    };
+    double p0 = 0;
+    for (int i = 0; i < b.nx; ++i)
+        p0 = std::max(p0, std::fabs(double(ic(Real((i + 0.5) / b.nx), 0).p) -
+                                    1));
+    const auto back = [&](const char* right) {
+        const Out o = run(b,
+                          std::string(kAmb) +
+                              "[state.f]\nrho = 1\nu = -0.1\nv = 0\np = 1\n" +
+                              bc("farfield f", std::string(right) + " f"),
+                          ic, 0.8);
+        double r = 0;
+        for (const Prim& w : o.w) r = std::max(r, std::fabs(double(w.p) - 1));
+        return r / p0;
+    };
+    const double rI = back("inlet"), rM = back("massflow"),
+                 rF = back("farfield");
+    std::printf("   acoustic pulse reaching the inlet, what comes back / "
+                "amplitude: inlet %.2f | massflow %.2f | farfield %.1e\n",
+                rI, rM, rF);
+
+    const bool ok = sI < 2e-3 && sM < 2e-3 && eP < 5e-3 &&
+                    std::fabs(gM.first) < 1e-3 && std::fabs(g2m) < 1e-3 &&
+                    std::fabs(g2s) < 1e-3 && dU < 2e-5 && rI > 0.5;
+    std::printf("   gates: steady states 2e-3, piston 5e-3, mass let in by "
+                "massflow 1e-3 (one and two gases), uniform flow 2e-5; an "
+                "inlet reflects (> 0.5): %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -548,6 +711,7 @@ int main() {
     ok = blast() && ok;
     ok = twoGas() && ok;
     ok = relaxed() && ok;
+    ok = inlets() && ok;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
