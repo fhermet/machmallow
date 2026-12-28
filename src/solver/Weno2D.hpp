@@ -76,7 +76,14 @@ inline Real weno5(Real v0, Real v1, Real v2, Real v3, Real v4) {
 // the left cell's index, like the MUSCL scratch). Ghosts must be valid.
 // With mu > 0 the central-difference viscous flux is added to each face
 // (2nd-order parabolic term; the convective part stays WENO5+HLLC).
-inline void wenoFluxes(const Grid& g, ScratchW& s, Real mu = 0) {
+// `wall` (optional, size g.q.size()): 2 in the ghost cells of a TIGHT wall
+// of the domain (a viscous wall with options, cf. CaseDef::wallAt). Their
+// faces get the wall flux of the reconstructed interior state (pressure
+// only: no mass, no energy) instead of the Riemann flux against a ghost
+// that is not the mirror of the interior; the viscous flux still reads the
+// ghost values.
+inline void wenoFluxes(const Grid& g, ScratchW& s, Real mu = 0,
+                       const std::uint8_t* wall = nullptr) {
     s.resize(g.q.size());
     using wenodetail::weno5;
 
@@ -102,6 +109,17 @@ inline void wenoFluxes(const Grid& g, ScratchW& s, Real mu = 0) {
                 L.p = std::max(L.p, P_FLOOR);
                 R.rho = std::max(R.rho, RHO_FLOOR);
                 R.p = std::max(R.p, P_FLOOR);
+                if (wall != nullptr) {
+                    const bool wl = wall[id] == 2;
+                    const bool wr = wall[id + std::size_t(str)] == 2;
+                    if (wl != wr) { // wall on one side: its pressure only
+                        const Prim& W = wr ? L : R;
+                        const Real un = xDir ? W.u : W.v;
+                        F[id] = xDir ? wallFluxX(W, wr ? un : -un)
+                                     : wallFluxY(W, wr ? un : -un);
+                        continue;
+                    }
+                }
                 F[id] = xDir ? hllcFluxX(L, R) : hllcFluxY(L, R);
             }
     };
@@ -124,8 +142,10 @@ inline void stepWeno2D(Grid& g, Real dt, ScratchW& s, Fill&& fill,
                        Real mu = 0, const Cons* src = nullptr) {
     s.resize(g.q.size());
     const Real lx = dt / g.dx, ly = dt / g.dy;
-    const auto applyRhs = [&](Real a, Real b) {
-        // q = a*u0 + b*(q + dt*(L(q) + src)) on the interior
+    const auto applyRhs = [&](Real a) {
+        // q = a*u0 + (1-a)*(q + dt*(L(q) + src)) on the interior, written
+        // adv + a (u0 - adv): in fp32 the weights 1/3 and 2/3 sum to
+        // 1 + 3e-8, which would add that much mass at every step
         for (int j = NG; j < NG + g.ny; ++j)
             for (int i = NG; i < NG + g.nx; ++i) {
                 const std::size_t id = g.idx(i, j);
@@ -134,19 +154,19 @@ inline void stepWeno2D(Grid& g, Real dt, ScratchW& s, Fill&& fill,
                     lx * (s.Fx[g.idx(i - 1, j)] - s.Fx[id]) +
                     ly * (s.Fy[g.idx(i, j - 1)] - s.Fy[id]);
                 if (src != nullptr) adv += dt * src[id];
-                g.q[id] = a * s.u0[id] + b * adv;
+                g.q[id] = adv + a * (s.u0[id] - adv);
             }
     };
     s.u0 = g.q;
     fill(g);
     wenoFluxes(g, s, mu);
-    applyRhs(0, 1);
+    applyRhs(0);
     fill(g);
     wenoFluxes(g, s, mu);
-    applyRhs(Real(0.75), Real(0.25));
+    applyRhs(Real(0.75));
     fill(g);
     wenoFluxes(g, s, mu);
-    applyRhs(Real(1.0 / 3.0), Real(2.0 / 3.0));
+    applyRhs(Real(1.0 / 3.0));
 }
 
 // ---- two-gas WENO5 ---------------------------------------------------------
@@ -253,7 +273,7 @@ inline void stepWeno2DY(Grid& g, std::vector<Real>& phi,
     const Real lx = dt / g.dx, ly = dt / g.dy;
     const Real Gmin = std::min(gas.Gamma(0), gas.Gamma(1));
     const Real Gmax = std::max(gas.Gamma(0), gas.Gamma(1));
-    const auto applyRhs = [&](Real a, Real b) {
+    const auto applyRhs = [&](Real a) {
         for (int j = NG; j < NG + g.ny; ++j)
             for (int i = NG; i < NG + g.nx; ++i) {
                 const std::size_t id = g.idx(i, j);
@@ -261,11 +281,11 @@ inline void stepWeno2DY(Grid& g, std::vector<Real>& phi,
                 const std::size_t js = g.idx(i, j - 1);
                 const Cons adv = g.q[id] + lx * (s.Fx[iw] - s.Fx[id]) +
                                  ly * (s.Fy[js] - s.Fy[id]);
-                g.q[id] = a * s.u0[id] + b * adv;
+                g.q[id] = adv + a * (s.u0[id] - adv);
                 const Real phiAdv = phi[id] +
                                     lx * (s.Fpx[iw] - s.Fpx[id]) +
                                     ly * (s.Fpy[js] - s.Fpy[id]);
-                phi[id] = a * s.phi0[id] + b * phiAdv;
+                phi[id] = phiAdv + a * (s.phi0[id] - phiAdv);
                 const Real GmAdv =
                     Gm[id] -
                     lx * (s.Fgx[id] - s.Fgx[iw] -
@@ -273,7 +293,7 @@ inline void stepWeno2DY(Grid& g, std::vector<Real>& phi,
                     ly * (s.Fgy[id] - s.Fgy[js] -
                           Gm[id] * (s.Ssy[id] - s.Ssy[js]));
                 Gm[id] =
-                    std::clamp(a * s.Gm0[id] + b * GmAdv, Gmin, Gmax);
+                    std::clamp(GmAdv + a * (s.Gm0[id] - GmAdv), Gmin, Gmax);
             }
     };
     s.u0 = g.q;
@@ -281,13 +301,13 @@ inline void stepWeno2DY(Grid& g, std::vector<Real>& phi,
     s.Gm0 = Gm;
     fill(g);
     wenoFluxesY(g, phi, Gm, s, gas);
-    applyRhs(0, 1);
+    applyRhs(0);
     fill(g);
     wenoFluxesY(g, phi, Gm, s, gas);
-    applyRhs(Real(0.75), Real(0.25));
+    applyRhs(Real(0.75));
     fill(g);
     wenoFluxesY(g, phi, Gm, s, gas);
-    applyRhs(Real(1.0 / 3.0), Real(2.0 / 3.0));
+    applyRhs(Real(1.0 / 3.0));
 }
 
 } // namespace mm

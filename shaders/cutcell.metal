@@ -23,6 +23,7 @@ struct CCP {
     float dx, dy, dt;
     int stride;    // cells per pool slot (0 for plain kernels)
     float mu, kT;  // dynamic viscosity + heat conductivity (0 = inviscid)
+    uint tight;    // plain grid: its sides that are tight walls (mm::Side)
 };
 
 // Per-cell embedded-boundary moments (matches C++ mm::gpu CCMom).
@@ -88,6 +89,15 @@ inline float4 hllcFluxY(float4 L, float4 R) {
     const float4 f =
         hllcFluxX(float4(L.x, L.z, L.y, L.w), float4(R.x, R.z, R.y, R.w));
     return float4(f.x, f.z, f.y, f.w);
+}
+inline float wallPressure(float4 W, float un);
+// Slip-wall face fluxes (wall normal +x / +y), un = fluid velocity into the
+// wall: what a face of a TIGHT wall of the domain gets (cf. cutCellDcO2).
+inline float4 wallFluxX(float4 W, float un) {
+    return float4(0.0f, wallPressure(W, un), 0.0f, 0.0f);
+}
+inline float4 wallFluxY(float4 W, float un) {
+    return float4(0.0f, 0.0f, wallPressure(W, un), 0.0f);
 }
 inline float wallPressure(float4 W, float un) {
     const float c = soundSpeed(W);
@@ -285,7 +295,8 @@ inline void ccGradBody(device const float4* q, device const float* vol, int vs,
 // left 1, right 2, bottom 4, top 8) — constant reconstruction (ox=0) there.
 // All four for a single grid; an AMR patch passes only its true domain sides,
 // its other edges being sibling seams / coarse-fine (2nd order via exchanged
-// gradient ghosts), as cutCellDcO2's physSides on the CPU.
+// gradient ghosts), as cutCellDcO2's physSides on the CPU. The same bits 4
+// higher: the sides that are tight walls (wall flux on their faces).
 inline void ccFluxXo2Body(device const float4* q, device const CCMom* geo,
                           device const float4* Gdx, device const float4* Gdy,
                           device float4* Fx, constant CCP& P, int base,
@@ -299,7 +310,13 @@ inline void ccFluxXo2Body(device const float4* q, device const CCMom* geo,
     const float4 wL = recon(toPrim(q[id]), Gdx[id], Gdy[id], ox, 0.0f);
     const float4 wR = recon(toPrim(q[id + 1]), Gdx[id + 1], Gdy[id + 1], -ox,
                             0.0f);
-    float4 f = (a * P.dy) * hllcFluxX(wL, wR);
+    const uint tg = sides >> 4;
+    float4 f = (a * P.dy) *
+               ((i < NG && (tg & 1u) != 0u)
+                    ? wallFluxX(wR, -wR.y)
+                    : (i + 1 >= NG + P.nx && (tg & 2u) != 0u)
+                          ? wallFluxX(wL, wL.y)
+                          : hllcFluxX(wL, wR));
     if (P.mu > 0.0f) { // Stokes + Fourier x-face flux
         const float4 a0 = toPrim(q[id]), a1 = toPrim(q[id + 1]);
         const float ux = (a1.y - a0.y) / P.dx;              // normal (central)
@@ -328,7 +345,13 @@ inline void ccFluxYo2Body(device const float4* q, device const CCMom* geo,
     const float4 wB = recon(toPrim(q[id]), Gdx[id], Gdy[id], 0.0f, oy);
     const float4 wT = recon(toPrim(q[id + P.tx]), Gdx[id + P.tx],
                             Gdy[id + P.tx], 0.0f, -oy);
-    float4 f = (a * P.dx) * hllcFluxY(wB, wT);
+    const uint tg = sides >> 4;
+    float4 f = (a * P.dx) *
+               ((j < NG && (tg & 4u) != 0u)
+                    ? wallFluxY(wT, -wT.z)
+                    : (j + 1 >= NG + P.ny && (tg & 8u) != 0u)
+                          ? wallFluxY(wB, wB.z)
+                          : hllcFluxY(wB, wT));
     if (P.mu > 0.0f) { // Stokes + Fourier y-face flux
         const float4 a0 = toPrim(q[id]), a1 = toPrim(q[id + P.tx]);
         const float uy = (a1.y - a0.y) / P.dy;              // normal (central)
@@ -490,7 +513,7 @@ kernel void cc_flux_x_o2(device const float4* q [[buffer(0)]],
                          constant CCP& P [[buffer(5)]],
                          uint2 g [[thread_position_in_grid]]) {
     ccFluxXo2Body(q, geo, Gdx, Gdy, Fx, P, 0, int(g.x) + NG - 1,
-                  int(g.y) + NG, 15u);
+                  int(g.y) + NG, 15u | (P.tight << 4));
 }
 kernel void cc_flux_y_o2(device const float4* q [[buffer(0)]],
                          device const CCMom* geo [[buffer(1)]],
@@ -500,7 +523,7 @@ kernel void cc_flux_y_o2(device const float4* q [[buffer(0)]],
                          constant CCP& P [[buffer(5)]],
                          uint2 g [[thread_position_in_grid]]) {
     ccFluxYo2Body(q, geo, Gdx, Gdy, Fy, P, 0, int(g.x) + NG,
-                  int(g.y) + NG - 1, 15u);
+                  int(g.y) + NG - 1, 15u | (P.tight << 4));
 }
 kernel void cc_dc_o2(device const float4* q [[buffer(0)]],
                      device const CCMom* geo [[buffer(1)]],
@@ -606,6 +629,8 @@ constant int MV_CUT0 = 4;    // cut by the EB on g0 (wall state at centroid)
 constant int MV_CUT1 = 8;    // cut by the EB on g1
 constant int MV_CONSTX = 16; // hi x-face on a physical boundary
 constant int MV_CONSTY = 32; // hi y-face on a physical boundary
+constant int MV_WALLX = 64;  // hi x-face on a tight wall of the domain
+constant int MV_WALLY = 128; // hi y-face on a tight wall of the domain
 
 struct MVP {
     int tx, ty, nx, ny;
@@ -639,7 +664,10 @@ inline void mvFluxXBody(device const float4* q, device const MVMom* M,
     const float4 wL = recon(toPrim(q[id]), Gdx[id], Gdy[id], ox, 0.0f);
     const float4 wR = recon(toPrim(q[id + 1]), Gdx[id + 1], Gdy[id + 1], -ox,
                             0.0f);
-    float4 f = (a * P.dy) * hllcFluxX(wL, wR);
+    float4 f = (a * P.dy) *
+               ((M[id].flags & MV_WALLX)
+                    ? (i < NG ? wallFluxX(wR, -wR.y) : wallFluxX(wL, wL.y))
+                    : hllcFluxX(wL, wR));
     if (P.mu > 0.0f) { // Stokes + Fourier (as ccFluxXo2Body)
         const float4 a0 = toPrim(q[id]), a1 = toPrim(q[id + 1]);
         const float ux = (a1.y - a0.y) / P.dx;
@@ -666,7 +694,10 @@ inline void mvFluxYBody(device const float4* q, device const MVMom* M,
     const float4 wB = recon(toPrim(q[id]), Gdx[id], Gdy[id], 0.0f, oy);
     const float4 wT = recon(toPrim(q[id + P.tx]), Gdx[id + P.tx],
                             Gdy[id + P.tx], 0.0f, -oy);
-    float4 f = (a * P.dx) * hllcFluxY(wB, wT);
+    float4 f = (a * P.dx) *
+               ((M[id].flags & MV_WALLY)
+                    ? (j < NG ? wallFluxY(wT, -wT.z) : wallFluxY(wB, wB.z))
+                    : hllcFluxY(wB, wT));
     if (P.mu > 0.0f) {
         const float4 a0 = toPrim(q[id]), a1 = toPrim(q[id + P.tx]);
         const float uy = (a1.y - a0.y) / P.dy;

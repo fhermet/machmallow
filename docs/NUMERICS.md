@@ -110,6 +110,13 @@ $$\mathbf U^{n+1} = \tfrac13 \mathbf U^n + \tfrac23\big(\mathbf U^{(2)} + \Delta
 
 Requires `NG = 3` ghost rows (wide stencil).
 
+Each stage is coded $\mathbf A + a\,(\mathbf U^n - \mathbf A)$ with
+$\mathbf A = \mathbf U^{(k)} + \Delta t\,L(\mathbf U^{(k)})$, not
+$a\,\mathbf U^n + b\,\mathbf A$: in fp32 the weights $\tfrac13$ and
+$\tfrac23$ sum to $1 + 3\cdot10^{-8}$, and the second form added that
+fraction of the mass at every step (measured: +1.5e-4 over 5000 steps on a
+closed Couette flow, 4e-7 with the first form; held by test 5 of `bc_wall`).
+
 > In 2D, the realized order is capped near 2 by the midpoint face flux (1-point
 > quadrature); order 5 only appears on grid-aligned smooth flow. WENO mainly
 > keeps a **much smaller error constant** (vortex ~6× less dissipated than
@@ -177,8 +184,12 @@ classes); the step gives the wall face the wall flux of the interior
 state, $(0, p^*, 0, 0)$, as for an immersed body (mask 1), and the viscous
 flux reads the ghost values as those of fluid cells. Mass drift of the
 same flow: 2e-6, constant in time. Same arithmetic in the Metal kernels
-(`bc_wall_gpu`). Not done for WENO and cut cells, where these walls stay
-ghost-cell walls.
+(`bc_wall_gpu`). WENO5 takes the same mask (the wall flux of the
+reconstructed interior state); the cut-cell schemes take the tight walls
+side by side (bits of the side mask their fluxes already receive, `MV_WALL*`
+flags for moving bodies). Without a predictor these two only leaked while
+the flow settles (−1.3e-5 on the same flow; 4e-7 and 5e-7 once tight). Not
+done for two gases.
 
 The (convective) wall flux is *not* the HLLC of the mirror state: for a flow
 that is **normal-supersonic** (un > c), HLLC's PVRS wave-speed estimate keeps

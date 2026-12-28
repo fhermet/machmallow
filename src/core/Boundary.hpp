@@ -12,6 +12,14 @@ enum : unsigned {
     SideBottom = 4u,
     SideTop = 8u,
 };
+// A side mask handed to a cut-cell flux routine may also say, 4 bits higher,
+// which of these sides are TIGHT walls (viscous walls with options, cf.
+// CaseDef::tightSides): their faces get the wall flux of the interior state
+// instead of the Riemann flux against a ghost that is not its mirror.
+constexpr unsigned SideTightShift = 4;
+inline unsigned withTightSides(unsigned phys, unsigned tight) {
+    return phys | ((phys & tight) << SideTightShift);
+}
 
 // Zero-gradient (transmissive) ghost fill, one side at a time.
 template <class G>

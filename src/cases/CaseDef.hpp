@@ -733,6 +733,34 @@ public:
                (!periodicY && ((y < y0 && heated(2, x)) ||
                                (y > y0 + ly && heated(3, x))));
     }
+    // The same per side (mm::Side bits), for the cut-cell classes: a side
+    // that is such a wall over its whole length. A side with two conditions
+    // of which one only is such a wall is left out.
+    unsigned tightSides() const {
+        unsigned m = 0;
+        for (int d = 0; d < 4; ++d) {
+            if (d < 2 ? periodicX : periodicY) continue;
+            bool all = true;
+            for (int k = 0; k < (sides_[d].split ? 2 : 1); ++k) {
+                const Spec& sp = k ? sides_[d].b : sides_[d].a;
+                all = all && sp.type == Bc::NoSlip && !sp.wallPlain();
+            }
+            if (all) m |= 1u << d;
+        }
+        return m;
+    }
+    // True if a side has two conditions of which one only is such a wall.
+    bool hasPartTightSide() const {
+        for (int d = 0; d < 4; ++d) {
+            if ((d < 2 ? periodicX : periodicY) || !sides_[d].split) continue;
+            const bool a = sides_[d].a.type == Bc::NoSlip &&
+                           !sides_[d].a.wallPlain();
+            const bool b = sides_[d].b.type == Bc::NoSlip &&
+                           !sides_[d].b.wallPlain();
+            if (a != b) return true;
+        }
+        return false;
+    }
     bool hasTightWalls() const {
         for (int d = 0; d < 4; ++d) {
             if (d < 2 ? periodicX : periodicY) continue;

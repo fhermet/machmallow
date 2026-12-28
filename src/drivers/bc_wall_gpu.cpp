@@ -9,10 +9,16 @@
 // built from the state: the hybrid classes fill them on the CPU. These
 // walls are tight (`wallAt`): mask value 2 on their ghost cells, wall flux
 // in the Metal kernels as on the CPU.
+// The same with WENO5 (AmrGpuML against AmrML) and with cut cells around a
+// square body: at rest (AmrGpuMLCut against AmrML, AmrGpuCut against Amr2)
+// and moving (AmrGpuMLCut against AmrML), where the tight walls are given
+// side by side (`tightSides`).
 
 #include "amr/Amr2.hpp"
 #include "amr/AmrGpu.hpp"
+#include "amr/AmrGpuCut.hpp"
 #include "amr/AmrGpuML.hpp"
+#include "amr/AmrGpuMLCut.hpp"
 #include "amr/AmrML.hpp"
 #include "backend/metal/MetalContext.hpp"
 #include "cases/CaseDef.hpp"
@@ -32,10 +38,12 @@ namespace {
 
 constexpr int N = 32;
 
-// One class pair advanced step by step with the same dt.
+// One class pair advanced step by step with the same dt. `kind`: 0 walls
+// through the mask (`wallAt`), 1 cut cells with the body at rest
+// (`momentFn`), 2 cut cells with the moving body (`bodiesAt`).
 template <class Cpu, class Gpu>
 bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
-             const AmrConfig& cfg) {
+             const AmrConfig& cfg, int kind = 0) {
     Cpu cpu(N, N, 0, 0, 1, 1, cfg);
     Gpu gpu(ctx, N, N, 0, 0, 1, 1, cfg);
     const auto wire = [&](auto& amr) {
@@ -45,7 +53,19 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
         amr.fillPatchPhysical = [&cd](auto& g, double t, unsigned s) {
             cd.fillGhostSides(g, t, s);
         };
-        amr.wallAt = [&cd](Real x, Real y) { return cd.wallAt(x, y); };
+        if (kind == 0) {
+            if constexpr (requires { amr.wallAt; })
+                amr.wallAt = [&cd](Real x, Real y) { return cd.wallAt(x, y); };
+        } else if (kind == 1) {
+            if constexpr (requires { amr.momentFn; })
+                amr.momentFn = [&cd](double xa, double xb, double ya,
+                                     double yb) {
+                    return cd.cutCellMoments(xa, xb, ya, yb);
+                };
+        } else {
+            if constexpr (requires { amr.bodiesAt; })
+                amr.bodiesAt = [&cd](double t) { return cd.bodiesAt(t); };
+        }
         amr.init([](Real, Real) { return toCons(Prim{1, 0, 0, 1}); });
     };
     wire(cpu);
@@ -96,12 +116,13 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
             Tmax = std::max(Tmax, std::fabs(double(w.p / w.rho) - 1));
         }
     std::printf("  %s: %d steps, up to %zu fine patches, largest speed %.3f "
-                "and |T - 1| %.3f at t = 1, mass drift %+.1e\n    state "
-                "%.2e (gate 1e-4), same hierarchy: %s\n",
-                name, steps, fine, umax, Tmax, mass / mass0 - 1, gap,
+                "and |T - 1| %.3f at t = 1", name, steps, fine, umax, Tmax);
+    if (kind == 0) std::printf(", mass drift %+.1e", mass / mass0 - 1);
+    std::printf("\n    state %.2e (gate 1e-4), same hierarchy: %s\n", gap,
                 same ? "yes" : "NO");
+    // with a body the sum above runs over its cells too: no mass gate
     return gap < 1e-4 && same && fine > 0 && umax > 0.1 && Tmax > 0.05 &&
-           std::fabs(mass / mass0 - 1) < 1e-4;
+           (kind != 0 || std::fabs(mass / mass0 - 1) < 1e-4);
 }
 
 } // namespace
@@ -117,6 +138,12 @@ int main() {
            "[bc]\ntop = noslip speed 0.3 T 1.2\nbottom = noslip flux 0.05\n"
            "left = noslip T 0.9\nright = noslip speed -0.2\n";
     const CaseDef cd = CaseDef::parse(Config::load(path));
+    // the same square with a body in the middle, at rest and moving
+    const std::string body = "[solid]\nregion.1 = rect 0.4 0.6 0.4 0.6\n";
+    { std::ofstream f(path, std::ios::app); f << body; }
+    const CaseDef cdB = CaseDef::parse(Config::load(path));
+    { std::ofstream f(path, std::ios::app); f << "velocity.1 = 0.1 0.05\n"; }
+    const CaseDef cdM = CaseDef::parse(Config::load(path));
 
     AmrConfig cfg;
     cfg.blockC = 8;
@@ -132,6 +159,19 @@ int main() {
                 "2 subcycled levels\n");
     bool ok = compare<AmrML, AmrGpuML>(ctx, "AmrGpuML against AmrML", cd, cfg);
     ok = compare<Amr2, AmrGpu>(ctx, "AmrGpu against Amr2", cd, cfg) && ok;
+    AmrConfig w = cfg;
+    w.weno = true;
+    ok = compare<AmrML, AmrGpuML>(ctx, "WENO5, AmrGpuML against AmrML", cd,
+                                  w) && ok;
+    AmrConfig c = cfg;
+    c.cutCell = c.cutCellO2 = true;
+    c.tightSides = cdB.tightSides();
+    ok = compare<AmrML, AmrGpuMLCut>(
+             ctx, "cut cells, AmrGpuMLCut against AmrML", cdB, c, 1) && ok;
+    ok = compare<Amr2, AmrGpuCut>(
+             ctx, "cut cells, AmrGpuCut against Amr2", cdB, c, 1) && ok;
+    ok = compare<AmrML, AmrGpuMLCut>(
+             ctx, "moving body, AmrGpuMLCut against AmrML", cdM, c, 2) && ok;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

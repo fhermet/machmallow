@@ -133,6 +133,7 @@ public:
         : ctx_(ctx), cfg_(cfg), x0_(x0), y0_(y0), nx_(nx), ny_(ny),
           dxc_(lx / nx), dyc_(ly / ny),
           coarse_(ctx, nx, ny, lx / nx, ly / ny), nf_(2 * cfg.blockC) {
+        coarse_.setTightSides(cfg.tightSides);
         assert(nx % cfg.blockC == 0 && ny % cfg.blockC == 0);
         assert(cfg.maxLevels >= 1);
         ptx_ = nf_ + 2 * NG;
@@ -695,15 +696,18 @@ private:
         CutCell2DGpu* dev = &coarse_;
         if (l == 0) {
             us.push_back({coarseRef(), -1, &baseGeo_,
-                          SideLeft | SideRight | SideBottom | SideTop, nullptr,
-                          {}, {}});
+                          withTightSides(SideLeft | SideRight | SideBottom |
+                                             SideTop, cfg_.tightSides),
+                          nullptr, {}, {}});
         } else {
             Level& L = lvls_[l - 1];
             if (L.patches.empty()) return;
             dev = L.pool.get();
             for (Patch& p : L.patches) {
                 us.push_back({patchRef(l, p), p.slot, &p.geo,
-                              domainSides_(l, p), &p, {}, {}});
+                              withTightSides(domainSides_(l, p),
+                                             cfg_.tightSides),
+                              &p, {}, {}});
                 active.push_back(p.slot);
             }
         }
@@ -2260,7 +2264,8 @@ private:
                           nf_ * dyAt_(l), p.geo);
         L.pool->setPoolGeometry(slot, p.geo, x0_ + ci0 * dxAt_(l - 1),
                                 y0_ + cj0 * dyAt_(l - 1));
-        L.pool->setPoolSides(slot, domainSides_(l, p));
+        L.pool->setPoolSides(
+            slot, withTightSides(domainSides_(l, p), cfg_.tightSides));
         return p;
     }
 

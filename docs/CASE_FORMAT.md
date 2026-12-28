@@ -423,12 +423,15 @@ isothermal walls, 9e-5 on the velocity and 7e-5 on the temperature (order
 interior state only; the ghost cells serve the viscous flux). Mass drift
 of the Couette flow: 2e-6 at t = 40 and at t = 80; of the cavity: 2e-5
 over 61000 steps (rounding). Limits:
-- with **WENO or cut cells** (`scheme = weno5`, `solid_method = cutcell`)
-  these walls stay plain ghost-cell walls, which are not exactly tight:
-  the ghost cells are not the mirror of the interior and mass crosses the
-  wall face, at a constant rate that falls as h² (Couette at U = 1.5, μ =
-  0.05, 16 cells: +7.9e-3 of the mass at t = 40, +1.3e-2 at t = 80; a
-  moving lid: −2.6e-4 over t = 1). The runner says so;
+- they are tight with **WENO and cut cells** too (`scheme = weno5`,
+  `solid_method = cutcell`, bodies at rest or moving; Couette flow, 16
+  cells: 4e-7 and 5e-7 for −1.3e-5 as ghost-cell walls). Not with **two
+  gases**, and with cut cells not on a side that has two conditions of
+  which only one is such a wall: there they stay ghost-cell walls and a
+  little mass crosses them while the flow settles. The runner says so;
+- with cut cells on **3 levels and more** the mass drifts for another
+  reason, around the body (lid-driven cavity with a square body, t = 20:
+  2e-6 on 2 levels, 7e-5 on 3, with or without tight walls);
 - constant μ and Pr; the wall velocity and temperature are constants (no
   law in time, no profile); one gas only (`mu > 0` excludes `[species]`);
 - on `backend = hybrid` these ghosts are filled on the CPU.

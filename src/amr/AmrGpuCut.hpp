@@ -64,6 +64,7 @@ public:
                 (ly / ny) / 2),
           nbx_(nx / cfg.blockC), nby_(ny / cfg.blockC),
           blockOf_(std::size_t(nbx_) * nby_, -1) {
+        coarse_.setTightSides(cfg.tightSides);
         assert(nx % cfg.blockC == 0 && ny % cfg.blockC == 0);
         nf_ = 2 * cfg.blockC;
         ptx_ = nf_ + 2 * NG;
@@ -893,6 +894,10 @@ private:
                           nf_ * (dxc_ / 2), nf_ * (dyc_ / 2));
         pool_.setPoolGeometry(slot, p.geo, x0_ + p.ci0 * dxc_,
                               y0_ + p.cj0 * dyc_);
+        // physical sides of the patch (constant reconstruction there, as
+        // Amr2 does) and, among them, the tight walls
+        pool_.setPoolSides(
+            slot, withTightSides(domainSides(p), cfg_.tightSides));
         return p;
     }
 

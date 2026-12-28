@@ -730,14 +730,22 @@ int main(int argc, char** argv) {
 
         // Common ghost-fill wiring, applied to any AMR instance.
         // Viscous walls with options (noslip speed / T / flux) are made tight
-        // by the classes that step with the masked MUSCL scheme; elsewhere
-        // (WENO, cut cells, two gases) they stay ghost-cell walls.
-        const bool tightWalls = cd.hasTightWalls() && !acfg.weno &&
-                                !acfg.species && !cutCell && !moving;
-        if (cd.hasTightWalls() && !tightWalls)
+        // tight: MUSCL and WENO through the mask of the class (`wallAt`,
+        // face by face), cut cells side by side (`tightSides`: a side with
+        // two conditions of which one only is such a wall stays a ghost-cell
+        // wall). Not with two gases.
+        const bool tightWalls = cd.hasTightWalls() && !acfg.species &&
+                                !cutCell;
+        if (cutCell && !acfg.species) acfg.tightSides = cd.tightSides();
+        if (cd.hasTightWalls() &&
+            (acfg.species || (cutCell && cd.hasPartTightSide())))
             std::printf("note: walls with options (noslip speed / T / flux) "
-                        "are not made tight with WENO or cut cells: a little "
-                        "mass crosses them (cf. docs/CASE_FORMAT.md)\n");
+                        "are not made tight %s: a little mass crosses them "
+                        "(cf. docs/CASE_FORMAT.md)\n",
+                        acfg.species
+                            ? "with two gases"
+                            : "with cut cells on a side that has two "
+                              "conditions");
         const auto wireWalls = [&cd, tightWalls](auto& amr) {
             if constexpr (requires { amr.wallAt; })
                 if (tightWalls)

@@ -37,6 +37,10 @@ struct AmrConfig {
     // tag nothing (the bodies are still followed). The part of the domain
     // outside the box stays at the base resolution: a cheap buffer between
     // the region of interest and the sides. x1 <= x0: no box.
+    // Cut cells: sides of the domain (mm::Side bits) that are tight walls,
+    // i.e. viscous walls with options (CaseDef::tightSides). Their faces get
+    // the wall flux. The other schemes use the `wallAt` hook instead.
+    unsigned tightSides = 0;
     Real tagBox[4] = {0, 0, 0, 0};
     bool inTagBox(Real x, Real y) const {
         return tagBox[1] <= tagBox[0] ||
@@ -525,7 +529,9 @@ private:
             for (std::size_t k = 0; k < np; ++k)
                 pDc_[k] = cutCellDcO2(patches[k].grid, patches[k].geo,
                                       pGrad_[k], pFx_[k], pFy_[k],
-                                      domainSides(patches[k]), cfg_.mu);
+                                      withTightSides(domainSides(patches[k]),
+                                                     cfg_.tightSides),
+                                      cfg_.mu);
         } else {
             for (std::size_t k = 0; k < np; ++k)
                 pDc_[k] = cutCellDc(patches[k].grid, patches[k].geo, pFx_[k],
@@ -559,7 +565,9 @@ private:
             }
         std::vector<Cons> Dc =
             cutCellDcO2(coarse, coarseGeo_, grad, cutFxC_, cutFyC_,
-                        SideLeft | SideRight | SideBottom | SideTop, cfg_.mu);
+                        withTightSides(SideLeft | SideRight | SideBottom |
+                                           SideTop, cfg_.tightSides),
+                        cfg_.mu);
         if (!cfg_.periodicX) return cutCellHybridD(coarse, coarseGeo_, Dc);
         for (int j = NG; j < NG + ny; ++j)
             for (int k = 0; k < NG; ++k) {
