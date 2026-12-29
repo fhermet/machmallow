@@ -1152,6 +1152,7 @@ kernel void rk_update_pool(device float4* q [[buffer(0)]],
 inline void wenoFluxYBody(device const float4* q, device const float2* sc,
                           device float4* F, device float4* FA,
                           device float4* sF, device float4* sFA,
+                          device const uchar* wall,
                           constant Params& P, int base, int i, int j,
                           int str, bool xDir) {
     const int id = base + j * P.tx + i;
@@ -1182,7 +1183,16 @@ inline void wenoFluxYBody(device const float4* q, device const float2* sc,
                            Gmin, Gmax);
     float ss = 0.0f;
     float4 f;
-    if (xDir) {
+    // tight wall of the domain (mask value 2 on one side): its pressure
+    // only, with the gamma of the interior face state (CPU wenoFluxesY)
+    const bool wl = wall[id] == 2, wr = wall[id + str] == 2;
+    if (wl != wr) {
+        const float4 W = wr ? L : R;
+        const float un = xDir ? W.y : W.z;
+        const float ps = wallPressureG(W, wr ? un : -un,
+                                       1.0f + 1.0f / (wr ? GL : GR));
+        f = xDir ? float4(0.0f, ps, 0.0f, 0.0f) : float4(0.0f, 0.0f, ps, 0.0f);
+    } else if (xDir) {
         f = hllcFluxXG(L, 1.0f + 1.0f / GL, R, 1.0f + 1.0f / GR, ss);
     } else {
         const float4 Lr = float4(L.x, L.z, L.y, L.w);
@@ -1191,9 +1201,13 @@ inline void wenoFluxYBody(device const float4* q, device const float2* sc,
             hllcFluxXG(Lr, 1.0f + 1.0f / GL, Rr, 1.0f + 1.0f / GR, ss);
         f = float4(fr.x, fr.z, fr.y, fr.w);
     }
-    F[id] = f;
     const float Fp = f.x * (f.x > 0.0f ? YL : YR);
     const float Fg = ss * (ss > 0.0f ? GL : GR);
+    // viscous flux of the one-gas scheme (after the species flux, which
+    // follows the convective mass flux only)
+    if (P.mu > 0.0f)
+        f += xDir ? viscFluxXFree(q, P, id) : viscFluxYFree(q, P, id);
+    F[id] = f;
     sF[id] = float4(Fp, ss, Fg, 0.0f);
     FA[id] = (P.rks == 0 ? float4(0.0f) : FA[id]) + P.rkw * f;
     sFA[id] = (P.rks == 0 ? float4(0.0f) : sFA[id]) +
@@ -1234,10 +1248,11 @@ kernel void weno_flux_x_y(device const float4* q [[buffer(0)]],
                           device float4* FxA [[buffer(3)]],
                           device float4* sFx [[buffer(4)]],
                           device float4* sFxA [[buffer(5)]],
-                          constant Params& P [[buffer(6)]],
+                          device const uchar* wall [[buffer(6)]],
+                          constant Params& P [[buffer(7)]],
                           uint2 g [[thread_position_in_grid]])
 {
-    wenoFluxYBody(q, sc, Fx, FxA, sFx, sFxA, P, 0, int(g.x) + NG - 1,
+    wenoFluxYBody(q, sc, Fx, FxA, sFx, sFxA, wall, P, 0, int(g.x) + NG - 1,
                   int(g.y) + NG, 1, true);
 }
 
@@ -1247,10 +1262,11 @@ kernel void weno_flux_y_y(device const float4* q [[buffer(0)]],
                           device float4* FyA [[buffer(3)]],
                           device float4* sFy [[buffer(4)]],
                           device float4* sFyA [[buffer(5)]],
-                          constant Params& P [[buffer(6)]],
+                          device const uchar* wall [[buffer(6)]],
+                          constant Params& P [[buffer(7)]],
                           uint2 g [[thread_position_in_grid]])
 {
-    wenoFluxYBody(q, sc, Fy, FyA, sFy, sFyA, P, 0, int(g.x) + NG,
+    wenoFluxYBody(q, sc, Fy, FyA, sFy, sFyA, wall, P, 0, int(g.x) + NG,
                   int(g.y) + NG - 1, P.tx, false);
 }
 
@@ -1275,11 +1291,12 @@ kernel void weno_flux_x_y_pool(device const float4* q [[buffer(0)]],
                                device float4* FxA [[buffer(3)]],
                                device float4* sFx [[buffer(4)]],
                                device float4* sFxA [[buffer(5)]],
-                               constant Params& P [[buffer(6)]],
-                               device const uint* slots [[buffer(7)]],
+                               device const uchar* wall [[buffer(6)]],
+                               constant Params& P [[buffer(7)]],
+                               device const uint* slots [[buffer(8)]],
                                uint3 g [[thread_position_in_grid]])
 {
-    wenoFluxYBody(q, sc, Fx, FxA, sFx, sFxA, P,
+    wenoFluxYBody(q, sc, Fx, FxA, sFx, sFxA, wall, P,
                   int(slots[g.z]) * P.stride, int(g.x) + NG - 1,
                   int(g.y) + NG, 1, true);
 }
@@ -1290,11 +1307,12 @@ kernel void weno_flux_y_y_pool(device const float4* q [[buffer(0)]],
                                device float4* FyA [[buffer(3)]],
                                device float4* sFy [[buffer(4)]],
                                device float4* sFyA [[buffer(5)]],
-                               constant Params& P [[buffer(6)]],
-                               device const uint* slots [[buffer(7)]],
+                               device const uchar* wall [[buffer(6)]],
+                               constant Params& P [[buffer(7)]],
+                               device const uint* slots [[buffer(8)]],
                                uint3 g [[thread_position_in_grid]])
 {
-    wenoFluxYBody(q, sc, Fy, FyA, sFy, sFyA, P,
+    wenoFluxYBody(q, sc, Fy, FyA, sFy, sFyA, wall, P,
                   int(slots[g.z]) * P.stride, int(g.x) + NG,
                   int(g.y) + NG - 1, P.tx, false);
 }

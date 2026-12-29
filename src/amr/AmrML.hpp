@@ -920,8 +920,10 @@ private:
                     const cutcell::Geometry& geo = end ? u.s->M.g1 : u.s->M.g0;
                     std::vector<Cons> dS;
                     d = moving::rateG(*u.g, *u.phi, *u.Gm, gas_, u.s->M, geo,
-                                      o2 ? u.grad : nullptr, u.sides, u.Fx,
-                                      u.Fy, u.Fpx, u.Fpy, dS, pw);
+                                      o2 ? u.grad : nullptr,
+                                      withTightSides(u.sides,
+                                                     cfg_.tightSides),
+                                      u.Fx, u.Fy, u.Fpx, u.Fpy, dS, pw);
                     moving::injectG(*u.g, *u.phi, *u.Gm, gas_, u.s->M, geo,
                                     o2 ? u.grad : nullptr, u.s->inj,
                                     injectState, injectY, d, dS);
@@ -1652,7 +1654,8 @@ private:
                 std::vector<Cons>& u0, std::vector<Real>& phi0,
                 std::vector<Real>& Gm0, std::vector<Cons>& Fxa,
                 std::vector<Cons>& Fya, std::vector<Real>& Fpxa,
-                std::vector<Real>& Fpya, const St& st, bool first) {
+                std::vector<Real>& Fpya, const St& st, bool first,
+                const std::uint8_t* wall) {
                 if (first) {
                     u0 = g.q;
                     phi0 = phi;
@@ -1662,7 +1665,7 @@ private:
                     Fpxa.assign(g.q.size(), Real(0));
                     Fpya.assign(g.q.size(), Real(0));
                 }
-                wenoFluxesY(g, phi, Gm, scratchWY_, gas_);
+                wenoFluxesY(g, phi, Gm, scratchWY_, gas_, cfg_.mu, wall);
                 const ScratchWY& w = scratchWY_;
                 const Real lx = dt / g.dx, ly = dt / g.dy;
                 for (int j = NG - 1; j < NG + g.ny; ++j)
@@ -1714,12 +1717,12 @@ private:
                 if (l == 0)
                     stageGridY(base, basePhi_, baseGm_, rkB0_, rkPhiB0_,
                                rkGmB0_, wFxB_, wFyB_, wFpxB_, wFpyB_, st,
-                               s == 0);
+                               s == 0, coarseSolid_());
                 else
                     for (Patch& p : lvls_[l - 1].patches)
                         stageGridY(p.grid, p.phi, p.Gmf, p.rk0, p.rkPhi0,
                                    p.rkGm0, p.Fx, p.Fy, p.Fpx, p.Fpy, st,
-                                   s == 0);
+                                   s == 0, psolid_(p));
             } else if (l == 0) {
                 stageGrid(base, rkB0_, wFxB_, wFyB_, st, s == 0,
                           coarseSolid_());

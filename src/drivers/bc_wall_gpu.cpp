@@ -13,9 +13,11 @@
 // square body: at rest (AmrGpuMLCut against AmrML, AmrGpuCut against Amr2)
 // and moving (AmrGpuMLCut against AmrML), where the tight walls are given
 // side by side (`tightSides`).
-// And with two gases (MUSCL, gas 2 in the right half, same gamma): the
-// two-gas flux kernels read the same mask; the mass of gas 2 and Gamma are
-// compared too.
+// And with two gases (MUSCL and WENO5, gas 2 in the right half, same gamma):
+// the two-gas flux kernels read the same mask; the mass of gas 2 and Gamma
+// are compared too. Two gases with cut cells are Euler only: there the gas
+// is set in motion by a pressure jump, around the body at rest (lock-step)
+// and moving (masses only).
 
 #include "amr/Amr2.hpp"
 #include "amr/AmrGpu.hpp"
@@ -43,7 +45,12 @@ constexpr int N = 32;
 
 // One class pair advanced step by step with the same dt. `kind`: 0 walls
 // through the mask (`wallAt`), 1 cut cells with the body at rest
-// (`momentFn`), 2 cut cells with the moving body (`bodiesAt`).
+// (`momentFn`), 2 cut cells with the moving body (`bodiesAt`); 3 to 5:
+// cut cells in Euler with two gases, set in motion by a pressure jump (the
+// mass is the one of the fluid, `totalMass`): 3 gated like the others, 4
+// only the masses are gated (moving body: the CPU/GPU gap of a body moving
+// in Euler is older than these walls, cf. ROADMAP), 5 the witness, walls
+// not tight: passes if mass does cross them.
 template <class Cpu, class Gpu>
 bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
              const AmrConfig& cfg, int kind = 0) {
@@ -65,11 +72,14 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
                                      double yb) {
                     return cd.cutCellMoments(xa, xb, ya, yb);
                 };
-        } else {
+        } else { // the two-gas cut cells go through the moving path
             if constexpr (requires { amr.bodiesAt; })
                 amr.bodiesAt = [&cd](double t) { return cd.bodiesAt(t); };
         }
-        const auto ic = [](Real, Real) { return toCons(Prim{1, 0, 0, 1}); };
+        const auto ic = [kind](Real x, Real) {
+            return toCons(Prim{1, 0, 0, kind >= 3 && x > Real(0.5)
+                                            ? Real(1.5) : Real(1)});
+        };
         const auto icY = [](Real x, Real) { // gas 2 in the right half
             return x > Real(0.5) ? Real(1) : Real(0);
         };
@@ -91,6 +101,7 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
         else return a.patches.size();
     };
 
+    const double tm0 = kind >= 3 ? double(cpu.totalMass()) : 1;
     double gap = 0, t = 0, umax = 0, Tmax = 0, mass = 0, mass0 = 0;
     double massG = 0; // the same sum on the GPU class
     bool gases = false; // the two-gas fields have been compared
@@ -119,7 +130,19 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
                      std::fabs(double(a.my) - double(c.my)) / double(a.rho),
                      std::fabs(double(a.E) - double(c.E)) / double(a.E)});
                 // two gases: mass of gas 2 and Gamma = 1 / (gamma - 1) too
-                if constexpr (requires { cpu.basePhi(); gpu.baseS(); })
+                if constexpr (requires { cpu.basePhi(); gpu.baseScalars(); }) {
+                    if (cfg.species) { // Cons{phi, Gamma, 0, 0}
+                        const std::size_t id = b.idx(i, j);
+                        const Cons& s = gpu.baseScalars()[id];
+                        gap = std::max(
+                            {gap,
+                             std::fabs(double(cpu.basePhi()[id]) -
+                                       double(s.rho)) / double(a.rho),
+                             std::fabs(double(cpu.baseGm()[id]) -
+                                       double(s.mx)) / double(s.mx)});
+                        gases = true;
+                    }
+                } else if constexpr (requires { cpu.basePhi(); gpu.baseS(); })
                     if (cfg.species) {
                         const std::size_t id = b.idx(i, j);
                         const auto& s = gpu.baseS()[id];
@@ -151,8 +174,18 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
     if (cfg.species)
         std::printf(gases ? " (gas 2 and Gamma compared too)"
                           : " (TWO-GAS FIELDS NOT COMPARED)");
-    std::printf("\n    state %.2e (gate 1e-4), same hierarchy: %s\n", gap,
-                same ? "yes" : "NO");
+    double tmC = 0, tmG = 0;
+    if (kind >= 3) {
+        tmC = double(cpu.totalMass()) / tm0 - 1;
+        tmG = double(gpu.totalMass()) / tm0 - 1;
+        std::printf(", fluid mass drift %+.1e (GPU %+.1e)", tmC, tmG);
+    }
+    std::printf("\n    state %.2e (%s), same hierarchy: %s\n", gap,
+                kind >= 4 ? "not gated" : "gate 1e-4", same ? "yes" : "NO");
+    if (kind == 5) return std::fabs(tmC) > 1e-4 && std::fabs(tmG) > 1e-4;
+    if (kind >= 3)
+        return (kind == 4 || gap < 1e-4) && same && fine > 0 && umax > 0.1 &&
+               gases && std::fabs(tmC) < 1e-6 && std::fabs(tmG) < 1e-6;
     // with a body the sum above runs over its cells too: no mass gate
     return gap < 1e-4 && same && fine > 0 && umax > 0.1 && Tmax > 0.05 &&
            (!cfg.species || gases) &&
@@ -202,6 +235,9 @@ int main() {
     y.species = true;
     ok = compare<AmrML, AmrGpuML>(ctx, "two gases, AmrGpuML against AmrML", cd,
                                   y) && ok;
+    y.weno = true;
+    ok = compare<AmrML, AmrGpuML>(ctx, "two gases, WENO5, AmrGpuML against "
+                                  "AmrML", cd, y) && ok;
     AmrConfig c = cfg;
     c.cutCell = c.cutCellO2 = true;
     c.tightSides = cdB.tightSides();
@@ -211,6 +247,18 @@ int main() {
              ctx, "cut cells, AmrGpuCut against Amr2", cdB, c, 1) && ok;
     ok = compare<AmrML, AmrGpuMLCut>(
              ctx, "moving body, AmrGpuMLCut against AmrML", cdM, c, 2) && ok;
+    c.species = true; // two gases with cut cells: Euler only
+    c.mu = 0;
+    std::printf("Euler, two gases, cut cells, pressure jump (fluid mass gate "
+                "1e-6)\n");
+    ok = compare<AmrML, AmrGpuMLCut>(
+             ctx, "body at rest, AmrGpuMLCut against AmrML", cdB, c, 3) && ok;
+    ok = compare<AmrML, AmrGpuMLCut>(
+             ctx, "moving body (state gap for the record)", cdM, c, 4) && ok;
+    c.tightSides = 0;
+    ok = compare<AmrML, AmrGpuMLCut>(
+             ctx, "body at rest, walls left as ghost cells (witness: mass "
+             "crosses them)", cdB, c, 5) && ok;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

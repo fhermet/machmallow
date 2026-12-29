@@ -187,6 +187,7 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
     const Real hx = Real(0.5) * dx, hy = Real(0.5) * dy;
     const ScalarBounds B(gas);
     const Real Gmin = B.Glo, Gmax = B.Ghi;
+    const unsigned tight = physSides >> SideTightShift;
     const auto ax = [&](int i, int j) -> Real {
         if (!alive(M, i, j) || !alive(M, i + 1, j)) return 0;
         return M.avg.at(i, j).apXhi;
@@ -226,8 +227,12 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
 
     std::vector<Cons> dU(g.q.size(), Cons{0, 0, 0, 0});
     // one face between the cells (i,j) and (i+di,j+dj), aperture*length `al`
+    // `tw`: the face lies on a tight wall of the domain, the ghost cell
+    // being the lower one (-1) or the upper one (+1): wall pressure of the
+    // interior state with its own gamma, nothing else (as moving::rate)
     const auto face = [&](int i, int j, int di, int dj, Real al, bool wall,
-                          std::vector<Cons>* F, std::vector<Real>* Fp) {
+                          int tw, std::vector<Cons>* F,
+                          std::vector<Real>* Fp) {
         const int i1 = i + di, j1 = j + dj;
         const std::size_t a = g.idx(i, j), b = g.idx(i1, j1);
         const Real o = wall ? Real(0) : (di ? hx : hy);
@@ -239,11 +244,20 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
         const Real GR =
             std::clamp(Gm[b] - h * slope(Gof, i1, j1, di, dj), Gmin, Gmax);
         Real ss = 0;
-        const Cons f =
-            al * (di ? hllcFluxXG(state(i, j, o, 0), 1 + 1 / GL,
-                                  state(i1, j1, -o, 0), 1 + 1 / GR, &ss)
-                     : hllcFluxYG(state(i, j, 0, o), 1 + 1 / GL,
-                                  state(i1, j1, 0, -o), 1 + 1 / GR, &ss));
+        Cons f;
+        if (tw != 0) {
+            const Prim w = tw > 0 ? state(i, j, di ? o : 0, di ? 0 : o)
+                                  : state(i1, j1, di ? -o : 0, di ? 0 : -o);
+            const Real un = di ? w.u : w.v;
+            const Real ps = al * wallPressureG(w, tw > 0 ? un : -un,
+                                               1 + 1 / (tw > 0 ? GL : GR));
+            f = di ? Cons{0, ps, 0, 0} : Cons{0, 0, ps, 0};
+        } else {
+            f = al * (di ? hllcFluxXG(state(i, j, o, 0), 1 + 1 / GL,
+                                      state(i1, j1, -o, 0), 1 + 1 / GR, &ss)
+                         : hllcFluxYG(state(i, j, 0, o), 1 + 1 / GL,
+                                      state(i1, j1, 0, -o), 1 + 1 / GR, &ss));
+        }
         const Real fp = f.rho * (f.rho > 0 ? YL : YR);
         const Real s = al * ss, Gf = ss > 0 ? GL : GR;
         if (F) (*F)[a] = f;
@@ -261,7 +275,10 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
             if (a <= tiny) continue;
             const bool wall = (i < NG && (physSides & SideLeft)) ||
                               (i + 1 >= NG + g.nx && (physSides & SideRight));
-            face(i, j, 1, 0, a * dy, wall, Fx, Fpx);
+            const int tw = i < NG && (tight & SideLeft)
+                               ? -1
+                               : i + 1 >= NG + g.nx && (tight & SideRight);
+            face(i, j, 1, 0, a * dy, wall, tw, Fx, Fpx);
         }
     for (int i = NG; i < NG + g.nx; ++i)
         for (int j = NG - 1; j < NG + g.ny; ++j) {
@@ -269,7 +286,10 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
             if (a <= tiny) continue;
             const bool wall = (j < NG && (physSides & SideBottom)) ||
                               (j + 1 >= NG + g.ny && (physSides & SideTop));
-            face(i, j, 0, 1, a * dx, wall, Fy, Fpy);
+            const int tw = j < NG && (tight & SideBottom)
+                               ? -1
+                               : j + 1 >= NG + g.ny && (tight & SideTop);
+            face(i, j, 0, 1, a * dx, wall, tw, Fy, Fpy);
         }
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i) {

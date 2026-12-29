@@ -1193,7 +1193,7 @@ inline void mvFaceG(device const float4* q, device const MVMom* M,
                     device const float4* Gdx, device const float4* Gdy,
                     device const float4* S, device float4* F,
                     device float4* FS, constant MVP& P, int id, int st,
-                    float al, bool cst) {
+                    float al, bool cst, int tw) {
     const bool x = st == 1;
     const float o = cst ? 0.0f : 0.5f * (x ? P.dx : P.dy);
     const float h = cst ? 0.0f : P.sHalf;
@@ -1208,9 +1208,18 @@ inline void mvFaceG(device const float4* q, device const MVMom* M,
     const float4 wR = recon(toPrimG(q[id + st], S[id + st].y), Gdx[id + st],
                             Gdy[id + st], x ? -o : 0.0f, x ? 0.0f : -o);
     float ss = 0.0f;
-    const float4 f =
-        al * (x ? hllcFluxXG(wL, 1.0f + 1.0f / GL, wR, 1.0f + 1.0f / GR, ss)
-                : hllcFluxYG(wL, 1.0f + 1.0f / GL, wR, 1.0f + 1.0f / GR, ss));
+    float4 f;
+    if (tw != 0) { // tight wall of the domain: ghost below (-1) or above
+        const float4 w = tw > 0 ? wL : wR;
+        const float un = x ? w.y : w.z;
+        const float ps = al * wallPressureG(w, tw > 0 ? un : -un,
+                                            1.0f + 1.0f / (tw > 0 ? GL : GR));
+        f = x ? float4(0.0f, ps, 0.0f, 0.0f) : float4(0.0f, 0.0f, ps, 0.0f);
+    } else {
+        f = al *
+            (x ? hllcFluxXG(wL, 1.0f + 1.0f / GL, wR, 1.0f + 1.0f / GR, ss)
+               : hllcFluxYG(wL, 1.0f + 1.0f / GL, wR, 1.0f + 1.0f / GR, ss));
+    }
     F[id] = f;
     FS[id] = float4(f.x * (f.x > 0.0f ? YL : YR), al * ss,
                     ss > 0.0f ? GL : GR, 0.0f);
@@ -1224,7 +1233,8 @@ inline void mvFluxXGBody(device const float4* q, device const MVMom* M,
     const float a = M[id].ax;
     if (a <= TINY) { Fx[id] = float4(0.0f); FSx[id] = float4(0.0f); return; }
     mvFaceG(q, M, Gdx, Gdy, S, Fx, FSx, P, id, 1, a * P.dy,
-            (M[id].flags & MV_CONSTX) != 0);
+            (M[id].flags & MV_CONSTX) != 0,
+            (M[id].flags & MV_WALLX) ? (i < NG ? -1 : 1) : 0);
 }
 inline void mvFluxYGBody(device const float4* q, device const MVMom* M,
                          device const float4* Gdx, device const float4* Gdy,
@@ -1235,7 +1245,8 @@ inline void mvFluxYGBody(device const float4* q, device const MVMom* M,
     const float a = M[id].ay;
     if (a <= TINY) { Fy[id] = float4(0.0f); FSy[id] = float4(0.0f); return; }
     mvFaceG(q, M, Gdx, Gdy, S, Fy, FSy, P, id, P.tx, a * P.dx,
-            (M[id].flags & MV_CONSTY) != 0);
+            (M[id].flags & MV_CONSTY) != 0,
+            (M[id].flags & MV_WALLY) ? (j < NG ? -1 : 1) : 0);
 }
 // Extensive rates of the state (dU) and of the scalars (dS): face balance,
 // moving wall, and Gamma times the volume the wall frees (the sums are

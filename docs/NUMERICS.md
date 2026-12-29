@@ -192,8 +192,9 @@ the flow settles (−1.3e-5 on the same flow; 4e-7 and 5e-7 once tight). The
 two-gas MUSCL step takes the mask too: the wall pressure is solved with the
 $\gamma = 1 + 1/\Gamma$ of the interior face state, and the fluxes of the mass
 of gas 2 and of $\Gamma$ are zero there (contact at rest); 2e-6 on the same
-flow for 8e-3 as ghost-cell walls. Not done for two gases under WENO or cut
-cells.
+flow for 8e-3 as ghost-cell walls. The two-gas WENO5 fluxes do the same
+(and carry the viscous flux of the one-gas scheme), and the two-gas cut-cell
+balance takes the tight sides like the one-gas one.
 
 The (convective) wall flux is *not* the HLLC of the mirror state: for a flow
 that is **normal-supersonic** (un > c), HLLC's PVRS wave-speed estimate keeps
