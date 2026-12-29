@@ -232,6 +232,13 @@ inline float wallProbeDistance(float ox, float oy, float nx, float ny,
                                float dx) {
     return max(-(ox * nx + oy * ny), 0.5f * dx);
 }
+// Barth-Jespersen factor of the excursion d between the bounds `up` (>= tol)
+// and `dn` (<= -tol), tolerance included.
+inline float bjLim(float d, float up, float dn, float tol) {
+    if (d > tol) return min(1.0f, up / d);
+    if (d < -tol) return min(1.0f, dn / d);
+    return 1.0f;
+}
 inline void ccGradBody(device const float4* q, device const float* vol, int vs,
                        int vo, device float4* Gdx, device float4* Gdy,
                        int tx, float dx, float dy, int base, int i, int j) {
@@ -270,20 +277,25 @@ inline void ccGradBody(device const float4* q, device const float* vol, int vs,
                     : min(whi[c], wlo[c]);
             const float tol = 2e-6f * scale +
                               0.02f * min(whi[c] - wlo[c], 0.25f * scale);
-            float phi = 1.0f;
-            for (int dj = -1; dj <= 1; ++dj)
-                for (int di = -1; di <= 1; ++di) {
-                    if (di == 0 && dj == 0) continue;
-                    const int nb = id + dj * tx + di;
-                    if (vol[nb * vs + vo] <= TINY) continue;
-                    const float d = gx * (float(di) * dx) +
-                                    gy * (float(dj) * dy);
-                    float lim = 1.0f;
-                    if (d > tol) lim = min(1.0f, (whi[c] - wc[c] + tol) / d);
-                    else if (d < -tol) lim = min(1.0f, (wlo[c] - wc[c] - tol) / d);
-                    phi = min(phi, lim);
-                }
-            gdx[c] = phi * gx; gdy[c] = phi * gy;
+            // direction by direction, then the diagonals (cf. lsqGradients)
+            const float up = whi[c] - wc[c] + tol, dn = wlo[c] - wc[c] - tol;
+            const bool xm = vol[(id - 1) * vs + vo] > TINY;
+            const bool xp = vol[(id + 1) * vs + vo] > TINY;
+            const bool ym = vol[(id - tx) * vs + vo] > TINY;
+            const bool yp = vol[(id + tx) * vs + vo] > TINY;
+            const float ex = gx * dx, ey = gy * dy;
+            float px = 1.0f, py = 1.0f;
+            if (xp || !xm) px = min(px, bjLim(ex, up, dn, tol));
+            if (xm || !xp) px = min(px, bjLim(-ex, up, dn, tol));
+            if (yp || !ym) py = min(py, bjLim(ey, up, dn, tol));
+            if (ym || !yp) py = min(py, bjLim(-ey, up, dn, tol));
+            float pd = 1.0f;
+            for (int dj = -1; dj <= 1; dj += 2)
+                for (int di = -1; di <= 1; di += 2)
+                    if (vol[(id + dj * tx + di) * vs + vo] > TINY)
+                        pd = min(pd, bjLim(px * ex * float(di) +
+                                           py * ey * float(dj), up, dn, tol));
+            gdx[c] = (px * pd) * gx; gdy[c] = (py * pd) * gy;
         }
     }
     Gdx[id] = gdx; Gdy[id] = gdy;
@@ -1153,20 +1165,25 @@ inline void mvGradGBody(device const float4* q, device const float* vol,
                     : min(whi[c], wlo[c]);
             const float tol = 2e-6f * scale +
                               0.02f * min(whi[c] - wlo[c], 0.25f * scale);
-            float phi = 1.0f;
-            for (int dj = -1; dj <= 1; ++dj)
-                for (int di = -1; di <= 1; ++di) {
-                    if (di == 0 && dj == 0) continue;
-                    const int nb = id + dj * tx + di;
-                    if (vol[nb * vs + vo] <= TINY) continue;
-                    const float d = gx * (float(di) * dx) +
-                                    gy * (float(dj) * dy);
-                    float lim = 1.0f;
-                    if (d > tol) lim = min(1.0f, (whi[c] - wc[c] + tol) / d);
-                    else if (d < -tol) lim = min(1.0f, (wlo[c] - wc[c] - tol) / d);
-                    phi = min(phi, lim);
-                }
-            gdx[c] = phi * gx; gdy[c] = phi * gy;
+            // direction by direction, then the diagonals (cf. lsqGradients)
+            const float up = whi[c] - wc[c] + tol, dn = wlo[c] - wc[c] - tol;
+            const bool xm = vol[(id - 1) * vs + vo] > TINY;
+            const bool xp = vol[(id + 1) * vs + vo] > TINY;
+            const bool ym = vol[(id - tx) * vs + vo] > TINY;
+            const bool yp = vol[(id + tx) * vs + vo] > TINY;
+            const float ex = gx * dx, ey = gy * dy;
+            float px = 1.0f, py = 1.0f;
+            if (xp || !xm) px = min(px, bjLim(ex, up, dn, tol));
+            if (xm || !xp) px = min(px, bjLim(-ex, up, dn, tol));
+            if (yp || !ym) py = min(py, bjLim(ey, up, dn, tol));
+            if (ym || !yp) py = min(py, bjLim(-ey, up, dn, tol));
+            float pd = 1.0f;
+            for (int dj = -1; dj <= 1; dj += 2)
+                for (int di = -1; di <= 1; di += 2)
+                    if (vol[(id + dj * tx + di) * vs + vo] > TINY)
+                        pd = min(pd, bjLim(px * ex * float(di) +
+                                           py * ey * float(dj), up, dn, tol));
+            gdx[c] = (px * pd) * gx; gdy[c] = (py * pd) * gy;
         }
     }
     Gdx[id] = gdx; Gdy[id] = gdy;

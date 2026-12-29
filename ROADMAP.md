@@ -2074,6 +2074,35 @@ normal velocity, slip). First brick laid:
     no diffusion between the gases); no `[reaction]` with two-gas cut
     cells; body walls without a tangential speed of their own.
 
+- **CPU/GPU gap of a moving body: the slope limiter of the cut cells** ✅
+  (`fix/moving-body-cpu-gpu-gap`; gates `bc_wall_gpu`, moving body with
+  two gases now gated at 1e-4, and `body_wall_gpu`, moving isothermal wall
+  now to t = 1).
+  - Symptom: a body moving in Euler on two levels, CPU and GPU 1.9e-3
+    apart after 144 steps (1e-6 on one level, or at order 1).
+  - Cause: not the GPU port. The CPU class run twice, the initial state
+    one ulp apart, drifts as much (6.2e-4); without the limiter, 1e-6. The
+    Barth-Jespersen limiter of `lsqGradients` gave ONE factor to the whole
+    gradient, tested on the 8 neighbours: a lateral slope just beyond the
+    tolerance scaled the wall-normal slope by tol/|d|, so one ulp on d
+    became up to 50 ulp on the face state, step after step, worst in the
+    small cells a body is about to cover.
+  - Fix: the limiter acts direction by direction (x slope against the
+    neighbours along x, y slope against those along y), then one factor
+    for the diagonal neighbours on the slopes already limited (without
+    it, a negative density at the corner of a jet: mass off by 6e-3 in
+    `body_rotation`). CPU `lsqGradients`, kernels `ccGradBody` and
+    `mvGradGBody` (`bjLim`).
+  - Measured, 144 steps: CPU against GPU 1.3e-6 on two levels (1.9e-3);
+    CPU against itself one ulp apart 1.6e-6 (6.2e-4). `bc_wall_gpu`,
+    moving body with two gases: 1.1e-6 (1.9e-3). `body_wall_gpu`, moving
+    isothermal wall to t = 1, 1548 steps: 4.9e-7 (it was limited to the
+    first 0.015). The 36 cut-cell gates pass with their thresholds
+    unchanged; disk at T = 1.5 in a square: heat within 0.01 % of the
+    shape factor formula (0.2 %).
+  - Not rerun: the gates without cut cells (the change is in the
+    cut-cell gradients only), `cutcell_viscous`.
+
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
@@ -2081,10 +2110,7 @@ full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
 gases with their own viscosity, Prandtl number and gas constant; a compensated update (the bits
 lost by each fp32 update carried to the next step) if the rounding drift of
 the mass ever matters, cf. the entry on 3 levels below; walls of bodies
-with a tangential speed (rotating cylinder); the rounding amplification of a
-moving isothermal wall on two levels and the 7e-4 CPU/GPU gap of a body
-moving in a gas at rest (cf. heated bodies, lot 4; 1e-3 in 144 steps in
-Euler, cf. tight walls with two gases, WENO5 and cut cells); open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
+with a tangential speed (rotating cylinder); open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
 the free stream of Blasius (both exist, neither tried there); Richardson tagging;
 perf (GPU pipelining, GPU ghost fill, multi-level
 syncs); GPU kernel for the sides built from the waves and the walls with

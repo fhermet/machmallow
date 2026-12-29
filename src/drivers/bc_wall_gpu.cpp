@@ -50,9 +50,9 @@ constexpr int N = 32;
 // (`momentFn`), 2 cut cells with the moving body (`bodiesAt`); 3 to 5:
 // cut cells in Euler with two gases, set in motion by a pressure jump (the
 // mass is the one of the fluid, `totalMass`): 3 gated like the others, 4
-// only the masses are gated (moving body: the CPU/GPU gap of a body moving
-// in Euler is older than these walls, cf. ROADMAP), 5 the witness, walls
-// not tight: passes if mass does cross them.
+// only the masses are gated (no longer used: the moving body is gated since
+// the slope limiter of the cut cells acts direction by direction), 5 the
+// witness, walls not tight: passes if mass does cross them.
 template <class Cpu, class Gpu>
 bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
              const AmrConfig& cfg, int kind = 0) {
@@ -285,7 +285,7 @@ int main() {
     ok = compare<AmrML, AmrGpuMLCut>(
              ctx, "body at rest, AmrGpuMLCut against AmrML", cdB, c, 3) && ok;
     ok = compare<AmrML, AmrGpuMLCut>(
-             ctx, "moving body (state gap for the record)", cdM, c, 4) && ok;
+             ctx, "moving body, AmrGpuMLCut against AmrML", cdM, c, 3) && ok;
     c.tightSides = 0;
     ok = compare<AmrML, AmrGpuMLCut>(
              ctx, "body at rest, walls left as ghost cells (witness: mass "
