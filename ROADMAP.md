@@ -2142,11 +2142,35 @@ normal velocity, slip). First brick laid:
     gas into the other, no dependence of mu on the temperature. Open
     sides and inlets are untouched: they are written on rho and p.
 
+- **Gases with their own properties around cut-cell bodies** ✅
+  (`feature/gas-properties-cutcell`; gates `gas_props` test 4 and
+  `gas_props_gpu`; case `cases/hot_moving_body_two_fluids.ini`).
+  - Before: the runner refused `[species] mu1, ...` with `[solid]`.
+  - How. `moving::rateG` takes the `GasTransport`: on the faces T = p /
+    (rho R(Y)) and the means of the viscosities and conductivities of the
+    two cells; at the wall the viscosity of the gas of the cell for the
+    no-slip traction, its conductivity and its R for `wall.N = T TW`.
+    Kernels `mvFaceG` and `mvDuGBody` mirror it (`trOn` in the
+    parameters). Viscous time-step limit of `AmrGpuMLCut` from the
+    diffusivity of each cell, as `AmrML`.
+  - Measured, the two layers of `gas_props` between two bodies whose
+    walls fall inside the cells (y = 0.27 and 0.81), 32 cells. Couette,
+    the upper body sliding: u 1.3e-2, T 8.4e-4 (2.4e-1 and 1.0e-2 with
+    the properties of gas 1 for both). Heat flux through the lower body:
+    T 2.0e-3 (2.7e-2). Drift of the mass -2e-5, of gas 2 +7e-5 over 42000
+    steps. GPU lock-step on two levels, a moving body with a heat flux and
+    a body at T = 1.5 across the two gases, 2007 steps: 7.6e-7, same
+    hierarchy, same time step. `hot_moving_body_two_fluids.ini`: 9680
+    steps on CPU and GPU, same density range, mass 1.5e-5.
+  - Limits. Those of the entry above (order 1 at the interface, mixing
+    rule, no `[reaction]`). Injection through a body is untouched: the
+    injected state gives rho and p.
+
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
-gases with their own properties around cut-cell bodies; a compensated update (the bits
+a compensated update (the bits
 lost by each fp32 update carried to the next step) if the rounding drift of
 the mass ever matters, cf. the entry on 3 levels below; walls of bodies
 with a tangential speed (rotating cylinder); open sides: try `outflow P relax T` on the nozzle jet and `farfield` on

@@ -13,7 +13,10 @@
 //      flux k T' + u mu u' too, T is continuous. The layers keep their
 //      mass, rho = p / (R T): the interface settles where they do, found
 //      by bisection (it lies inside a cell: order 1 at most);
-//   3. the same two layers at rest, a heat flux Q through the lower wall.
+//   3. the same two layers at rest, a heat flux Q through the lower wall;
+//   4. tests 2 and 3 between two CUT-CELL bodies whose walls fall inside
+//      the cells (`[solid] wall.N`, the upper body sliding): the two-gas
+//      moving cut-cell balance with the same properties.
 // Witness: the solution with the properties of gas 1 in both layers.
 
 #include "amr/AmrML.hpp"
@@ -47,7 +50,11 @@ struct Out {
 };
 
 // `yi0`: gas 2 above it at the start (< 0: gas 2 everywhere).
-Out run(const std::string& bc, int ny, double tEnd, bool weno, double yi0) {
+// `solid`: a [solid] section, the bodies being the walls (cut cells, moving
+// path); the rows are then those of the full cells between YA and YB.
+constexpr double YA = 0.27, YB = 0.81; // walls of the two flat bodies
+Out run(const std::string& bc, int ny, double tEnd, bool weno, double yi0,
+        const std::string& solid = "") {
     const int nx = 8;
     const std::string path =
         (std::filesystem::temp_directory_path() / "mm_gas_props.ini").string();
@@ -63,8 +70,9 @@ Out run(const std::string& bc, int ny, double tEnd, bool weno, double yi0) {
         << (yi0 < 0 ? std::string()
                     : "region.1 = rect -1 2 " + std::to_string(yi0) +
                           " 2 : up\n")
-        << "[bc]\nx = periodic\n" << bc;
+        << "[bc]\nx = periodic\n" << bc << solid;
     const CaseDef cd = CaseDef::parse(Config::load(path));
+    const bool cut = !solid.empty();
 
     AmrConfig a;
     a.blockC = 8;
@@ -77,12 +85,18 @@ Out run(const std::string& bc, int ny, double tEnd, bool weno, double yi0) {
     a.gamma2 = cd.gases().gamma2;
     a.gasTransport = cd.hasGasTransport();
     a.transport = cd.transport();
+    a.cutCell = a.cutCellO2 = cut;
     AmrML amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, a);
     amr.fillPhysicalGhosts = [&cd](Grid& g, double t) { cd.fillGhosts(g, t); };
     amr.fillPatchPhysical = [&cd](Grid& g, double t, unsigned s) {
         cd.fillGhostSides(g, t, s);
     };
-    amr.wallAt = [&cd](Real x, Real y) { return cd.wallAt(x, y); };
+    if (cut) {
+        amr.bodiesAt = [&cd](double t) { return cd.bodiesAt(t); };
+        amr.bodyWalls = cd.wallOfBodies();
+    } else {
+        amr.wallAt = [&cd](Real x, Real y) { return cd.wallAt(x, y); };
+    }
     amr.fillSpeciesPhysical = [&cd](auto& g, Real* phi, Real* Gm, int st,
                                     double t, unsigned sd) {
         cd.fillGhostSidesSpecies(
@@ -98,6 +112,8 @@ Out run(const std::string& bc, int ny, double tEnd, bool weno, double yi0) {
              [&](Real x, Real y) { return cd.massFraction(x, y, 0); });
 
     const auto sum = [&](bool gas2) {
+        if (cut) // the fluid only, kappa-weighted
+            return gas2 ? amr.totalSpeciesMass() : double(amr.totalMass());
         double m = 0;
         for (int j = NG; j < NG + ny; ++j)
             for (int i = NG; i < NG + nx; ++i)
@@ -120,6 +136,8 @@ Out run(const std::string& bc, int ny, double tEnd, bool weno, double yi0) {
     const GasTransport& tr = cd.transport();
     for (int j = NG; j < NG + ny; ++j) {
         double u = 0, T = 0;
+        const double yc = double(amr.base.yc(j)), hy = 0.5 / ny;
+        if (cut && (yc - hy < YA || yc + hy > YB)) continue; // full cells
         for (int i = NG; i < NG + nx; ++i) {
             const std::size_t id = amr.base.idx(i, j);
             const Prim w = toPrimG(amr.base.q[id], amr.baseGm()[id]);
@@ -139,39 +157,41 @@ Out run(const std::string& bc, int ny, double tEnd, bool weno, double yi0) {
 // at T = 1 (`Qw` < 0) or letting the flux Qw in. Midpoint quadrature.
 struct Exact {
     std::vector<double> u, T; // at the nodes k / n
-    double yi = 0;
+    double yi = 0, y0 = 0, y1 = 1;
     double at(const std::vector<double>& f, double y) const {
-        const double s = y * double(f.size() - 1);
+        const double s = (y - y0) / (y1 - y0) * double(f.size() - 1);
         const std::size_t k =
             std::min(std::size_t(s), f.size() - 2);
         return f[k] + (s - double(k)) * (f[k + 1] - f[k]);
     }
 };
 Exact profile(double yi, double mua, double ka, double mub, double kb,
-              double Uw, double Qw) {
+              double Uw, double Qw, double y0 = 0, double y1 = 1) {
     const int n = 4000;
-    const double h = 1.0 / n;
+    const double h = (y1 - y0) / n;
     const auto mu = [&](double y) { return y < yi ? mua : mub; };
     const auto kk = [&](double y) { return y < yi ? ka : kb; };
     Exact e;
     e.yi = yi;
+    e.y0 = y0;
+    e.y1 = y1;
     e.u.assign(n + 1, 0);
     e.T.assign(n + 1, 1);
     double im = 0;
-    for (int k = 0; k < n; ++k) im += h / mu((k + 0.5) * h);
+    for (int k = 0; k < n; ++k) im += h / mu(y0 + (k + 0.5) * h);
     const double tau = Uw / im;
     for (int k = 0; k < n; ++k)
-        e.u[k + 1] = e.u[k] + tau * h / mu((k + 0.5) * h);
+        e.u[k + 1] = e.u[k] + tau * h / mu(y0 + (k + 0.5) * h);
     // k T' = c - tau u
     double a = 0, b = 0;
     for (int k = 0; k < n; ++k) {
-        const double y = (k + 0.5) * h;
+        const double y = y0 + (k + 0.5) * h;
         a += h * tau * 0.5 * (e.u[k] + e.u[k + 1]) / kk(y);
         b += h / kk(y);
     }
     const double c = Qw < 0 ? a / b : -Qw;
     for (int k = n - 1; k >= 0; --k) {
-        const double y = (k + 0.5) * h;
+        const double y = y0 + (k + 0.5) * h;
         e.T[k] = e.T[k + 1] -
                  h * (c - tau * 0.5 * (e.u[k] + e.u[k + 1])) / kk(y);
     }
@@ -180,19 +200,20 @@ Exact profile(double yi, double mua, double ka, double mub, double kb,
 // The interface where both layers hold the mass they had at T = 1 on each
 // side of `yi0`: p int dy / T = their first thickness, with the same p.
 Exact settled(double yi0, double mua, double ka, double mub, double kb,
-              double Uw, double Qw) {
-    double lo = 0.05, hi = 0.95;
+              double Uw, double Qw, double y0 = 0, double y1 = 1) {
+    const double L = y1 - y0;
+    double lo = y0 + 0.05 * L, hi = y1 - 0.05 * L;
     Exact e;
     for (int it = 0; it < 50; ++it) {
         const double yi = 0.5 * (lo + hi);
-        e = profile(yi, mua, ka, mub, kb, Uw, Qw);
+        e = profile(yi, mua, ka, mub, kb, Uw, Qw, y0, y1);
         const int n = int(e.T.size()) - 1;
         double ia = 0, ib = 0;
         for (int k = 0; k < n; ++k) {
-            const double y = (k + 0.5) / n;
+            const double y = y0 + (k + 0.5) * L / n;
             (y < yi ? ia : ib) += 2.0 / (n * (e.T[k] + e.T[k + 1]));
         }
-        (ia / yi0 < ib / (1 - yi0) ? lo : hi) = yi;
+        (ia / (yi0 - y0) < ib / (y1 - yi0) ? lo : hi) = yi;
     }
     return e;
 }
@@ -283,10 +304,54 @@ int main() {
                     "%.2e; largest |u| %.1e\n", ea.T, eb.T, ew.T, eb.u);
         ok = ok && eb.T < 5e-3 && ew.T > 5 * eb.T && eb.u < 1e-4;
     }
+    // ---- 4. the same between two cut-cell bodies --------------------------
+    // walls inside the cells (y = 0.27 and 0.81); the upper body slides at
+    // U; gas 2 above y = 0.5625 at the start
+    {
+        const std::string side = "top = reflective\nbottom = reflective\n";
+        const auto bodies = [](const std::string& w1, bool slide) {
+            return "[solid]\nregion.1 = rect -50 50 -1 " + std::to_string(YA) +
+                   "\n" + w1 + "region.2 = rect -50 50 " + std::to_string(YB) +
+                   " 2\nwall.2 = T 1\n" +
+                   (slide ? "velocity.2 = 1.5 0\n" : "");
+        };
+        const double YM = 0.5625;
+        const Exact cC = settled(YM, MU1, K1, MU2, K2, U, -1, YA, YB);
+        const Exact cQ = settled(YM, MU1, K1, MU2, K2, 0, Q, YA, YB);
+        const Exact cW = settled(YM, MU1, K1, MU1, K1, U, -1, YA, YB);
+        const Exact cV = settled(YM, MU1, K1, MU1, K1, 0, Q, YA, YB);
+        const std::string sC = bodies("wall.1 = T 1\n", true);
+        const std::string sQ = bodies("wall.1 = flux 0.05\n", false);
+        const Out a = run(side, 16, TEND, false, YM, sC);
+        const Out b = run(side, 32, TEND, false, YM, sC);
+        const Out q = run(side, 32, TEND, false, YM, sQ);
+        const Err ea = errors(a, f(cC, false), f(cC, true));
+        const Err eb = errors(b, f(cC, false), f(cC, true));
+        const Err ew = errors(b, f(cW, false), f(cW, true));
+        const auto zero = [](double) { return 0.0; };
+        const Err eq = errors(q, zero, f(cQ, true));
+        const Err ev = errors(q, zero, f(cV, true));
+        std::printf("4. cut cells: the same layers between two bodies "
+                    "(walls at y = %.2f and %.2f, the upper one slides; "
+                    "interface from %.4f to %.4f), t = 25\n   Couette: "
+                    "error on u %.2e (ny = 16), %.2e (ny = 32); on T %.2e, "
+                    "%.2e; with the properties of gas 1: u %.2e, T %.2e; "
+                    "drift of the mass %+.1e, of gas 2 %+.1e (%d steps)\n"
+                    "   heat flux %.2f through the lower body (interface "
+                    "at %.4f): error on T %.2e (with the properties of gas "
+                    "1: %.2e)\n", YA, YB, YM, cC.yi, ea.u, eb.u, ea.T, eb.T,
+                    ew.u, ew.T, b.mass, b.spec, b.steps, Q, cQ.yi, eq.T,
+                    ev.T);
+        ok = ok && eb.u < 2e-2 && eb.T < 5e-3 && ew.u > 10 * eb.u &&
+             ew.T > 5 * eb.T && eq.T < 5e-3 && ev.T > 5 * eq.T &&
+             std::fabs(b.mass) < 2e-8 * b.steps &&
+             std::fabs(b.spec) < 5e-8 * b.steps;
+    }
+
     std::printf("gates at ny = 32: gas 2 alone, u and T 5e-4, order > 1.5, "
                 "20 times better than the solution of gas 1; layers: u "
                 "2e-2, T 5e-3, 10 and 5 times better than with the "
-                "properties of gas 1; drift of the mass 2e-8 per step, of gas 2 "
+                "properties of gas 1 (cut cells too); drift of the mass 2e-8 per step, of gas 2 "
                 "5e-8 (the fp32 rounding of the smeared interface)\n%s\n",
                 ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

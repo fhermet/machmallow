@@ -100,10 +100,12 @@ and the conductivity is κ = cp μ/Pr with cp = R (1 + Γ): κ = μ R γ/((γ �
 Pr) in each gas. A face takes the mean of its two cells. `mu1` and `mu2`
 are both zero (Euler) or both positive.
 
-MUSCL and WENO5, `backend = cpu` or `hybrid`, any number of levels. Not
-with `[solid]` (staircase or cut cells) nor `[reaction]`: refused. No
-diffusion of one gas into the other; viscosities do not depend on the
-temperature.
+MUSCL and WENO5, `backend = cpu` or `hybrid`, any number of levels, and
+cut-cell bodies (`[solid]` with `solid_method = cutcell`, fixed or moving):
+the faces, the no-slip traction of the bodies and their thermal option
+`wall.N` take the properties of the gas of each cell, and `wall.N = T TW`
+holds T = p/(ρ R). Not with `[reaction]`: refused. No diffusion of one gas
+into the other; viscosities do not depend on the temperature.
 
 Gate `gas_props` (32 cells between two walls, gas 2 with half the
 viscosity, Pr = 1 and R = 2): gas 2 alone in a Couette flow, T to 7e-5
@@ -112,7 +114,10 @@ viscosity, Pr = 1 and R = 2): gas 2 alone in a Couette flow, T to 7e-5
 through both layers, T to 3e-3 (5.5e-2). The interface lies inside a cell
 and the properties jump there: order 1 at most on u and T. Gate
 `gas_props_gpu`: GPU against CPU on two levels, 1.7e-5 (MUSCL), 6e-6
-(WENO5). See `cases/cavity_two_fluids.ini`.
+(WENO5). Between two cut-cell bodies whose walls fall inside the cells:
+u to 1.3e-2 and T to 8e-4 (0.24 and 1.0e-2), heat flux through a body 2e-3
+(2.7e-2); GPU against CPU with a moving heated body, 8e-7. See
+`cases/cavity_two_fluids.ini` and `cases/hot_moving_body_two_fluids.ini`.
 
 ## `[reaction]` — combustion (optional)
 

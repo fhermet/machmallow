@@ -142,9 +142,9 @@ public:
         assert(cfg.maxLevels >= 1);
         if (cfg_.react) cfg_.species = true; // reaction rides on phi=rho*lam
         gas_ = GasPair{cfg_.gamma1, cfg_.gamma2};
-        if (cfg_.gasTransport && (!cfg_.species || cfg_.cutCell))
+        if (cfg_.gasTransport && !cfg_.species)
             throw std::runtime_error(
-                "gases with their own mu, Pr or R: two gases, no cut cells");
+                "gases with their own mu, Pr or R: two gases only");
         if (cfg_.species) {
             basePhi_.assign(base.q.size(), 0);
             baseGm_.assign(base.q.size(), gas_.Gamma(0));
@@ -937,7 +937,7 @@ private:
                                       withTightSides(u.sides,
                                                      cfg_.tightSides),
                                       u.Fx, u.Fy, u.Fpx, u.Fpy, dS, pw,
-                                      cfg_.mu);
+                                      cfg_.mu, tr_());
                     moving::injectG(*u.g, *u.phi, *u.Gm, gas_, u.s->M, geo,
                                     o2 ? u.grad : nullptr, u.s->inj,
                                     injectState, injectY, d, dS);

@@ -182,8 +182,16 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
                                unsigned physSides, std::vector<Cons>* Fx,
                                std::vector<Cons>* Fy, std::vector<Real>* Fpx,
                                std::vector<Real>* Fpy, std::vector<Cons>& dS,
-                               double& power, Real mu = 0) {
+                               double& power, Real mu = 0,
+                               const GasTransport* tr = nullptr) {
     const bool o2 = gradIn != nullptr;
+    // `tr`: the gases have their own viscosity, Prandtl number and gas
+    // constant (cf. GasTransport and addViscousFluxes): T = p / (rho R(Y)),
+    // viscosity and conductivity of a face = means of its two cells, those
+    // of the cell at the wall.
+    const auto Yc = [&](std::size_t id) {
+        return GasTransport::Yof(phi[id], g.q[id].rho);
+    };
     // mu > 0 (needs the gradients): the viscous terms of moving::rate, with
     // the pressure of each cell's own Gamma and the conductivity
     // mu (1 + Gamma) / Pr of the gas (mean Gamma of the two cells of a face,
@@ -271,16 +279,24 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
             const Prim a0 = toPrimG(g.q[a], Gm[a]), a1 = toPrimG(g.q[b], Gm[b]);
             const PrimGrad& ga = (*gradIn)[a];
             const PrimGrad& gb = (*gradIn)[b];
-            const Real kT = heatConductivityG(mu, Real(0.5) * (Gm[a] + Gm[b]));
+            const Real kT =
+                tr ? Real(0.5) * (tr->k(Yc(a), Gm[a]) + tr->k(Yc(b), Gm[b]))
+                   : heatConductivityG(mu, Real(0.5) * (Gm[a] + Gm[b]));
+            const Real mf =
+                tr ? Real(0.5) * (tr->mu(Yc(a)) + tr->mu(Yc(b))) : mu;
+            const Real T0 = tr ? a0.p / (a0.rho * tr->R(Yc(a)))
+                               : a0.p / a0.rho;
+            const Real T1 = tr ? a1.p / (a1.rho * tr->R(Yc(b)))
+                               : a1.p / a1.rho;
             const Real ub = Real(0.5) * (a0.u + a1.u);
             const Real vb = Real(0.5) * (a0.v + a1.v);
             if (di) {
                 const Real ux = (a1.u - a0.u) / dx, vx = (a1.v - a0.v) / dx;
                 const Real uy = Real(0.5) * (ga.dy.u + gb.dy.u);
                 const Real vy = Real(0.5) * (ga.dy.v + gb.dy.v);
-                const Real txx = mu * (c43 * ux - c23 * vy);
-                const Real txy = mu * (uy + vx);
-                const Real Tx = (a1.p / a1.rho - a0.p / a0.rho) / dx;
+                const Real txx = mf * (c43 * ux - c23 * vy);
+                const Real txy = mf * (uy + vx);
+                const Real Tx = (T1 - T0) / dx;
                 f.mx -= al * txx;
                 f.my -= al * txy;
                 f.E -= al * (ub * txx + vb * txy + kT * Tx);
@@ -288,9 +304,9 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
                 const Real uy = (a1.u - a0.u) / dy, vy = (a1.v - a0.v) / dy;
                 const Real ux = Real(0.5) * (ga.dx.u + gb.dx.u);
                 const Real vx = Real(0.5) * (ga.dx.v + gb.dx.v);
-                const Real txy = mu * (uy + vx);
-                const Real tyy = mu * (c43 * vy - c23 * ux);
-                const Real Ty = (a1.p / a1.rho - a0.p / a0.rho) / dy;
+                const Real txy = mf * (uy + vx);
+                const Real tyy = mf * (c43 * vy - c23 * ux);
+                const Real Ty = (T1 - T0) / dy;
                 f.mx -= al * txy;
                 f.my -= al * tyy;
                 f.E -= al * (ub * txy + vb * tyy + kT * Ty);
@@ -354,15 +370,20 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
                                     : w;
                 const Real ru = wp.u - wx, rv = wp.v - wy;
                 const Real rn = ru * nox + rv * noy;
-                const Real tx = mu * (ru - rn * nox) / dn;
-                const Real ty = mu * (rv - rn * noy) / dn;
+                const Real Yw = tr ? Yc(id) : Real(0);
+                const Real mw = tr ? tr->mu(Yw) : mu;
+                const Real tx = mw * (ru - rn * nox) / dn;
+                const Real ty = mw * (rv - rn * noy) / dn;
                 fw.mx += tx;
                 fw.my += ty;
                 fw.E += tx * wx + ty * wy;
                 if (!M.wall.empty()) {
                     const WallHeat& h = M.wall[id];
                     if (h.kind == 1)
-                        heat = heatConductivityG(mu, Gm[id]) *
+                        heat = tr ? tr->k(Yw, Gm[id]) *
+                                        (wp.p / (wp.rho * tr->R(Yw)) -
+                                         h.value) / dn
+                                  : heatConductivityG(mu, Gm[id]) *
                                (wp.p / wp.rho - h.value) / dn;
                     else if (h.kind == 2)
                         heat = -h.value;

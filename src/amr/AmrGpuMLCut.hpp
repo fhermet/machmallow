@@ -143,9 +143,9 @@ public:
         ptx_ = nf_ + 2 * NG;
         ctxs_ = nx_ + 2 * NG;
         gas_ = GasPair{cfg_.gamma1, cfg_.gamma2};
-        if (cfg_.gasTransport)
+        if (cfg_.gasTransport && !cfg_.species)
             throw std::runtime_error(
-                "gases with their own mu, Pr or R: no cut cells");
+                "gases with their own mu, Pr or R: two gases only");
         const moving::ScalarBounds sb(gas_);
         if (cfg_.species) {
             coarse_.enableSpecies();
@@ -245,7 +245,7 @@ public:
         // convective limit + explicit diffusion limit (as maxStableDt)
         const Real mu = cfg_.mu;
         const auto waveDt = [&](const GridRef& g, const Cons* S) {
-            Real sx = 0, sy = 0, nuMax = 0;
+            Real sx = 0, sy = 0, nuMax = 0, nuTr = 0;
             for (int j = NG; j < NG + g.ny; ++j)
                 for (int i = NG; i < NG + g.nx; ++i) {
                     // (two gases: the Gamma of the cell, as maxStableDtY)
@@ -257,13 +257,23 @@ public:
                     sx = std::max(sx, std::fabs(w.u) + c);
                     sy = std::max(sy, std::fabs(w.v) + c);
                     if (mu > 0) nuMax = std::max(nuMax, mu / w.rho);
+                    if (mu > 0 && S && cfg_.gasTransport)
+                        nuTr = std::max(
+                            nuTr, cfg_.transport.diffusivity(
+                                      GasTransport::Yof(S[g.idx(i, j)].rho,
+                                                        w.rho), G) / w.rho);
                 }
             Real dt = cfl * std::min(g.dx / sx, g.dy / sy);
             if (mu > 0) {
+                // (gases with their own properties: the diffusivity of
+                // each cell, as AmrML)
                 const Real nuEff =
-                    nuMax * std::max(Real(4.0 / 3.0),
-                                     (S ? std::max(cfg_.gamma1, cfg_.gamma2)
-                                        : GAMMA) / PRANDTL);
+                    nuTr > 0
+                        ? nuTr
+                        : nuMax *
+                              std::max(Real(4.0 / 3.0),
+                                       (S ? std::max(cfg_.gamma1, cfg_.gamma2)
+                                          : GAMMA) / PRANDTL);
                 dt = std::min(dt, cfl * Real(0.5) /
                                       (nuEff * (1 / (g.dx * g.dx) +
                                                 1 / (g.dy * g.dy))));
@@ -628,6 +638,11 @@ private:
                     const Real kT = heatConductivity(cfg_.mu);
                     coarse_.setViscosity(cfg_.mu, kT);
                     for (Level& L : lvls_) L.pool->setViscosity(cfg_.mu, kT);
+                    if (cfg_.gasTransport) {
+                        coarse_.setTransport(cfg_.transport);
+                        for (Level& L : lvls_)
+                            L.pool->setTransport(cfg_.transport);
+                    }
                 }
                 mvReady_ = true;
             }
