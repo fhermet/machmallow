@@ -78,6 +78,33 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
                 };
             }
         }
+        // two gases (cut cells, moving path): gas 2 in the right half, and
+        // the ghosts of the viscous sides built in the gas of their cell
+        if constexpr (requires { amr.fillSpeciesPhysical; }) {
+            if (cfg.species) {
+                amr.fillSpeciesPhysical = [&cd](auto& g, Real* phi, Real* Gm,
+                                                int st, double t,
+                                                unsigned sd) {
+                    cd.fillGhostSidesSpecies(
+                        g, t, sd,
+                        [&](int i, int j) -> Real& {
+                            return phi[std::size_t(st) * g.idx(i, j)];
+                        },
+                        [&](int i, int j) -> Real& {
+                            return Gm[std::size_t(st) * g.idx(i, j)];
+                        });
+                };
+                const GasPair gp{cfg.gamma1, cfg.gamma2};
+                const auto icY = [](Real x, Real) {
+                    return x > Real(0.5) ? Real(1) : Real(0);
+                };
+                amr.init([&](Real x, Real y) {
+                             return toConsG(Prim{1, 0, 0, 1},
+                                            gp.Gamma(icY(x, y)));
+                         }, icY);
+                return;
+            }
+        }
         amr.init([](Real, Real) { return toCons(Prim{1, 0, 0, 1}); });
     };
     wire(cpu);
@@ -92,6 +119,7 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
     };
 
     double gap = 0, t = 0, umax = 0;
+    bool gases = false; // the two-gas fields have been compared
     bool same = true;
     int steps = 0;
     std::size_t fine = 0;
@@ -115,21 +143,38 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
                      std::fabs(double(a.mx) - double(c.mx)) / double(a.rho),
                      std::fabs(double(a.my) - double(c.my)) / double(a.rho),
                      std::fabs(double(a.E) - double(c.E)) / double(a.E)});
+                if constexpr (requires { cpu.basePhi(); gpu.baseScalars(); })
+                    if (cfg.species) { // Cons{phi, Gamma, 0, 0}
+                        const std::size_t id = b.idx(i, j);
+                        const Cons& sg = gpu.baseScalars()[id];
+                        gap = std::max(
+                            {gap,
+                             std::fabs(double(cpu.basePhi()[id]) -
+                                       double(sg.rho)) / double(a.rho),
+                             std::fabs(double(cpu.baseGm()[id]) -
+                                       double(sg.mx)) / double(sg.mx)});
+                        gases = true;
+                    }
             }
         same = same && fineOf(cpu) == fineOf(gpu);
         fine = std::max(fine, fineOf(gpu));
     }
     // On the GPU state: T in the fluid cell next to each body
     const GridRef gb = gpu.coarseRef();
+    const auto primAt = [&](int i, int j) {
+        if constexpr (requires { gpu.baseScalars(); })
+            if (cfg.species)
+                return toPrimG(gb.at(i, j), gpu.baseScalars()[gb.idx(i, j)].mx);
+        return toPrim(gb.at(i, j));
+    };
     const auto Tat = [&](double x, double y) {
-        const int i = NG + int(x * N), j = NG + int(y * N);
-        const Prim w = toPrim(gb.at(i, j));
+        const Prim w = primAt(NG + int(x * N), NG + int(y * N));
         return double(w.p) / double(w.rho);
     };
     for (int j = NG; j < NG + N; ++j)
         for (int i = NG; i < NG + N; ++i) {
             if (!moving && cd.solidAt(b.xc(i), b.yc(j))) continue;
-            const Prim w = toPrim(gb.at(i, j));
+            const Prim w = primAt(i, j);
             umax = std::max(umax, std::hypot(double(w.u), double(w.v)));
         }
     // next to the body held at a temperature, and to the one with a flux
@@ -140,7 +185,9 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
     if (xq > 0) std::printf(", to the body with a flux: %.3f", Tq);
     std::printf("\n    state %.2e (gate %.0e), same hierarchy: %s\n", gap,
                 gate, same ? "yes" : "NO");
+    if (cfg.species && !gases) std::printf("    TWO-GAS FIELDS NOT COMPARED\n");
     return gap < gate && same && fine > 0 && Td > 1.2 &&
+           (!cfg.species || gases) &&
            (xq <= 0 || Tq > 1.05);
 }
 
@@ -239,6 +286,13 @@ int main() {
                     "bc_wall_gpu\n");
         ok = compare<AmrML, AmrGpuMLCut>(ctx, "AmrGpuMLCut against AmrML", cdM,
                                          m, true, true, 0.20, 0.36, 0.74,
+                                         0.55) && ok;
+        AmrConfig y = m; // two gases: gamma 1.4 on the left, 5/3 on the right
+        y.species = true;
+        y.gamma2 = Real(5.0 / 3.0);
+        std::printf("the same with two gases (gamma 1.4 and 5/3)\n");
+        ok = compare<AmrML, AmrGpuMLCut>(ctx, "AmrGpuMLCut against AmrML", cdM,
+                                         y, true, true, 0.20, 0.36, 0.74,
                                          0.55) && ok;
         const CaseDef cdT = moving("wall.1 = T 1.5\n");
         std::printf("the moving rectangle held at T = 1.5, first steps\n");

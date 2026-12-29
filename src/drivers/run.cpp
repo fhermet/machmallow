@@ -678,16 +678,13 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(
                     "two gases with cut-cell bodies: every [solid] region "
                     "must be a rect, a triangle or a polygon");
-            if (acfg.mu > 0 || acfg.react)
+            if (acfg.react)
                 throw std::runtime_error(
-                    "two gases with cut-cell bodies: Euler only (no mu, no "
-                    "[reaction])");
+                    "two gases with cut-cell bodies: no [reaction]");
         }
         // Thermal option of the walls of the bodies ([solid] wall.N):
         // refused where it is not done yet, rather than run adiabatic.
         if (cd.hasBodyWalls()) {
-            if (acfg.species)
-                throw std::runtime_error("solid wall.N: single gas only");
             if (!cutCell) { // staircase: the option rides the solid mask
                 if (scheme != "muscl")
                     throw std::runtime_error(

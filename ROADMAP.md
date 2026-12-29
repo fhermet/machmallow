@@ -2046,14 +2046,39 @@ normal velocity, slip). First brick laid:
     8e-5 apart for a while, 3.7e-6 before).
   - Limits. One mu, one Pr and one gas constant for both gases; no
     diffusion of one gas into the other; not with bodies (two gases with
-    cut cells stay Euler only).
+    cut cells stay Euler only; lifted by the next entry).
+
+- **Viscous cut cells with two gases** ✅
+  (`feature/viscous-cutcell-two-gas`; gates `body_wall` test 8 and
+  `body_wall_gpu`; case `cases/hot_moving_body_two_gas.ini`).
+  - Before: the runner refused `mu > 0` and `wall.N` with two gases and
+    cut-cell bodies.
+  - How. `moving::rateG` takes `mu` and gets the viscous terms of
+    `moving::rate`: Stokes + Fourier on the faces with the pressure of
+    each cell from its own Gamma and the conductivity at the mean Gamma
+    of the two cells, no-slip traction of the wall and its work, thermal
+    option of the wall with the conductivity of the gas of the cell.
+    Nothing for phi and Gamma. Kernels `mvFaceG` and `mvDuGBody` mirror
+    it. Viscous time-step limit of `AmrGpuMLCut` with the larger gamma.
+  - Measured, a wall sliding at 0.8 and held at T = 1.5 under a wall at
+    T = 1. Gas 2 alone (gamma 5/3): T to 8.8e-4 and 2.3e-4 at 16 and 32
+    cells (order 1.9), u to 1e-5. Gamma 1.4 under 5/3: 5.4e-3 and 2.5e-3
+    (4.1e-2 against the one-gas solution); with a heat flux on the
+    sliding wall 1.3e-3; on two levels 3.6e-3 at 16 cells. The interface
+    settles inside a cell (y = 0.589): order 1 at most there. GPU
+    lock-step, a moving body with a flux and a body at T = 1.5 in the two
+    gases, 1862 steps: 1.6e-5, same hierarchy (1.9e-5 with one gas).
+    `hot_moving_body_two_gas.ini`, 11569 steps: mass drift 2.9e-5 on CPU
+    and GPU, same density range.
+  - Limits. Those of the entry above (one mu, one Pr, one gas constant,
+    no diffusion between the gases); no `[reaction]` with two-gas cut
+    cells; body walls without a tangential speed of their own.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
-viscous cut cells with two gases, and gases with their own viscosity,
-Prandtl number and gas constant; a compensated update (the bits
+gases with their own viscosity, Prandtl number and gas constant; a compensated update (the bits
 lost by each fp32 update carried to the next step) if the rounding drift of
 the mass ever matters, cf. the entry on 3 levels below; walls of bodies
 with a tangential speed (rotating cylinder); the rounding amplification of a

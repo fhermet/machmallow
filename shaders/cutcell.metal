@@ -1220,9 +1220,36 @@ inline void mvFaceG(device const float4* q, device const MVMom* M,
             (x ? hllcFluxXG(wL, 1.0f + 1.0f / GL, wR, 1.0f + 1.0f / GR, ss)
                : hllcFluxYG(wL, 1.0f + 1.0f / GL, wR, 1.0f + 1.0f / GR, ss));
     }
+    const float fp = f.x * (f.x > 0.0f ? YL : YR);
+    if (P.mu > 0.0f) { // Stokes + Fourier with the Gamma of each cell and the
+                       // conductivity of the gas (mirrors moving::rateG)
+        const float4 a0 = toPrimG(q[id], S[id].y);
+        const float4 a1 = toPrimG(q[id + st], S[id + st].y);
+        const float kT = P.kT * ((GAMMA - 1.0f) / GAMMA) *
+                         (1.0f + 0.5f * (S[id].y + S[id + st].y));
+        const float ub = 0.5f * (a0.y + a1.y), vb = 0.5f * (a0.z + a1.z);
+        if (x) {
+            const float ux = (a1.y - a0.y) / P.dx;
+            const float vx = (a1.z - a0.z) / P.dx;
+            const float uy = 0.5f * (Gdy[id].y + Gdy[id + st].y);
+            const float vy = 0.5f * (Gdy[id].z + Gdy[id + st].z);
+            const float txx = P.mu * (4.0f / 3.0f * ux - 2.0f / 3.0f * vy);
+            const float txy = P.mu * (uy + vx);
+            const float Tx = (a1.w / a1.x - a0.w / a0.x) / P.dx;
+            f -= al * float4(0.0f, txx, txy, ub * txx + vb * txy + kT * Tx);
+        } else {
+            const float uy = (a1.y - a0.y) / P.dy;
+            const float vy = (a1.z - a0.z) / P.dy;
+            const float ux = 0.5f * (Gdx[id].y + Gdx[id + st].y);
+            const float vx = 0.5f * (Gdx[id].z + Gdx[id + st].z);
+            const float txy = P.mu * (uy + vx);
+            const float tyy = P.mu * (4.0f / 3.0f * vy - 2.0f / 3.0f * ux);
+            const float Ty = (a1.w / a1.x - a0.w / a0.x) / P.dy;
+            f -= al * float4(0.0f, txy, tyy, ub * txy + vb * tyy + kT * Ty);
+        }
+    }
     F[id] = f;
-    FS[id] = float4(f.x * (f.x > 0.0f ? YL : YR), al * ss,
-                    ss > 0.0f ? GL : GR, 0.0f);
+    FS[id] = float4(fp, al * ss, ss > 0.0f ? GL : GR, 0.0f);
 }
 inline void mvFluxXGBody(device const float4* q, device const MVMom* M,
                          device const float4* Gdx, device const float4* Gdy,
@@ -1276,8 +1303,29 @@ inline void mvDuGBody(device const float4* q, device const MVMom* M,
         if (cut)
             w = recon(w, Gdx[id], Gdy[id], P.stage == 0 ? m.cx0 : m.cx1,
                       P.stage == 0 ? m.cy0 : m.cy1);
-        d -= m.ebA * ebMovingWallFluxG(w, m.nox, m.noy, m.wx, m.wy,
-                                       1.0f + 1.0f / G);
+        float4 fw = ebMovingWallFluxG(w, m.nox, m.noy, m.wx, m.wy,
+                                      1.0f + 1.0f / G);
+        if (P.mu > 0.0f) { // no-slip traction, its work, thermal option
+            const float cx = P.stage == 0 ? m.cx0 : m.cx1;
+            const float cy = P.stage == 0 ? m.cy0 : m.cy1;
+            const float dn = cut ? wallProbeDistance(cx, cy, -m.nox, -m.noy,
+                                                     P.dx)
+                                 : 0.5f * P.dx;
+            float4 wp = w;
+            if (cut)
+                wp = recon(toPrimG(q[id], G), Gdx[id], Gdy[id],
+                           cx - dn * m.nox, cy - dn * m.noy);
+            const float ru = wp.y - m.wx, rv = wp.z - m.wy;
+            const float rn = ru * m.nox + rv * m.noy;
+            const float tx = P.mu * (ru - rn * m.nox) / dn;
+            const float ty = P.mu * (rv - rn * m.noy) / dn;
+            fw += float4(0.0f, tx, ty, tx * m.wx + ty * m.wy);
+            if (m.flags & MV_HEATT)
+                fw.w += P.kT * ((GAMMA - 1.0f) / GAMMA) * (1.0f + G) *
+                        (wp.w / wp.x - m.pad1) / dn;
+            else if (m.flags & MV_HEATQ) fw.w -= m.pad1;
+        }
+        d -= m.ebA * fw;
         dg += G * m.ebA * (m.wx * m.nox + m.wy * m.noy);
     }
     dU[id] = d;

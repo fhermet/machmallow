@@ -50,7 +50,7 @@ line**. Unknown keys are flagged by `./build/run --check`.
 Enables the two-gas model (mass-fraction `Y` transport via `phi = rho·Y`,
 quasi-conservative `Gamma` closure).
 
-With `mu > 0` (MUSCL and WENO5, no bodies; CPU and GPU) the two gases share
+With `mu > 0` (MUSCL, WENO5 and cut-cell bodies; CPU and GPU) the two gases share
 μ and Pr = 0.72 and the temperature is T = p/ρ (same gas constant). The
 viscous flux takes the pressure of each cell from its own Γ = 1/(γ − 1)
 and the conductivity of a face is κ = μ (1 + Γ)/Pr = μ γ/((γ − 1) Pr) at
@@ -65,7 +65,14 @@ With bodies: `solid_method = cutcell` (not the staircase mask), `rect`,
 `triangle` and `polygon` regions, fixed or moving (`velocity.N`, `spin.N`,
 `mass.N`), `backend = cpu` or `hybrid`, no `[reaction]`. A body blows the
 gas of its injected state (`inject.N`): give that state `gas = 2` and the
-exhaust is gas 2. See `cases/rocket_twogas.ini`.
+exhaust is gas 2. See `cases/rocket_twogas.ini`. With `mu > 0` the walls of
+the bodies are no-slip and take the thermal options `wall.N`: the viscous
+flux, the wall shear and the heat of the wall use the pressure and the
+conductivity of the gas of each cell, as above. Gate `body_wall` test 8
+(a sliding heated wall, 32 cells): gas 2 alone, 2.3e-4 on T (order 1.9);
+γ = 1.4 under γ = 5/3, 2.5e-3 (4e-2 with the one-gas formulas; order 1 at
+most, the interface lies inside a cell). See
+`cases/hot_moving_body_two_gas.ini`.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -297,7 +304,8 @@ With staircase bodies (the default method) the wall sits on the cell faces:
 the fluid cell across a wall face is mirrored into a ghost whose temperature
 gives the wall its value (2 TW − T, or T + Q h / k), as on the sides of the
 domain. The option of each body rides the solid mask, so the CPU and GPU
-classes read it alike; a case takes at most 8 distinct options.
+classes read it alike; a case takes at most 8 distinct options. With two
+gases (`[species]`, cut cells only) k is that of the gas of the cell.
 
 Measured (gate `body_wall`): conduction between two bodies whose walls fall
 inside the cells, error on the temperature 1.3e-4 with 32 cells, order 1.8;
@@ -348,8 +356,7 @@ region.2 = rect 18 60 1 9   # no velocity: static (a tunnel, a wall)
 The wall does work on the gas (moving-wall flux), cells are covered and
 uncovered conservatively, and the refined band follows the body. Limits of the
 moving path: `rect`, `triangle` and `polygon` regions only (every region of
-the case, moving or not), `scheme = muscl`; two gases (`[species]`)
-without `mu`. With `mu > 0` the moving wall is
+the case, moving or not), `scheme = muscl`. With `mu > 0` the moving wall is
 no-slip (the gas sticks to it and receives the work of the wall shear),
 second-order like the static cut cells. It runs on the
 multi-level classes (`cpu` and `hybrid`), and the time step is also limited so
@@ -492,9 +499,9 @@ over 61000 steps (rounding). Limits:
   MUSCL, Couette flow, 16 cells: 2e-6 for 8e-3 as ghost-cell walls;
   `cases/cavity_two_gas.ini`: 8e-7 over 12200 steps for 2e-4. WENO5: 1e-6
   for −1.2e-5 (the two-gas WENO5 scheme has the viscous flux since then;
-  before, `mu` was ignored there without a word). Cut cells with two gases
-  are Euler only, where these walls act as plain walls: tight too (3e-8
-  for 3e-4 on a pressure jump around a body). With cut cells not on a
+  before, `mu` was ignored there without a word). Cut cells with two
+  gases: tight too (3e-8 for 3e-4 on a pressure jump around a body, in
+  Euler). With cut cells not on a
   side that has two conditions of which only one is such a wall: there
   they stay ghost-cell walls and a little mass crosses them. The runner
   says so;

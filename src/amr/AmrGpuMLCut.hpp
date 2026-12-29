@@ -258,7 +258,9 @@ public:
             Real dt = cfl * std::min(g.dx / sx, g.dy / sy);
             if (mu > 0) {
                 const Real nuEff =
-                    nuMax * std::max(Real(4.0 / 3.0), GAMMA / PRANDTL);
+                    nuMax * std::max(Real(4.0 / 3.0),
+                                     (S ? std::max(cfg_.gamma1, cfg_.gamma2)
+                                        : GAMMA) / PRANDTL);
                 dt = std::min(dt, cfl * Real(0.5) /
                                       (nuEff * (1 / (g.dx * g.dx) +
                                                 1 / (g.dy * g.dy))));
