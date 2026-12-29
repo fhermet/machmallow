@@ -1532,3 +1532,116 @@ kernel void mv_apply_g_pool(device float4* q [[buffer(0)]],
     mvApplyGBody(q, S, M, D, extra, DS, extraS, P, int(slots[g.z]) * P.stride,
                  int(g.x) + NG, int(g.y) + NG);
 }
+
+// ---- injection through pieces of a moving body --------------------------
+// Mirror of moving::injectWith / injectGWith (CPU): correction of the rate
+// dU of the few injecting cells, right after mv_du. The CPU packs one MVInj
+// per injecting cell and per step (packInject): absolute index of the cell,
+// injecting vector (length L, unit normal), what is left of the wall (length
+// rl, unit normal; rl = 0: nothing) and the rotation of the injected
+// velocity. The wall term mv_du put on the whole EB is taken back, the
+// remaining wall is put again with the same state, and the piece gets the
+// HLLC flux between the cell and the injected state, in the frame of the
+// wall. A cell appears once in the list (the CPU falls back otherwise).
+struct MVInj {
+    uint cell;
+    float L, nix, niy;
+    float rl, nrx, nry;
+    float cr, sr;
+    float p0, p1, p2;
+};
+struct MVInjP {
+    float ir, iu, iv, ip;   // injected state (primitive, frame of the wall)
+    float Yinj, Ginj;       // two gases: its mass fraction and its Gamma
+    float Ylo, Yhi;         // guard on the mass fraction of the cell
+    int stage, o2, p0, p1;
+};
+inline float4 mvInjLab(float4 f, float wx, float wy) {
+    return float4(f.x, f.y + wx * f.x, f.z + wy * f.x,
+                  f.w + wx * f.y + wy * f.z +
+                      0.5f * (wx * wx + wy * wy) * f.x);
+}
+inline float4 mvInjState(MVInj c, constant MVInjP& IP) {
+    if (c.sr == 0.0f && c.cr == 1.0f)
+        return float4(IP.ir, IP.iu, IP.iv, IP.ip);
+    return float4(IP.ir, c.cr * IP.iu - c.sr * IP.iv,
+                  c.sr * IP.iu + c.cr * IP.iv, IP.ip);
+}
+kernel void mv_inject(device const float4* q [[buffer(0)]],
+                      device const MVMom* M [[buffer(1)]],
+                      device const float4* Gdx [[buffer(2)]],
+                      device const float4* Gdy [[buffer(3)]],
+                      device float4* dU [[buffer(4)]],
+                      device const MVInj* cells [[buffer(5)]],
+                      constant MVInjP& IP [[buffer(6)]],
+                      uint g [[thread_position_in_grid]]) {
+    const MVInj c = cells[g];
+    const int id = int(c.cell);
+    const MVMom m = M[id];
+    const float4 wc = toPrim(q[id]);
+    float4 d = float4(0.0f);
+    if (m.ebA > 0.0f) {
+        const bool cut = (m.flags & (IP.stage == 0 ? MV_CUT0 : MV_CUT1)) != 0;
+        float4 w = wc;
+        if (cut && IP.o2 != 0)
+            w = recon(wc, Gdx[id], Gdy[id], IP.stage == 0 ? m.cx0 : m.cx1,
+                      IP.stage == 0 ? m.cy0 : m.cy1);
+        d = m.ebA * ebMovingWallFlux(w, m.nox, m.noy, m.wx, m.wy);
+        if (c.rl > 0.0f)
+            d = d - c.rl * ebMovingWallFlux(w, c.nrx, c.nry, m.wx, m.wy);
+    }
+    const float4 rel = float4(wc.x, wc.y - m.wx, wc.z - m.wy, wc.w);
+    const float4 ij = mvInjState(c, IP);
+    const float nx = c.nix, ny = c.niy;
+    const float4 f0 = hllcFluxX(
+        float4(rel.x, rel.y * nx + rel.z * ny, rel.z * nx - rel.y * ny, rel.w),
+        float4(ij.x, ij.y * nx + ij.z * ny, ij.z * nx - ij.y * ny, ij.w));
+    const float4 f = float4(f0.x, f0.y * nx - f0.z * ny,
+                            f0.y * ny + f0.z * nx, f0.w);
+    dU[id] = dU[id] + d - c.L * mvInjLab(f, m.wx, m.wy);
+}
+kernel void mv_inject_g(device const float4* q [[buffer(0)]],
+                        device const MVMom* M [[buffer(1)]],
+                        device const float4* Gdx [[buffer(2)]],
+                        device const float4* Gdy [[buffer(3)]],
+                        device const float4* S [[buffer(4)]],
+                        device float4* dU [[buffer(5)]],
+                        device float4* dS [[buffer(6)]],
+                        device const MVInj* cells [[buffer(7)]],
+                        constant MVInjP& IP [[buffer(8)]],
+                        uint g [[thread_position_in_grid]]) {
+    const MVInj c = cells[g];
+    const int id = int(c.cell);
+    const MVMom m = M[id];
+    const float4 qc = q[id];
+    const float Gc = S[id].y, gc = 1.0f + 1.0f / Gc;
+    const float4 wc = toPrimG(qc, Gc);
+    float4 d = float4(0.0f);
+    if (m.ebA > 0.0f) {
+        const bool cut = (m.flags & (IP.stage == 0 ? MV_CUT0 : MV_CUT1)) != 0;
+        float4 w = wc;
+        if (cut && IP.o2 != 0)
+            w = recon(wc, Gdx[id], Gdy[id], IP.stage == 0 ? m.cx0 : m.cx1,
+                      IP.stage == 0 ? m.cy0 : m.cy1);
+        d = m.ebA * ebMovingWallFluxG(w, m.nox, m.noy, m.wx, m.wy, gc);
+        if (c.rl > 0.0f)
+            d = d - c.rl * ebMovingWallFluxG(w, c.nrx, c.nry, m.wx, m.wy, gc);
+    }
+    const float4 rel = float4(wc.x, wc.y - m.wx, wc.z - m.wy, wc.w);
+    const float4 ij = mvInjState(c, IP);
+    const float nx = c.nix, ny = c.niy;
+    float ss = 0.0f;
+    const float4 f0 = hllcFluxXG(
+        float4(rel.x, rel.y * nx + rel.z * ny, rel.z * nx - rel.y * ny, rel.w),
+        gc,
+        float4(ij.x, ij.y * nx + ij.z * ny, ij.z * nx - ij.y * ny, ij.w),
+        1.0f + 1.0f / IP.Ginj, ss);
+    const float4 f = float4(f0.x, f0.y * nx - f0.z * ny,
+                            f0.y * ny + f0.z * nx, f0.w);
+    dU[id] = dU[id] + d - c.L * mvInjLab(f, m.wx, m.wy);
+    const float Yc = clamp(S[id].x / max(qc.x, RHO_FLOOR), IP.Ylo, IP.Yhi);
+    float4 s = dS[id];
+    s.x -= c.L * f.x * (f.x > 0.0f ? Yc : IP.Yinj);
+    s.y -= c.L * ss * ((ss > 0.0f ? Gc : IP.Ginj) - Gc);
+    dS[id] = s;
+}

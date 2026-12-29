@@ -87,12 +87,16 @@ public:
                        unsigned)>
         fillSpeciesPhysical;
     std::function<CellMoments(double, double, double, double)> momentFn;
-    // Injection through pieces of the (static) embedded boundary, as in
-    // AmrML: `injectState` is blown through `injectEdges` (cf. injectDcO2).
-    // The few cells concerned are corrected by the CPU where the divergence
-    // is synchronised anyway (shared buffers): same code as the CPU class.
+    // Injection through pieces of the embedded boundary, as in AmrML:
+    // `injectState` is blown through `injectEdges` (cf. injectDcO2). Body at
+    // rest (momentFn): the few cells concerned are corrected by the CPU
+    // where the divergence is synchronised anyway (shared buffers), same
+    // code as the CPU class. Moving path (bodiesAt): the correction is a GPU
+    // kernel (mv_inject), so a stage needs no synchronisation for it;
+    // `injectOnCpu` keeps the CPU correction there (reference of the kernel).
     std::vector<cutcell::InjEdge> injectEdges;
     Prim injectState{};
+    bool injectOnCpu = false;
     // Promise of the caller about the two callbacks above: each ghost cell
     // they write is either the copy of a cell of the same grid, up to the
     // sign of each component, WHATEVER THE STATE (transmissive, reflective,
@@ -877,6 +881,26 @@ private:
         });
         bool anyInj = false;
         for (const Unit& u : us) anyInj = anyInj || !u.inj.empty();
+        // injecting cells of the level for mv_inject; the CPU keeps the
+        // correction when asked to, or when a cell is listed twice (two
+        // pieces in one cell: the kernel would write it from two threads)
+        bool injGpu = anyInj && !injectOnCpu;
+        if (injGpu) {
+            std::vector<CutCell2DGpu::MVInj> recs;
+            const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
+            for (const Unit& u : us)
+                if (!u.skip && !u.inj.empty())
+                    dev->packInject(u.M, u.inj,
+                                    u.slot < 0 ? 0 : std::size_t(u.slot) * n,
+                                    recs);
+            std::vector<std::uint32_t> ids(recs.size());
+            for (std::size_t k = 0; k < recs.size(); ++k) ids[k] = recs[k].cell;
+            std::sort(ids.begin(), ids.end());
+            if (std::adjacent_find(ids.begin(), ids.end()) != ids.end())
+                injGpu = false;
+            else
+                dev->mvSetInject(l > 0, recs);
+        }
 
         const auto refill = [&](double tt, Real th) {
             if (l == 0) {
@@ -1060,6 +1084,12 @@ private:
         // when something blows on this level.
         const auto injectStage = [&](int stage, bool second) {
             if (!anyInj) return;
+            if (injGpu) {
+                const moving::ScalarBounds B(gas_);
+                dev->mvInjectPhase(stage, second, o2, injectState, injectY,
+                                   injectGm(), B.Ylo, B.Yhi, act);
+                return;
+            }
             dev->mvFlush();
             for (Unit& u : us) {
                 if (u.skip || u.inj.empty()) continue;
