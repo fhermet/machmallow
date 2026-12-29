@@ -1916,6 +1916,51 @@ normal velocity, slip). First brick laid:
     small for the GPU to pay), same density range.
   - Limits: bodies at rest (lot 4: moving bodies); should two bodies with
     different options cut the same cell, the last one gives its option.
+- **Heated bodies, lot 4: moving cut-cell bodies, CPU and GPU** ✅
+  (`feature/body-walls-moving`; gates `body_wall` test 7 and
+  `body_wall_gpu`, moving pairs; case `cases/hot_moving_body.ini`).
+  - How. `moving::rate` and the kernel `mvRateBody` add the heat term to
+    the traction of the moving wall, with the same probe. The option per
+    cell comes from the body that cuts it at the start, the middle or the
+    end of the step (`cutcell::wallsOfCells`, `MovingGeometry::wall`); the
+    AMR classes get the option of each body in the order of `bodiesAt`
+    (`bodyWalls`). On the GPU it rides the per-step record `MVMom` without
+    growing it: two flag bits and the free float `pad1`. The grids that a
+    moving case sends through the scheme at rest read it in their moments
+    (`buildPolygons` with the options).
+  - Measured, CPU (`body_wall` test 7). The lower body slides at U = 0.8
+    under a body at rest (Couette flow with viscous heating, exact): T 1.5
+    / T 1, error on T 7.5e-4 and 2.0e-4 with 16 and 32 cells (order 1.90),
+    on u 6.8e-6; flux on the sliding body / T 1: 8.0e-5; 2 subcycled
+    levels, 16 cells: 1.3e-4; adiabatic bodies: 0.44.
+  - Measured, GPU (`body_wall_gpu`), in the driven square of `bc_wall_gpu`.
+    A translating rectangle with a flux and a rectangle at rest at T = 1.5,
+    2 levels, 1573 steps: AmrGpuMLCut against AmrML 1.9e-5. The translating
+    rectangle held at T = 1.5: 3.6e-7 over the first 14 steps (T next to it
+    already 1.375).
+  - **Finding: a moving isothermal wall on two levels amplifies rounding.**
+    Over a long time the last pair drifts apart: 3.3e-3 at t = 1. It is not
+    the GPU: AmrML run twice with initial pressures 2.4e-7 apart ends up to
+    1.6e-3 apart as well (5e-7 with an adiabatic wall), from the 18th step
+    on, and the two come back together afterwards (1.7e-5 at step 300).
+    Needs the motion AND two levels: 1.2e-5 on one level, 1.9e-6 with the
+    body 100 times slower; a flux on the moving body: 4e-6. The exact
+    Couette test passes on two levels, where the wall slides without
+    changing the cut cells. Likely the wall term k (T - TW) / d_n in the
+    small cells the motion creates on the fine level (stiff: about
+    0.7 / kappa per fine step); cause not pinned down. Hence the short
+    horizon of the isothermal moving pair of the gate.
+  - Also found: on `main`, a body moving in a gas at rest between sides all
+    at T = 1 (no option anywhere) already gives 7e-4 between AmrGpuMLCut
+    and AmrML at t = 1, for 1.1e-6 in the driven square of `bc_wall_gpu`.
+    Not looked into.
+  - `cases/hot_moving_body.ini` through the runner: 42.9 s hybrid, 113.5 s
+    cpu, same density range (0.6686 to 1.1950).
+  - Limits: single gas; rotating and free bodies take the same path but
+    only translation is gated; on an injecting cell the heat goes through
+    the whole wall of the cell, injecting piece included; an aligned moving
+    wall (lying on cell faces) is not seen as cut by its cell and stays
+    adiabatic there.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
@@ -1924,7 +1969,9 @@ full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
 tight walls with options with two gases; a compensated update (the bits
 lost by each fp32 update carried to the next step) if the rounding drift of
 the mass ever matters, cf. the entry on 3 levels below; walls of bodies
-with a tangential speed (rotating cylinder); open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
+with a tangential speed (rotating cylinder); the rounding amplification of a
+moving isothermal wall on two levels and the 7e-4 CPU/GPU gap of a body
+moving in a gas at rest (cf. heated bodies, lot 4); open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
 the free stream of Blasius (both exist, neither tried there); Richardson tagging;
 perf (GPU pipelining, GPU ghost fill, multi-level
 syncs); GPU kernel for the sides built from the waves and the walls with

@@ -466,7 +466,8 @@ public:
     };
     enum : std::int32_t {
         MV_OWN = 1, MV_ALIVE = 2, MV_CUT0 = 4, MV_CUT1 = 8, MV_CONSTX = 16,
-        MV_CONSTY = 32, MV_WALLX = 64, MV_WALLY = 128
+        MV_CONSTY = 32, MV_WALLX = 64, MV_WALLY = 128,
+        MV_HEATT = 256, MV_HEATQ = 512 // thermal option, value in pad1
     };
     struct MVParams {
         std::int32_t tx, ty, nx, ny;
@@ -516,6 +517,10 @@ public:
                 const Real xc = x0 + (Real(i - NG) + Real(0.5)) * dx_;
                 const Real yc = y0 + (Real(j - NG) + Real(0.5)) * dy_;
                 m.flags = 0;
+                if (!G.wall.empty() && G.wall[id].kind != 0) {
+                    m.flags |= G.wall[id].kind == 1 ? MV_HEATT : MV_HEATQ;
+                    m.pad1 = float(G.wall[id].value);
+                }
                 if (own[id]) m.flags |= MV_OWN;
                 if (alive(i, j)) {
                     m.flags |= MV_ALIVE;

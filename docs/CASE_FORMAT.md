@@ -300,9 +300,19 @@ to 1.8 %. On the GPU (gate `body_wall_gpu`) the state follows the CPU
 classes to 2e-6 with staircase bodies and to 1e-5 with cut cells. Case
 `cases/hot_bodies.ini`.
 
-**For now**: a single gas, on `backend = cpu` and `hybrid`. Staircase
-bodies: `scheme = muscl`. Cut cells: bodies at rest. The runner refuses the
-other cases with this key rather than running them adiabatic.
+With cut cells the key also applies to moving bodies (`velocity.N`, `spin.N`,
+`mass.N`): the heat term joins the traction of the moving wall. Measured: a
+body sliding at U = 0.8 along a body at rest (Couette flow with viscous
+heating, exact), error on the temperature 2.0e-4 with 32 cells (order 1.9),
+8e-5 with a flux on the sliding body. Case `cases/hot_moving_body.ini`.
+
+**Limits**: a single gas; staircase bodies need `scheme = muscl`. The runner
+refuses the other cases with this key rather than running them adiabatic.
+With a moving wall held at a temperature on two levels or more, the scheme
+amplifies rounding differences (two CPU runs whose initial pressures differ
+by 2.4e-7 end up to 1.6e-3 apart, then come back together): the result is
+right to that level, but the GPU and CPU runs no longer follow each other
+step by step. A wall with a flux, or at rest, does not show it.
 
 ### Moving bodies: `velocity.N`
 

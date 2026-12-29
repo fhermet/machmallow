@@ -625,7 +625,8 @@ struct MVMom {
     float wx, wy;              // wall velocity
     float cx0, cy0, cx1, cy1;  // EB centroid - cell centre, on g0 / g1
     int flags;                 // MV_* bits
-    float pad0, pad1;          // pad0 != 0: injecting cell, no gradient
+    float pad0, pad1;          // pad0 != 0: injecting cell, no gradient;
+                               // pad1: value of the thermal option of the wall
 };
 constant int MV_OWN = 1;     // interior or sibling-owned ghost
 constant int MV_ALIVE = 2;   // holds fluid at t^n or t^{n+1}
@@ -635,6 +636,8 @@ constant int MV_CONSTX = 16; // hi x-face on a physical boundary
 constant int MV_CONSTY = 32; // hi y-face on a physical boundary
 constant int MV_WALLX = 64;  // hi x-face on a tight wall of the domain
 constant int MV_WALLY = 128; // hi y-face on a tight wall of the domain
+constant int MV_HEATT = 256; // wall held at the temperature pad1
+constant int MV_HEATQ = 512; // wall giving the heat flux pad1
 
 struct MVP {
     int tx, ty, nx, ny;
@@ -750,6 +753,9 @@ inline void mvDuBody(device const float4* q, device const MVMom* M,
             const float tx = P.mu * (ru - rn * m.nox) / dn;
             const float ty = P.mu * (rv - rn * m.noy) / dn;
             fw += float4(0.0f, tx, ty, tx * m.wx + ty * m.wy);
+            // thermal option of the wall (mirrors the CPU moving::rate)
+            if (m.flags & MV_HEATT) fw.w += P.kT * (wp.w / wp.x - m.pad1) / dn;
+            else if (m.flags & MV_HEATQ) fw.w -= m.pad1;
         }
         d -= m.ebA * fw;
     }

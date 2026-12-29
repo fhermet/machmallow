@@ -507,8 +507,8 @@ int list() {
         "             moves at (u, v), from rest over [0, T] if ramp is set\n"
         "             wall.N = T TW | flux Q (mu > 0): the wall of region N\n"
         "             is held at the temperature TW, or lets the heat flux Q\n"
-        "             in (default: adiabatic). Staircase bodies: scheme\n"
-        "             muscl; cut cells: bodies at rest\n"
+        "             in (default: adiabatic). Single gas; staircase\n"
+        "             bodies: scheme muscl\n"
         "             inject.N = EDGE [EDGE ...] STATE -> STATE is blown\n"
         "             through those edges of region N (edge k joins vertex k\n"
         "             to k+1; rect: 1 bottom 2 right 3 top 4 left); single\n"
@@ -688,10 +688,6 @@ int main(int argc, char** argv) {
         if (cd.hasBodyWalls()) {
             if (acfg.species)
                 throw std::runtime_error("solid wall.N: single gas only");
-            if (cutCell && moving)
-                throw std::runtime_error(
-                    "solid wall.N with solid_method = cutcell: for now with "
-                    "bodies at rest");
             if (!cutCell) { // staircase: the option rides the solid mask
                 if (scheme != "muscl")
                     throw std::runtime_error(
@@ -853,7 +849,10 @@ int main(int argc, char** argv) {
                 wireCpu(amr);
                 wireSpecies(amr);
                 wireInject(amr);
-                if (moving || cutSpecies) amr.bodiesAt = bodiesAt;
+                if (moving || cutSpecies) {
+                    amr.bodiesAt = bodiesAt;
+                    amr.bodyWalls = cd.wallOfBodies();
+                }
                 else if (cutCell) amr.momentFn = momentFn;
                 else if (cd.hasSolids())
                     amr.solidAt = [&cd](Real x, Real y) { return cd.solidAt(x, y); };
@@ -874,7 +873,10 @@ int main(int argc, char** argv) {
                 wireSpecies(amr);
                 amr.ghostsCopyOrData = cd.ghostsCopyOrData();
                 wireInject(amr);
-                if (moving || cutSpecies) amr.bodiesAt = bodiesAt;
+                if (moving || cutSpecies) {
+                    amr.bodiesAt = bodiesAt;
+                    amr.bodyWalls = cd.wallOfBodies();
+                }
                 else amr.momentFn = momentFn;
                 rc = runCase(amr, cd, cfg, dyn);
             } else if (twoLevel) {
