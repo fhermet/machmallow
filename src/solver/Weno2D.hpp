@@ -205,7 +205,8 @@ struct ScratchWY {
 inline void wenoFluxesY(const Grid& g, const std::vector<Real>& phi,
                         const std::vector<Real>& Gm, ScratchWY& s,
                         const GasPair& gas, Real mu = 0,
-                        const std::uint8_t* wall = nullptr) {
+                        const std::uint8_t* wall = nullptr,
+                        const GasTransport* tr = nullptr) {
     s.resize(g.q.size());
     using wenodetail::weno5;
     const Real Gmin = std::min(gas.Gamma(0), gas.Gamma(1));
@@ -282,7 +283,8 @@ inline void wenoFluxesY(const Grid& g, const std::vector<Real>& phi,
           NG - 1, NG + g.ny);
 
     if (mu > 0)
-        addViscousFluxes(g, s.Fx, s.Fy, mu, nullptr, 0, nullptr, Gm.data());
+        addViscousFluxes(g, s.Fx, s.Fy, mu, nullptr, 0, nullptr, Gm.data(),
+                         tr, phi.data());
 }
 
 // SSP-RK3 two-gas step on a uniform grid; fill(g) refreshes ALL ghosts

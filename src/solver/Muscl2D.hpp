@@ -106,8 +106,27 @@ inline void addViscousFluxes(const Grid& g, std::vector<Cons>& Fx,
                              std::vector<Cons>& Fy, Real mu,
                              const std::uint8_t* solid = nullptr,
                              int ext = 0, const WallHeat* walls = nullptr,
-                             const Real* Gm = nullptr) {
+                             const Real* Gm = nullptr,
+                             const GasTransport* tr = nullptr,
+                             const Real* phi = nullptr) {
     const Real kT = heatConductivity(mu);
+    // `tr` (with Gm and phi = rho Y, no bodies): each gas has its own
+    // viscosity, Prandtl number and gas constant. T = p / (rho R(Y)); the
+    // viscosity and the conductivity of a face are the means of those of
+    // its two cells.
+    const auto Yc = [&](int ii, int jj) {
+        const std::size_t id = g.idx(ii, jj);
+        return GasTransport::Yof(phi[id], g.q[id].rho);
+    };
+    const auto Tof = [&](const Prim& w, int ii, int jj) {
+        return tr != nullptr ? w.p / (w.rho * tr->R(Yc(ii, jj)))
+                             : w.p / w.rho;
+    };
+    const auto muF = [&](int ia, int ja, int ib, int jb) {
+        return tr != nullptr ? Real(0.5) * (tr->mu(Yc(ia, ja)) +
+                                            tr->mu(Yc(ib, jb)))
+                             : mu;
+    };
     // two gases: pressure from the Gamma of each cell, conductivity of the
     // face from the mean Gamma of its two cells
     const auto P = [&](int ii, int jj) {
@@ -115,6 +134,9 @@ inline void addViscousFluxes(const Grid& g, std::vector<Cons>& Fx,
         return Gm != nullptr ? toPrimG(g.q[id], Gm[id]) : toPrim(g.q[id]);
     };
     const auto kF = [&](int ia, int ja, int ib, int jb) {
+        if (tr != nullptr)
+            return Real(0.5) * (tr->k(Yc(ia, ja), Gm[g.idx(ia, ja)]) +
+                                tr->k(Yc(ib, jb), Gm[g.idx(ib, jb)]));
         return Gm != nullptr
                    ? heatConductivityG(mu, Real(0.5) * (Gm[g.idx(ia, ja)] +
                                                         Gm[g.idx(ib, jb)]))
@@ -161,13 +183,14 @@ inline void addViscousFluxes(const Grid& g, std::vector<Cons>& Fx,
             const Real ux = (w10.u - w00.u) / g.dx;
             const Real vx = (w10.v - w00.v) / g.dx;
             const Real Tx =
-                (w10.p / w10.rho - w00.p / w00.rho) / g.dx;
+                (Tof(w10, i + 1, j) - Tof(w00, i, j)) / g.dx;
             const Real uy =
                 ((w0p.u + w1p.u) - (w0m.u + w1m.u)) / (4 * g.dy);
             const Real vy =
                 ((w0p.v + w1p.v) - (w0m.v + w1m.v)) / (4 * g.dy);
-            const Real txx = mu * (c43 * ux - c23 * vy);
-            const Real txy = mu * (uy + vx);
+            const Real mf = muF(i, j, i + 1, j);
+            const Real txx = mf * (c43 * ux - c23 * vy);
+            const Real txy = mf * (uy + vx);
             const Real ub = Real(0.5) * (w00.u + w10.u);
             const Real vb = Real(0.5) * (w00.v + w10.v);
             Cons& F = Fx[g.idx(i, j)];
@@ -194,13 +217,14 @@ inline void addViscousFluxes(const Grid& g, std::vector<Cons>& Fx,
             const Real uy = (w01.u - w00.u) / g.dy;
             const Real vy = (w01.v - w00.v) / g.dy;
             const Real Ty =
-                (w01.p / w01.rho - w00.p / w00.rho) / g.dy;
+                (Tof(w01, i, j + 1) - Tof(w00, i, j)) / g.dy;
             const Real ux =
                 ((wp0.u + wp1.u) - (wm0.u + wm1.u)) / (4 * g.dx);
             const Real vx =
                 ((wp0.v + wp1.v) - (wm0.v + wm1.v)) / (4 * g.dx);
-            const Real txy = mu * (uy + vx);
-            const Real tyy = mu * (c43 * vy - c23 * ux);
+            const Real mf = muF(i, j, i, j + 1);
+            const Real txy = mf * (uy + vx);
+            const Real tyy = mf * (c43 * vy - c23 * ux);
             const Real ub = Real(0.5) * (w00.u + w01.u);
             const Real vb = Real(0.5) * (w00.v + w01.v);
             Cons& F = Fy[g.idx(i, j)];

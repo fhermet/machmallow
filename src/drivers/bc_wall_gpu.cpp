@@ -261,8 +261,11 @@ int main() {
     y.gamma2 = Real(5.0 / 3.0); // gas 1: 1.4
     // every wall stays refined to the end: at 0.01 a patch comes back near
     // t = 0.84 one regrid apart on the two classes (a tag at the threshold,
-    // decided by the rounding), and the states differ by 8e-5 for a while
-    y.tagThreshold = Real(0.005);
+    // decided by the rounding), and the states differ by 8e-5 for a while;
+    // at 0.005 the same happened once the kernels of the two-gas viscous
+    // flux were compiled with the branch of the gases with their own
+    // properties (states 1.25e-5 apart, GPU rounding only)
+    y.tagThreshold = Real(0.002);
     ok = compare<AmrML, AmrGpuML>(ctx, "two gases (gamma 1.4 and 5/3), AmrGpuML against AmrML", cd,
                                   y) && ok;
     y.weno = true;

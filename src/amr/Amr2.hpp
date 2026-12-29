@@ -64,6 +64,8 @@ struct AmrConfig {
                           // gamma1 = gamma2); Strang-split source
     Reaction reaction;    // rate (A, Ea), heat q, ignition Tign
     Real gamma1 = Real(1.4), gamma2 = Real(1.4);
+    bool gasTransport = false; // the gases have their own mu, Pr and R
+    GasTransport transport;    // (AmrML, two gases, no bodies)
     bool periodicX = false;     // periodic domain (patch ghosts, reflux
     bool periodicY = false;     // and side masks wrap accordingly)
     bool cutCell = false;       // embedded-boundary cut cells (CPU, single-

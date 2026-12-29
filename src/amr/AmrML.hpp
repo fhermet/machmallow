@@ -142,6 +142,9 @@ public:
         assert(cfg.maxLevels >= 1);
         if (cfg_.react) cfg_.species = true; // reaction rides on phi=rho*lam
         gas_ = GasPair{cfg_.gamma1, cfg_.gamma2};
+        if (cfg_.gasTransport && (!cfg_.species || cfg_.cutCell))
+            throw std::runtime_error(
+                "gases with their own mu, Pr or R: two gases, no cut cells");
         if (cfg_.species) {
             basePhi_.assign(base.q.size(), 0);
             baseGm_.assign(base.q.size(), gas_.Gamma(0));
@@ -223,15 +226,23 @@ public:
         }
     }
 
+    // Gases with their own viscosity, Prandtl number and gas constant
+    // (two gases, MUSCL and WENO5, no cut cells), or nullptr.
+    const GasTransport* tr_() const {
+        return cfg_.gasTransport ? &cfg_.transport : nullptr;
+    }
+
     Real maxStableDtAll(Real cfl) const {
         const Real gMax = std::max(gas_.gamma1, gas_.gamma2);
         Real dt = cfg_.species ? maxStableDtY(base, baseGm_, cfl, cfg_.mu,
-                                              gMax)
+                                              gMax, tr_(),
+                                              basePhi_.data())
                                : maxStableDt(base, cfl, cfg_.mu);
         for (std::size_t k = 0; k < lvls_.size(); ++k)
             for (const Patch& p : lvls_[k].patches) {
                 Real dtl = cfg_.species
-                    ? maxStableDtY(p.grid, p.Gmf, cfl, cfg_.mu, gMax)
+                    ? maxStableDtY(p.grid, p.Gmf, cfl, cfg_.mu, gMax, tr_(),
+                                   p.phi.data())
                     : maxStableDt(p.grid, cfl, cfg_.mu);
                 if (cfg_.subcycle) dtl *= Real(1 << (k + 1));
                 dt = std::min(dt, dtl);
@@ -1574,7 +1585,7 @@ private:
         if (l == 0) {
             if (cfg_.species)
                 step2DY(base, basePhi_, baseGm_, dt, scratchYB_, gas_,
-                        cfg_.mu, coarseSolid_());
+                        cfg_.mu, coarseSolid_(), tr_());
             else
                 step2D(base, dt, scratchB_, cfg_.mu, cfg_.gx, cfg_.gy,
                        coarseSolid_(), nullptr,
@@ -1584,7 +1595,7 @@ private:
         for (Patch& p : lvls_[l - 1].patches) {
             if (cfg_.species) {
                 step2DY(p.grid, p.phi, p.Gmf, dt, scratchY_, gas_, cfg_.mu,
-                        psolid_(p));
+                        psolid_(p), tr_());
                 p.Fx = scratchY_.Fx;
                 p.Fy = scratchY_.Fy;
                 p.Fpx = scratchY_.Fpx;
@@ -1668,7 +1679,8 @@ private:
                     Fpxa.assign(g.q.size(), Real(0));
                     Fpya.assign(g.q.size(), Real(0));
                 }
-                wenoFluxesY(g, phi, Gm, scratchWY_, gas_, cfg_.mu, wall);
+                wenoFluxesY(g, phi, Gm, scratchWY_, gas_, cfg_.mu, wall,
+                            tr_());
                 const ScratchWY& w = scratchWY_;
                 const Real lx = dt / g.dx, ly = dt / g.dy;
                 for (int j = NG - 1; j < NG + g.ny; ++j)

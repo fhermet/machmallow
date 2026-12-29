@@ -48,6 +48,7 @@ jobs:
           ./build/body_species
           ./build/bc_open
           ./build/bc_wall
+          ./build/gas_props
           ./build/body_wall
           ./build/refine_box
           ./build/body_rotation
@@ -86,6 +87,7 @@ jobs:
           ./build/body_species_gpu
           ./build/bc_open_gpu
           ./build/bc_wall_gpu
+          ./build/gas_props_gpu
           ./build/body_wall_gpu
           ./build/refine_box_gpu
           ./build/body_rotation_gpu

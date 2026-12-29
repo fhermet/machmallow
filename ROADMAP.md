@@ -2103,11 +2103,50 @@ normal velocity, slip). First brick laid:
   - Not rerun: the gates without cut cells (the change is in the
     cut-cell gradients only), `cutcell_viscous`.
 
+- **Gases with their own viscosity, Prandtl number and gas constant** ✅
+  (`feature/gas-properties`; gates `gas_props` and `gas_props_gpu`; case
+  `cases/cavity_two_fluids.ini`).
+  - Before: one mu, Pr = 0.72 and T = p / rho for both gases.
+  - Grammar: `[species] mu1, mu2, pr1, pr2, r1, r2` (defaults: the
+    top-level mu, 0.72, 1). Without any of these keys the CPU classes
+    are unchanged bit for bit; the Metal kernels keep the same formulas
+    but compile with one more branch, which moves the GPU rounding (the
+    two-gas pairs of `bc_wall_gpu` now tag at 0.002: at 0.005 a tag at
+    the threshold put a patch one regrid apart on the two classes).
+  - How. `GasTransport` (`physics/TwoGas.hpp`): T = p / (rho R(Y)), R
+    mass-weighted (exact); mu and mu / Pr mass-weighted in a cell (a
+    mixing rule); k = R (1 + Gamma) mu / Pr; a face takes the mean of its
+    two cells. `addViscousFluxes` takes it with phi; the ghosts of the
+    `noslip` walls hold the temperature with the R of their gas and take
+    its conductivity for a flux; the viscous time-step limit takes the
+    diffusivity of each cell (CPU and GPU classes alike: with one bound
+    for the grid, the GPU class made 2.4 times more steps in the cavity).
+    Kernels: `viscFluxXG` / `viscFluxYG` read the properties from the
+    parameters (`trOn`), so the MUSCL predictor, the fluxes and the WENO5
+    kernels follow.
+  - Measured, gas 2 with half the viscosity, Pr = 1, R = 2, 32 cells
+    between two walls. Gas 2 alone, Couette: T 7.0e-5 (order 1.7), u
+    8e-5. Gas 1 under gas 2, Couette: u 1.0e-2, T 4.0e-4 (2.4e-1 and
+    1.2e-2 with the properties of gas 1 for both). Heat flux through both
+    layers: T 3.2e-3 (5.5e-2). MUSCL and WENO5 alike. Drift of the mass
+    3.3e-4 and of gas 2 8e-4 over 43000 steps: 8e-9 and 2e-8 per step,
+    the fp32 rounding of the smeared interface (gated per step). GPU
+    lock-step on two levels: 1.7e-5 (MUSCL), 6.2e-6 (WENO5). Cavity with
+    the two fluids, t = 20: 11069 steps and the same density range on CPU
+    and GPU, mass 3e-7 and 1e-7.
+  - Limits. The interface lies inside a cell where the properties jump:
+    order 1 at most (u to 1e-2 for a shear velocity of 1.5). With too
+    small a viscosity the steady state stalls on the fp32 rounding (u
+    2e-4 with mu = 0.02 at 32 cells). Not with bodies (staircase or cut
+    cells) nor `[reaction]`: refused by the runner. No diffusion of one
+    gas into the other, no dependence of mu on the temperature. Open
+    sides and inlets are untouched: they are written on rho and p.
+
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
-gases with their own viscosity, Prandtl number and gas constant; a compensated update (the bits
+gases with their own properties around cut-cell bodies; a compensated update (the bits
 lost by each fp32 update carried to the next step) if the rounding drift of
 the mass ever matters, cf. the entry on 3 levels below; walls of bodies
 with a tangential speed (rotating cylinder); open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
