@@ -447,6 +447,7 @@ public:
         buildBaseGeo_();
         if (movingOn_()) {
             setGeo_(baseGeo_, s.baseGeo);
+            baseMv_.rest = false;
             coarse_.setGeometry(baseGeo_, x0_, y0_);
         }
         baseMvWin_ = MvWin{};
@@ -658,6 +659,7 @@ private:
     }
     void buildBaseGeo_() {
         baseGeo_ = buildGeo_(nx_, ny_, x0_, y0_, nx_ * dxc_, ny_ * dyc_);
+        baseMv_.rest = false;
         baseInj_ = buildInj_(nx_, ny_, x0_, y0_, nx_ * dxc_, ny_ * dyc_,
                              baseGeo_);
         coarse_.setGeometry(baseGeo_, x0_, y0_);
@@ -856,8 +858,11 @@ private:
             }
             prev = cur;
             Grid tmp(g.nx, g.ny, g.x0, g.y0, g.nx * g.dx, g.ny * g.dy);
+            // (the base grid keeps its geometry from step to step: only the
+            // cells the bodies reach are written, cf. commitMoving)
             u.M = cutcell::buildMoving(tmp, bodies, double(dt), lattice_(),
-                                       u.geo, &bodyWalls);
+                                       u.geo, &bodyWalls,
+                                       u.p ? nullptr : &baseMv_);
             u.inj = cutcell::buildInjectionMoving(tmp, injE, injD, u.M,
                                                   lattice_());
             u.own.assign(std::size_t(g.totx()) * g.toty(), 0);
@@ -1171,8 +1176,12 @@ private:
             dev->mvFlush();
         }
         dev->mvBatch(false);
-        for (Unit& u : us)
-            if (!u.skip) *u.geo = std::move(u.M.g1);
+        for (Unit& u : us) {
+            if (u.skip) continue;
+            if (u.p) { *u.geo = std::move(u.M.g1); continue; }
+            cutcell::commitMoving(u.M, *u.geo);
+            baseMv_ = std::move(u.M);
+        }
     }
 
     // Ghost-exchange maps of level l for the GPU (cf. mv_copy): after the
@@ -2461,6 +2470,10 @@ private:
     int nf_, ptx_ = 0, ctxs_ = 0;
     std::vector<Level> lvls_;
     cutcell::Geometry baseGeo_;
+    // moving path: the MovingGeometry of the base grid, at rest on baseGeo_
+    // between two steps (cutcell::commitMoving); `rest` is dropped whenever
+    // baseGeo_ is written from elsewhere
+    cutcell::MovingGeometry baseMv_;
     std::vector<cutcell::InjCell> baseInj_;
     std::vector<Cons> baseOld_, baseNew_;
     GasPair gas_;                            // two gases

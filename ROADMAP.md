@@ -1077,6 +1077,24 @@ normal velocity, slip). First brick laid:
   copies the whole grid at every step where the body only reaches a small
   window (~5 % of the main thread).
 
+  **Geometry of the base grid kept from step to step**
+  (`perf/cutcell-base-geometry`; gate `cutcell_poly` extended, CI CPU).
+  `buildMoving` already rebuilt only the cells the bodies sweep, but started
+  by copying the whole grid three times (g0, g1 and the averaged apertures):
+  2.2 ms per step on the 320×400 base of the rocket. The base grid now keeps
+  its MovingGeometry: `buildMoving(..., reuse)` takes it over and writes the
+  swept window only, `cutcell::commitMoving` brings it back to rest on the
+  new geometry at the end of the step (same window). Walls with a thermal
+  option, whose marks are not confined to the window, and the first step
+  still copy whole grids. Patches keep the previous path (small grids,
+  built in parallel). Dropped whenever the base geometry is written from
+  elsewhere (initial build, restart).
+  Gate: reused against rebuilt over 192 steps, a body at rest next to the
+  moving one, without and with a thermal option: 0 difference (moments, wall
+  velocity, thermal marks, counts, geometry of the grid), every step but
+  the first in place. `rocket_exhaust.ini`: output files and trajectory log
+  byte for byte the same (1725 files up to t = 1.5), 208.0 s → **192.5 s**.
+
   **`polygon` solid regions** (`feature/polygon-region`; gates `casedef_test`
   CI CPU, `cutcell_moving_case` CI GPU; case `cases/ogive_cutcell.ini`). A
   body is given by its outline, `region.N = polygon x1 y1 ... xn yn` (≥ 3
