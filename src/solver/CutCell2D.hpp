@@ -152,28 +152,57 @@ inline std::vector<PrimGrad> lsqGradients(const Grid& g,
                         2e-6 * scale +
                         0.02 * std::min(double(whip[c]) - double(wlop[c]),
                                         0.25 * scale);
-                    double phi = 1.0;
-                    for (int dj = -1; dj <= 1 && limited; ++dj)
-                        for (int di = -1; di <= 1; ++di) {
-                            if ((di == 0 && dj == 0) ||
-                                kap(i + di, j + dj) <= double(tiny))
-                                continue;
-                            const double ox =
-                                double(g.xc(i + di)) - double(g.xc(i));
-                            const double oy =
-                                double(g.yc(j + dj)) - double(g.yc(j));
-                            const double d = gx * ox + gy * oy;
-                            double lim = 1.0;
-                            if (d > tol)
-                                lim = std::min(1.0, (double(whip[c]) -
-                                                     double(wcp[c]) + tol) / d);
-                            else if (d < -tol)
-                                lim = std::min(1.0, (double(wlop[c]) -
-                                                     double(wcp[c]) - tol) / d);
-                            phi = std::min(phi, lim);
-                        }
-                    gdx[c] = Real(phi * gx);
-                    gdy[c] = Real(phi * gy);
+                    //
+                    // The limiter is applied DIRECTION BY DIRECTION: the x
+                    // slope against the neighbours along x, the y slope
+                    // against those along y (both ways when the cell has no
+                    // fluid neighbour along that axis). One factor for the
+                    // whole gradient, tested on the 8 offsets, let a lateral
+                    // slope just beyond the tolerance scale the wall-normal
+                    // slope by tol/|d|: an error of one ulp on d became
+                    // (normal slope / tol) ulp on the face state, up to 50
+                    // times, and more in a row of steps. A moving body made
+                    // two runs one ulp apart drift by 6e-4 in 144 steps
+                    // (CPU against GPU: 1e-3); direction by direction, 1e-6.
+                    const auto lim1 = [&](double d) {
+                        if (d > tol)
+                            return std::min(1.0, (double(whip[c]) -
+                                                  double(wcp[c]) + tol) / d);
+                        if (d < -tol)
+                            return std::min(1.0, (double(wlop[c]) -
+                                                  double(wcp[c]) - tol) / d);
+                        return 1.0;
+                    };
+                    double px = 1.0, py = 1.0;
+                    if (limited) {
+                        const bool xm = kap(i - 1, j) > double(tiny);
+                        const bool xp = kap(i + 1, j) > double(tiny);
+                        const bool ym = kap(i, j - 1) > double(tiny);
+                        const bool yp = kap(i, j + 1) > double(tiny);
+                        const double ex = gx * double(g.dx);
+                        const double ey = gy * double(g.dy);
+                        if (xp || !xm) px = std::min(px, lim1(ex));
+                        if (xm || !xp) px = std::min(px, lim1(-ex));
+                        if (yp || !ym) py = std::min(py, lim1(ey));
+                        if (ym || !yp) py = std::min(py, lim1(-ey));
+                        // then the diagonal neighbours, on the slopes
+                        // already limited: one factor for both, which only
+                        // acts where the two excursions add up (each one is
+                        // then no larger than their sum: no amplification).
+                        // Without it a state extended to a diagonal cell
+                        // can leave the bounds by twice the variation
+                        // (negative density at the corner of a jet).
+                        double pd = 1.0;
+                        for (int dj = -1; dj <= 1; dj += 2)
+                            for (int di = -1; di <= 1; di += 2)
+                                if (kap(i + di, j + dj) > double(tiny))
+                                    pd = std::min(pd, lim1(px * ex * di +
+                                                           py * ey * dj));
+                        px *= pd;
+                        py *= pd;
+                    }
+                    gdx[c] = Real(px * gx);
+                    gdy[c] = Real(py * gy);
                 }
             }
             grad[g.idx(i, j)] = gr;

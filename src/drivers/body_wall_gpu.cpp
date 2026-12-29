@@ -13,11 +13,9 @@
 // bc_wall_gpu (moving and heated sides), where the option rides the per-step
 // record of the moving kernels: a rectangle that translates and lets a heat
 // flux in next to a rectangle at rest at T = 1.5, to t = 1; then the
-// translating rectangle held at T = 1.5, over the first 0.015 only. With a
-// moving ISOTHERMAL wall on two levels the scheme amplifies rounding
-// differences from the 18th step on: the CPU class run twice with initial
-// pressures 2.4e-7 apart ends 1.6e-3 apart (5e-7 with an adiabatic wall), so
-// a lock-step gate over a long time has no meaning there.
+// translating rectangle held at T = 1.5, to t = 1 too (it stopped at 0.015
+// as long as the slope limiter of the cut cells amplified the rounding:
+// cf. lsqGradients).
 // Witness: the same GPU run with the table of options emptied (adiabatic
 // walls), where the gas must stay at T = 1.
 
@@ -295,10 +293,10 @@ int main() {
                                          y, true, true, 0.20, 0.36, 0.74,
                                          0.55) && ok;
         const CaseDef cdT = moving("wall.1 = T 1.5\n");
-        std::printf("the moving rectangle held at T = 1.5, first steps\n");
+        std::printf("the moving rectangle held at T = 1.5\n");
         ok = compare<AmrML, AmrGpuMLCut>(ctx, "AmrGpuMLCut against AmrML", cdT,
                                          m, true, true, 0.62, 0.48, -1, 0,
-                                         0.015, 1e-5) && ok;
+                                         1.0, 1e-4) && ok;
     }
     AmrConfig off = cfg; // the same masks, the table emptied
     for (WallHeat& w : off.bodyWalls) w = WallHeat{};
