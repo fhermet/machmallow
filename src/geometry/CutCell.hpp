@@ -950,6 +950,13 @@ struct MovingGeometry {
     std::vector<Real> wx, wy;   // wall velocity seen by each cell
     // thermal option of the wall seen by each cell (empty: adiabatic walls)
     std::vector<WallHeat> wall;
+    // Reuse from one step to the next (buildMoving `reuse`, commitMoving).
+    // `rest`: g0 = g1 = avg = the geometry of the grid and no wall velocity,
+    // everywhere — what a step leaves outside the cells the bodies reach.
+    // [wi0, wi1] x [wj0, wj1]: the cells the last build wrote (empty when
+    // wi0 > wi1); `inPlace`: that build started from the state at rest.
+    bool rest = false, inPlace = false;
+    int wi0 = 0, wi1 = -1, wj0 = 0, wj1 = -1;
 };
 
 // Injecting cells over a step during which the pieces `edges` (at t^n)
@@ -1149,10 +1156,13 @@ inline Geometry buildRows(const Grid& g, F fn, const Lattice& base) {
 // margin): the others are copied from `from`, a geometry of the same grid.
 // For a step where the boundaries only move inside `w`. Small windows run
 // serially (a parallel dispatch costs more than a patch's worth of cells).
+// (`G` holds the geometry to start from; `win`: the cells written, i0, i1,
+// j0, j1 — i0 > i1 when none.)
 template <class F>
-inline Geometry buildRowsWindow(const Grid& g, F fn, const Lattice& base,
-                                const Geometry& from, const PolyBox& w) {
-    Geometry G = from;
+inline void buildRowsWindowInto(Geometry& G, const Grid& g, F fn,
+                                const Lattice& base, const PolyBox& w,
+                                int* win = nullptr) {
+    if (win) { win[0] = 0; win[1] = -1; win[2] = 0; win[3] = -1; }
     const double rx = std::round(base.dx / double(g.dx));
     const double ry = std::round(base.dy / double(g.dy));
     const double dxl = base.dx / rx, dyl = base.dy / ry;
@@ -1160,12 +1170,13 @@ inline Geometry buildRowsWindow(const Grid& g, F fn, const Lattice& base,
     const double J0 = std::round((double(g.y0) - base.y0) / dyl);
     const auto xf = [&](int i) { return base.x0 + (I0 + double(i - NG)) * dxl; };
     const auto yf = [&](int j) { return base.y0 + (J0 + double(j - NG)) * dyl; };
-    if (!(w.x0 <= w.x1 && w.y0 <= w.y1)) return G; // nothing moves
+    if (!(w.x0 <= w.x1 && w.y0 <= w.y1)) return; // nothing moves
     const int i0 = std::max(0, int(std::floor((w.x0 - xf(0)) / dxl)) - 1);
     const int i1 = std::min(G.totx - 1, int(std::floor((w.x1 - xf(0)) / dxl)) + 1);
     const int j0 = std::max(0, int(std::floor((w.y0 - yf(0)) / dyl)) - 1);
     const int j1 = std::min(G.toty - 1, int(std::floor((w.y1 - yf(0)) / dyl)) + 1);
-    if (i0 > i1 || j0 > j1) return G;
+    if (i0 > i1 || j0 > j1) return;
+    if (win) { win[0] = i0; win[1] = i1; win[2] = j0; win[3] = j1; }
     const auto kind = [](const CellMoments& m) {
         return m.vol > Real(1) - Real(1e-6) ? 0 : m.vol < Real(1e-6) ? 1 : 2;
     };
@@ -1190,6 +1201,12 @@ inline Geometry buildRowsWindow(const Grid& g, F fn, const Lattice& base,
         G.nCovered += c[1];
         G.nCut += c[2];
     }
+}
+template <class F>
+inline Geometry buildRowsWindow(const Grid& g, F fn, const Lattice& base,
+                                const Geometry& from, const PolyBox& w) {
+    Geometry G = from;
+    buildRowsWindowInto(G, g, fn, base, w);
     return G;
 }
 
@@ -1255,10 +1272,15 @@ inline Geometry buildPolygons(const Grid& g, const std::vector<Polygon>& polys,
 // order of `bodies`. A cell takes that of the body that cuts it at the
 // start, the middle or the end of the step (the last one with an option,
 // should two bodies cut the same cell).
+// `reuse` (optional, with `g0known`): the MovingGeometry of the previous step
+// of this grid, brought back to rest by commitMoving — its g0 IS `g0known`.
+// It is taken over and only the cells the bodies reach are written, instead
+// of copying the whole grid three times (g0, g1, avg). Same result.
 inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies,
                                   double dt, const Lattice& base,
                                   const Geometry* g0known = nullptr,
-                                  const std::vector<WallHeat>* walls = nullptr) {
+                                  const std::vector<WallHeat>* walls = nullptr,
+                                  MovingGeometry* reuse = nullptr) {
     MovingGeometry M;
     const std::size_t nb = bodies.size();
     std::vector<Polygon> half(nb), end(nb);
@@ -1347,11 +1369,26 @@ inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies
     }
     // rows of g1 / avg: the whole grid, or only the window when g0 is the
     // known geometry of this grid (cells outside keep its moments)
-    const auto rowsOf = [&](auto fn) {
-        return known ? buildRowsWindow(g, fn, base, M.g0, win)
-                     : buildRows(g, fn, base);
+    const auto sized = [&](const Geometry& G) {
+        return G.totx == g.totx() && G.toty == g.toty() &&
+               G.cell.size() == g.q.size();
     };
-    if (known)
+    const bool inPlace = known && reuse && reuse->rest && sized(reuse->g0) &&
+                         sized(reuse->g1) && sized(reuse->avg) &&
+                         reuse->wx.size() == g.q.size() &&
+                         reuse->wy.size() == g.q.size();
+    if (inPlace) M = std::move(*reuse);
+    M.rest = false;
+    M.inPlace = inPlace;
+    int wnd[4] = {0, -1, 0, -1};
+    const auto rowsInto = [&](Geometry& dst, auto fn) {
+        if (inPlace) buildRowsWindowInto(dst, g, fn, base, win, wnd);
+        else if (known) dst = buildRowsWindow(g, fn, base, M.g0, win);
+        else dst = buildRows(g, fn, base);
+    };
+    if (inPlace) {
+        // g0 is the geometry of the grid already
+    } else if (known)
         M.g0 = *g0known;
     else
         M.g0 = buildRows(g, [&](std::size_t, double x0, double x1, double y0,
@@ -1361,17 +1398,19 @@ inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies
                 [&](std::size_t k) -> const Polygon& { return bodies[k].poly; },
                 box0, x0, x1, y0, y1);
         }, base);
-    M.g1 = rowsOf([&](std::size_t id, double x0, double x1, double y0,
-                      double y1) {
+    rowsInto(M.g1, [&](std::size_t id, double x0, double x1, double y0,
+                       double y1) {
         if (still(x0, x1, y0, y1)) return M.g0.cell[id];
         return polygonsMomentsBoxed(
             nb, [&](std::size_t k) -> const Polygon& { return end[k]; }, box1,
             x0, x1, y0, y1);
     });
-    M.wx.assign(g.q.size(), Real(0));
-    M.wy.assign(g.q.size(), Real(0));
-    M.avg = rowsOf([&](std::size_t id, double x0, double x1, double y0,
-                       double y1) {
+    if (!inPlace) { // (at rest they are zero already)
+        M.wx.assign(g.q.size(), Real(0));
+        M.wy.assign(g.q.size(), Real(0));
+    }
+    rowsInto(M.avg, [&](std::size_t id, double x0, double x1, double y0,
+                        double y1) {
         // nothing moves here: the averaged apertures are the static ones
         if (still(x0, x1, y0, y1)) return M.g0.cell[id];
         CellMoments m;                       // closed fractions add up
@@ -1472,7 +1511,45 @@ inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies
             M.g1.cell[id].eb.wall = h;
         });
     if (!heated) M.wall.clear();
+    M.wi0 = wnd[0]; M.wi1 = wnd[1]; M.wj0 = wnd[2]; M.wj1 = wnd[3];
     return M;
+}
+
+// End of a step of a grid that keeps its MovingGeometry (buildMoving
+// `reuse`): `geo`, the geometry of the grid, becomes g1, and M goes back to
+// rest on g1. After a build in place only the cells that build wrote are
+// touched; otherwise (first step, or walls with a thermal option, whose
+// marks are not confined to those cells) whole grids are copied.
+inline void commitMoving(MovingGeometry& M, Geometry& geo) {
+    const bool local = M.inPlace && M.wall.empty();
+    if (local) {
+        for (int j = M.wj0; j <= M.wj1; ++j)
+            for (int i = M.wi0; i <= M.wi1; ++i) {
+                const std::size_t id = std::size_t(j) * M.g1.totx + i;
+                const CellMoments& m = M.g1.cell[id];
+                geo.cell[id] = m;
+                M.g0.cell[id] = m;
+                M.avg.cell[id] = m;
+                M.wx[id] = 0;
+                M.wy[id] = 0;
+            }
+    } else {
+        geo = M.g1;
+        M.g0 = M.g1;
+        M.avg = M.g1;
+        M.wx.assign(M.g1.cell.size(), Real(0));
+        M.wy.assign(M.g1.cell.size(), Real(0));
+    }
+    for (Geometry* G : {&geo, &M.g0, &M.avg}) {
+        G->nFull = M.g1.nFull;
+        G->nCovered = M.g1.nCovered;
+        G->nCut = M.g1.nCut;
+    }
+    M.wall.clear();
+    M.rest = true;
+    M.inPlace = false;
+    M.wi0 = M.wj0 = 0;
+    M.wi1 = M.wj1 = -1;
 }
 
 inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies,

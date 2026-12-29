@@ -390,6 +390,9 @@ int main() {
     // the geometry at t^n, and copies the others. Bit for bit the same as
     // the full build, step after step (the t^{n+1} geometry of one step is
     // the known one of the next), with a body at rest next to the moving one.
+    // Same for the build that REUSES the MovingGeometry of the previous step
+    // (`reuse` + commitMoving: only the cells the bodies reach are written,
+    // nothing is copied), without and with a thermal option on the walls.
     {
         const Grid g(96, 48, 0, 0, 2, 1);
         const cutcell::Lattice lat{0, 0, double(g.dx), double(g.dy)};
@@ -403,6 +406,11 @@ int main() {
             return std::memcmp(&a, &b, sizeof(CellMoments)) == 0;
         };
         cutcell::Geometry known;
+        // [0]: adiabatic walls, [1]: moving body held at a temperature
+        const std::vector<WallHeat> heat{{1, Real(1.3)}, {0, Real(0)}};
+        cutcell::Geometry kept[2];
+        cutcell::MovingGeometry chain[2];
+        long diffR[2] = {0, 0}, inPlace[2] = {0, 0};
         long diff = 0, steps = 0;
         double x = 0;
         for (; x < 0.9; ++steps) {
@@ -431,9 +439,47 @@ int main() {
                     full.g1.nCovered != win.g1.nCovered)
                     ++diff;
             }
+            for (int h = 0; h < 2; ++h) {
+                const std::vector<WallHeat>* w = h ? &heat : nullptr;
+                const cutcell::MovingGeometry ref =
+                    h ? cutcell::buildMoving(g, bodies, 0.01, lat,
+                                             steps ? &kept[h] : nullptr, w)
+                      : full;
+                cutcell::MovingGeometry r = cutcell::buildMoving(
+                    g, bodies, 0.01, lat, steps ? &kept[h] : nullptr, w,
+                    &chain[h]);
+                if (r.inPlace) ++inPlace[h];
+                if (steps == 0) kept[h] = r.g0;
+                for (std::size_t c = 0; c < ref.g1.cell.size(); ++c)
+                    if (!same(ref.g0.cell[c], r.g0.cell[c]) ||
+                        !same(ref.g1.cell[c], r.g1.cell[c]) ||
+                        ref.avg.cell[c].apXhi != r.avg.cell[c].apXhi ||
+                        ref.avg.cell[c].apYhi != r.avg.cell[c].apYhi ||
+                        ref.wx[c] != r.wx[c] || ref.wy[c] != r.wy[c])
+                        ++diffR[h];
+                if (ref.wall.size() != r.wall.size() ||
+                    (!ref.wall.empty() &&
+                     std::memcmp(ref.wall.data(), r.wall.data(),
+                                 ref.wall.size() * sizeof(WallHeat)) != 0))
+                    ++diffR[h];
+                if (ref.g1.nFull != r.g1.nFull || ref.g1.nCut != r.g1.nCut ||
+                    ref.g1.nCovered != r.g1.nCovered)
+                    ++diffR[h];
+                cutcell::commitMoving(r, kept[h]);
+                for (std::size_t c = 0; c < ref.g1.cell.size(); ++c)
+                    if (!same(ref.g1.cell[c], kept[h].cell[c])) ++diffR[h];
+                if (kept[h].nCut != ref.g1.nCut) ++diffR[h];
+                chain[h] = std::move(r);
+            }
             known = full.g1;
             x += dx;
         }
+        std::printf("moving geometry, reused from step to step vs rebuilt: "
+                    "%ld differences (%ld steps in place), with a thermal "
+                    "option %ld (%ld in place)\n",
+                    diffR[0], inPlace[0], diffR[1], inPlace[1]);
+        ok = ok && diffR[0] == 0 && diffR[1] == 0 && inPlace[0] == steps - 1 &&
+             inPlace[1] == steps - 1;
         std::printf("moving geometry, windowed vs full build over %ld steps: "
                     "%ld differences\n", steps, diff);
         ok = ok && diff == 0 && steps > 100;
