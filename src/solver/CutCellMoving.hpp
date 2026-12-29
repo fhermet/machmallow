@@ -31,6 +31,7 @@
 #include "geometry/CutCell.hpp"
 #include "numerics/Hllc.hpp"
 #include "physics/Euler.hpp"
+#include "solver/Weno2D.hpp"
 #include "solver/CutCell2D.hpp"   // floorState
 #include "solver/Muscl2D.hpp"     // hllcFluxY
 
@@ -158,13 +159,51 @@ inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
 // geometry carries a thermal option for the cell (`M.wall`, cf.
 // cutCellDcO2): heat k (T_probe - T_wall) / d_n taken from the gas, or the
 // flux Q given to it. `power` counts the work of the wall, not that heat.
+// WENO5 away from the bodies (`weno`): a face whose six cells along its
+// normal are whole fluid cells at t^n and at t^{n+1} takes its two states
+// from the WENO5 reconstruction of the primitive variables (the one of
+// Weno2D.hpp) instead of the limited linear one. Every other face — next to
+// a body, on a physical boundary — keeps the 2nd-order states. The balance,
+// the apertures and the time integration are unchanged.
+inline bool wenoFace(const cutcell::MovingGeometry& M, int i, int j, int di,
+                     int dj) {
+    const Real full = Real(1) - Real(1e-6);
+    for (int k = -2; k <= 3; ++k) {
+        const int ii = i + k * di, jj = j + k * dj;
+        if (ii < 0 || ii >= M.g0.totx || jj < 0 || jj >= M.g0.toty)
+            return false;
+        if (M.g0.at(ii, jj).vol < full || M.g1.at(ii, jj).vol < full)
+            return false;
+    }
+    return true;
+}
+template <class PrimAt>
+inline void wenoStates(PrimAt&& primAt, int i, int j, int di, int dj, Prim& L,
+                       Prim& R) {
+    using wenodetail::weno5;
+    Prim w[6];
+    for (int k = 0; k < 6; ++k) w[k] = primAt(i + (k - 2) * di, j + (k - 2) * dj);
+    Real* pl = &L.rho;
+    Real* pr = &R.rho;
+    for (int m = 0; m < NVARS; ++m) {
+        const auto v = [&](int k) { return (&w[k].rho)[m]; };
+        pl[m] = weno5(v(0), v(1), v(2), v(3), v(4));
+        pr[m] = weno5(v(5), v(4), v(3), v(2), v(1));
+    }
+    L.rho = std::max(L.rho, RHO_FLOOR);
+    L.p = std::max(L.p, P_FLOOR);
+    R.rho = std::max(R.rho, RHO_FLOOR);
+    R.p = std::max(R.p, P_FLOOR);
+}
+
 inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
                               const cutcell::Geometry& geo,
                               const std::vector<PrimGrad>* gradIn,
                               unsigned physSides, std::vector<Cons>* Fx,
                               std::vector<Cons>* Fy, double& power,
-                              Real mu = 0) {
+                              Real mu = 0, bool weno = false) {
     const bool o2 = gradIn != nullptr;
+    const auto primAt = [&](int i, int j) { return toPrim(g.at(i, j)); };
     const bool visc = mu > 0 && o2;
     const Real dx = g.dx, dy = g.dy, tiny = Real(1e-9);
     const Real hx = Real(0.5) * dx, hy = Real(0.5) * dy;
@@ -196,7 +235,13 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
                               (i + 1 >= NG + g.nx && (physSides & SideRight));
             const Real ox = wall ? Real(0) : hx;
             const unsigned tight = physSides >> SideTightShift;
-            const Prim wL = state(i, j, ox, 0), wR = state(i + 1, j, -ox, 0);
+            Prim wL, wR;
+            if (weno && !wall && wenoFace(M, i, j, 1, 0)) {
+                wenoStates(primAt, i, j, 1, 0, wL, wR);
+            } else {
+                wL = state(i, j, ox, 0);
+                wR = state(i + 1, j, -ox, 0);
+            }
             Cons f = (a * dy) *
                      (i < NG && (tight & SideLeft)
                           ? wallFluxX(wR, -wR.u)
@@ -231,7 +276,13 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
                               (j + 1 >= NG + g.ny && (physSides & SideTop));
             const Real oy = wall ? Real(0) : hy;
             const unsigned tight = physSides >> SideTightShift;
-            const Prim wB = state(i, j, 0, oy), wT = state(i, j + 1, 0, -oy);
+            Prim wB, wT;
+            if (weno && !wall && wenoFace(M, i, j, 0, 1)) {
+                wenoStates(primAt, i, j, 0, 1, wB, wT);
+            } else {
+                wB = state(i, j, 0, oy);
+                wT = state(i, j + 1, 0, -oy);
+            }
             Cons f = (a * dx) *
                      (j < NG && (tight & SideBottom)
                           ? wallFluxY(wT, -wT.v)
@@ -557,7 +608,8 @@ inline double stepCutCellMoving(Grid& g, const cutcell::MovingGeometry& M,
 // the final balance (it is linear in the rate, as in the static RK2).
 template <class Fill>
 inline double stepCutCellMovingO2(Grid& g, const cutcell::MovingGeometry& M,
-                                  Real dt, Fill fill, bool limited = true) {
+                                  Real dt, Fill fill, bool limited = true,
+                                  bool weno = false) {
     const unsigned all = SideLeft | SideRight | SideBottom | SideTop;
     fill(g);
     std::vector<PrimGrad> gr = lsqGradients(g, M.g0, limited);
@@ -567,7 +619,7 @@ inline double stepCutCellMovingO2(Grid& g, const cutcell::MovingGeometry& M,
     }
     double p0 = 0, p1 = 0;
     std::vector<Cons> dU =
-        moving::rate(g, M, M.g0, &gr, all, nullptr, nullptr, p0);
+        moving::rate(g, M, M.g0, &gr, all, nullptr, nullptr, p0, 0, weno);
     Grid gs = g;                                  // predicted state U*
     moving::update(gs, g, M, dU, dt);
     fill(gs);
@@ -577,7 +629,7 @@ inline double stepCutCellMovingO2(Grid& g, const cutcell::MovingGeometry& M,
         gr = lsqGradients(gs, M.g1, limited);
     }
     const std::vector<Cons> dU1 =
-        moving::rate(gs, M, M.g1, &gr, all, nullptr, nullptr, p1);
+        moving::rate(gs, M, M.g1, &gr, all, nullptr, nullptr, p1, 0, weno);
     for (std::size_t k = 0; k < dU.size(); ++k)
         dU[k] = Real(0.5) * (dU[k] + dU1[k]);
     moving::update(g, g, M, dU, dt);

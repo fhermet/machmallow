@@ -937,7 +937,7 @@ private:
                                       withTightSides(u.sides,
                                                      cfg_.tightSides),
                                       u.Fx, u.Fy, u.Fpx, u.Fpy, dS, pw,
-                                      cfg_.mu, tr_());
+                                      cfg_.mu, tr_(), cfg_.weno && o2);
                     moving::injectG(*u.g, *u.phi, *u.Gm, gas_, u.s->M, geo,
                                     o2 ? u.grad : nullptr, u.s->inj,
                                     injectState, injectY, d, dS);
@@ -952,7 +952,7 @@ private:
                         *u.g, u.s->M, end ? u.s->M.g1 : u.s->M.g0,
                         o2 ? u.grad : nullptr,
                         withTightSides(u.sides, cfg_.tightSides), u.Fx, u.Fy,
-                        pw, cfg_.mu);
+                        pw, cfg_.mu, cfg_.weno && o2);
                     moving::inject(*u.g, u.s->M, end ? u.s->M.g1 : u.s->M.g0,
                                    o2 ? u.grad : nullptr, u.s->inj,
                                    injectState, d);

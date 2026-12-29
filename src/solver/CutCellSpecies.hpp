@@ -183,7 +183,8 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
                                std::vector<Cons>* Fy, std::vector<Real>* Fpx,
                                std::vector<Real>* Fpy, std::vector<Cons>& dS,
                                double& power, Real mu = 0,
-                               const GasTransport* tr = nullptr) {
+                               const GasTransport* tr = nullptr,
+                               bool weno = false) {
     const bool o2 = gradIn != nullptr;
     // `tr`: the gases have their own viscosity, Prandtl number and gas
     // constant (cf. GasTransport and addViscousFluxes): T = p / (rho R(Y)),
@@ -252,15 +253,45 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
         const std::size_t a = g.idx(i, j), b = g.idx(i1, j1);
         const Real o = wall ? Real(0) : (di ? hx : hy);
         const Real h = wall ? Real(0) : Real(0.5);
-        const Real YL = Yof(i, j) + h * slope(Yof, i, j, di, dj);
-        const Real YR = Yof(i1, j1) - h * slope(Yof, i1, j1, di, dj);
-        const Real GL =
-            std::clamp(Gm[a] + h * slope(Gof, i, j, di, dj), Gmin, Gmax);
-        const Real GR =
-            std::clamp(Gm[b] - h * slope(Gof, i1, j1, di, dj), Gmin, Gmax);
+        // WENO5 away from the bodies (cf. moving::wenoFace): the two states,
+        // Y and Gamma of the face from the six whole cells along its normal
+        const bool w5 = weno && !wall && tw == 0 && wenoFace(M, i, j, di, dj);
+        Real YL, YR, GL, GR;
+        Prim wL5{}, wR5{};
+        if (w5) {
+            using wenodetail::weno5;
+            wenoStates(
+                [&](int ii, int jj) {
+                    const std::size_t c = g.idx(ii, jj);
+                    return toPrimG(g.q[c], Gm[c]);
+                },
+                i, j, di, dj, wL5, wR5);
+            Real Yc[6], Gc[6];
+            for (int k = 0; k < 6; ++k) {
+                Yc[k] = Yof(i + (k - 2) * di, j + (k - 2) * dj);
+                Gc[k] = Gof(i + (k - 2) * di, j + (k - 2) * dj);
+            }
+            YL = std::clamp(weno5(Yc[0], Yc[1], Yc[2], Yc[3], Yc[4]), B.Ylo,
+                            B.Yhi);
+            YR = std::clamp(weno5(Yc[5], Yc[4], Yc[3], Yc[2], Yc[1]), B.Ylo,
+                            B.Yhi);
+            GL = std::clamp(weno5(Gc[0], Gc[1], Gc[2], Gc[3], Gc[4]), Gmin,
+                            Gmax);
+            GR = std::clamp(weno5(Gc[5], Gc[4], Gc[3], Gc[2], Gc[1]), Gmin,
+                            Gmax);
+        } else {
+            YL = Yof(i, j) + h * slope(Yof, i, j, di, dj);
+            YR = Yof(i1, j1) - h * slope(Yof, i1, j1, di, dj);
+            GL = std::clamp(Gm[a] + h * slope(Gof, i, j, di, dj), Gmin, Gmax);
+            GR = std::clamp(Gm[b] - h * slope(Gof, i1, j1, di, dj), Gmin,
+                            Gmax);
+        }
         Real ss = 0;
         Cons f;
-        if (tw != 0) {
+        if (w5) {
+            f = al * (di ? hllcFluxXG(wL5, 1 + 1 / GL, wR5, 1 + 1 / GR, &ss)
+                         : hllcFluxYG(wL5, 1 + 1 / GL, wR5, 1 + 1 / GR, &ss));
+        } else if (tw != 0) {
             const Prim w = tw > 0 ? state(i, j, di ? o : 0, di ? 0 : o)
                                   : state(i1, j1, di ? -o : 0, di ? 0 : -o);
             const Real un = di ? w.u : w.v;

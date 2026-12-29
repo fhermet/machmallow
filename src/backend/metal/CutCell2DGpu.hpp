@@ -48,6 +48,28 @@ public:
     // two gases with their own viscosity, Prandtl number and gas constant
     // (moving two-gas kernels)
     void setTransport(const GasTransport& tr) { tr_ = tr; trOn_ = true; }
+    // Moving path: WENO5 states on the faces away from the bodies (mirror
+    // of the `weno` argument of moving::rate / rateG). The flux kernels
+    // come from a library of their own, compiled with MV_WENO: those of
+    // the 2nd-order scheme are left as they are, bit for bit. To be called
+    // once the moving path (and the species) are enabled.
+    void setWeno() {
+        if (!libW_)
+            libW_ = ctx_.compileLibrary("cutcell.metal", "#define MV_WENO 1\n");
+        for (int k = 0; k < 2; ++k) {
+            const std::string sfx = k ? "_pool" : "";
+            const auto swap = [&](MTL::ComputePipelineState*& pso,
+                                  const char* name) {
+                if (!pso) return;
+                pso->release();
+                pso = ctx_.makePipeline(libW_, (name + sfx).c_str());
+            };
+            swap(mv_[k].fluxX, "mv_flux_x");
+            swap(mv_[k].fluxY, "mv_flux_y");
+            swap(sp_[k].fluxX, "mv_flux_x_g");
+            swap(sp_[k].fluxY, "mv_flux_y_g");
+        }
+    }
     // Sides of the plain grid (mm::Side bits) that are tight walls: their
     // faces get the wall flux (2nd-order path). A pool slot carries them in
     // its side mask (setPoolSides, withTightSides); the moving path in the
@@ -113,6 +135,7 @@ public:
                   sp_[k].apply})
                 if (p) p->release();
         }
+        if (libW_) libW_->release();
         lib_->release();
     }
     CutCell2DGpu(const CutCell2DGpu&) = delete;
@@ -1179,6 +1202,7 @@ private:
     Real mu_ = 0, kT_ = 0; // viscous terms (0 = inviscid)
     std::uint32_t tight_ = 0; // tight walls of the plain grid
     MTL::Library* lib_ = nullptr;
+    MTL::Library* libW_ = nullptr; // kernels compiled with MV_WENO
     MTL::ComputePipelineState *fluxX_ = nullptr, *fluxY_ = nullptr,
                               *dc_ = nullptr, *hybrid_ = nullptr,
                               *update_ = nullptr;

@@ -11,7 +11,9 @@
 //      1st and 2nd order;
 //   4. shock piston on 2 levels: plateaus against the exact solution;
 //   5. viscous (increment 7): Rayleigh layer on a no-slip wall sliding and
-//      advancing into the gas, 2 levels (cf. cutcell_moving_viscous).
+//      advancing into the gas, 2 levels (cf. cutcell_moving_viscous);
+//   6. WENO5 away from the bodies (cfg.weno, cf. weno_bodies): gates 2 and 3
+//      again, the kernels against moving::wenoFace / wenoStates.
 
 #include "amr/AmrGpuMLCut.hpp"
 #include "amr/AmrML.hpp"
@@ -32,6 +34,7 @@ namespace {
 
 const double G = double(GAMMA);
 const int BC = 4;
+bool WENO = false; // gate 6: the runs that follow use cfg.weno
 
 AmrConfig config(int levels, bool o2, Real tag) {
     AmrConfig cfg;
@@ -39,6 +42,7 @@ AmrConfig config(int levels, bool o2, Real tag) {
     cfg.maxLevels = levels;
     cfg.cutCell = true;
     cfg.cutCellO2 = o2;
+    cfg.weno = WENO;
     cfg.reflux = true;
     cfg.subcycle = true;
     cfg.regridEvery = 2;
@@ -217,10 +221,11 @@ bool closedBox(MetalContext& ctx) {
         lo = std::min(lo, gpu.patchCount(levels - 1));
         hi = std::max(hi, gpu.patchCount(levels - 1));
     }
-    std::printf("closed box, 3 subcycled levels, flow tagging: GPU mass drift "
+    std::printf("%sclosed box, 3 subcycled levels, flow tagging: GPU mass drift "
                 "%.3e over %d steps (finest patches %zu..%zu) | CPU/GPU gap "
-                "over the first 40 steps %.3e, same hierarchy: %s\n", drift,
-                steps, lo, hi, dmax, same ? "yes" : "no");
+                "over the first 40 steps %.3e, same hierarchy: %s\n",
+                WENO ? "WENO5, " : "", drift, steps, lo, hi, dmax,
+                same ? "yes" : "no");
     // mass: fp32 floor of ~100 steps on 3 levels. The gap is checked while the
     // two runs still share their hierarchy (rounding eventually flips a tag).
     return drift < 2e-7 && dmax < 1e-4 && same && hi > lo;
@@ -298,9 +303,11 @@ bool blob(MetalContext& ctx, bool o2) {
     bool same = true;
     const double d = gap(cpu, gpu, levels, same);
     const double eC = blobL1(cpu, B, levels), eG = blobL1(gpu, B, levels);
-    std::printf("blob + body moving with the flow, 2 levels, order %d: L1(rho) "
-                "CPU %.4e, GPU %.4e | CPU/GPU gap %.3e, same hierarchy: %s\n",
-                o2 ? 2 : 1, eC, eG, d, same ? "yes" : "no");
+    std::printf("%sblob + body moving with the flow, 2 levels, order %d: "
+                "L1(rho) CPU %.4e, GPU %.4e | CPU/GPU gap %.3e, same "
+                "hierarchy: %s\n",
+                WENO ? "WENO5, " : "", o2 ? 2 : 1, eC, eG, d,
+                same ? "yes" : "no");
     return std::fabs(eG - eC) < 0.02 * eC && d < 1e-4 && same;
 }
 
@@ -474,6 +481,10 @@ int main() {
     ok = blob(ctx, true) && ok;
     ok = piston(ctx) && ok;
     ok = rayleigh(ctx) && ok;
+    WENO = true;
+    ok = closedBox(ctx) && ok;
+    ok = blob(ctx, true) && ok;
+    WENO = false;
     std::printf(ok ? "PASS\n" : "FAIL\n");
     return ok ? 0 : 1;
 }

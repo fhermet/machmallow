@@ -690,6 +690,51 @@ inline float4 ebMovingWallFlux(float4 w, float nox, float noy, float wx,
     return float4(0.0f, ps * nox, ps * noy, ps * (wx * nox + wy * noy));
 }
 
+// WENO5 away from the bodies (mirror of moving::wenoFace / wenoStates): the
+// face between the cell `id` and the next along the stride `st` takes its
+// two states from the WENO5 reconstruction of the primitive variables when
+// its six cells are whole fluid cells at t^n and at t^{n+1}. Compiled only
+// in the library built with MV_WENO (CutCell2DGpu::setWeno), which gives
+// the flux kernels of `scheme = weno5`: the kernels of the 2nd-order scheme
+// are those of a source without these lines, bit for bit.
+#ifdef MV_WENO
+inline float mvWeno5(float v0, float v1, float v2, float v3, float v4) {
+    const float EPS = 1e-6f;
+    const float q0 = (2.0f * v0 - 7.0f * v1 + 11.0f * v2) / 6.0f;
+    const float q1 = (-v1 + 5.0f * v2 + 2.0f * v3) / 6.0f;
+    const float q2 = (2.0f * v2 + 5.0f * v3 - v4) / 6.0f;
+    const float c13 = 13.0f / 12.0f;
+    const float b0 = c13 * (v0 - 2.0f * v1 + v2) * (v0 - 2.0f * v1 + v2) +
+                     0.25f * (v0 - 4.0f * v1 + 3.0f * v2) *
+                         (v0 - 4.0f * v1 + 3.0f * v2);
+    const float b1 = c13 * (v1 - 2.0f * v2 + v3) * (v1 - 2.0f * v2 + v3) +
+                     0.25f * (v1 - v3) * (v1 - v3);
+    const float b2 = c13 * (v2 - 2.0f * v3 + v4) * (v2 - 2.0f * v3 + v4) +
+                     0.25f * (3.0f * v2 - 4.0f * v3 + v4) *
+                         (3.0f * v2 - 4.0f * v3 + v4);
+    const float w0 = 0.1f / ((EPS + b0) * (EPS + b0));
+    const float w1 = 0.6f / ((EPS + b1) * (EPS + b1));
+    const float w2 = 0.3f / ((EPS + b2) * (EPS + b2));
+    return (w0 * q0 + w1 * q1 + w2 * q2) / (w0 + w1 + w2);
+}
+inline bool mvWenoFace(device const MVMom* M, int id, int st) {
+    const float full = 1.0f - 1e-6f;
+    for (int k = -2; k <= 3; ++k) {
+        const int c = id + k * st;
+        if (M[c].k0 < full || M[c].k1 < full) return false;
+    }
+    return true;
+}
+// (w[k]: primitive states of the six cells, k = 2 the lower cell of the face)
+inline void mvWenoLR(thread float4* w, thread float4& L, thread float4& R) {
+    for (int m = 0; m < 4; ++m) {
+        L[m] = mvWeno5(w[0][m], w[1][m], w[2][m], w[3][m], w[4][m]);
+        R[m] = mvWeno5(w[5][m], w[4][m], w[3][m], w[2][m], w[1][m]);
+    }
+    L.x = max(L.x, RHO_FLOOR); L.w = max(L.w, P_FLOOR);
+    R.x = max(R.x, RHO_FLOOR); R.w = max(R.w, P_FLOOR);
+}
+#endif
 inline void mvFluxXBody(device const float4* q, device const MVMom* M,
                         device const float4* Gdx, device const float4* Gdy,
                         device float4* Fx, constant MVP& P, int base, int i,
@@ -698,9 +743,21 @@ inline void mvFluxXBody(device const float4* q, device const MVMom* M,
     const float a = M[id].ax;
     if (a <= TINY) { Fx[id] = float4(0.0f); return; }
     const float ox = (M[id].flags & MV_CONSTX) ? 0.0f : 0.5f * P.dx;
+#ifdef MV_WENO
+    float4 wL, wR;
+    if (!(M[id].flags & MV_CONSTX) && mvWenoFace(M, id, 1)) {
+        float4 w[6];
+        for (int k = 0; k < 6; ++k) w[k] = toPrim(q[id + k - 2]);
+        mvWenoLR(w, wL, wR);
+    } else {
+        wL = recon(toPrim(q[id]), Gdx[id], Gdy[id], ox, 0.0f);
+        wR = recon(toPrim(q[id + 1]), Gdx[id + 1], Gdy[id + 1], -ox, 0.0f);
+    }
+#else
     const float4 wL = recon(toPrim(q[id]), Gdx[id], Gdy[id], ox, 0.0f);
     const float4 wR = recon(toPrim(q[id + 1]), Gdx[id + 1], Gdy[id + 1], -ox,
                             0.0f);
+#endif
     float4 f = (a * P.dy) *
                ((M[id].flags & MV_WALLX)
                     ? (i < NG ? wallFluxX(wR, -wR.y) : wallFluxX(wL, wL.y))
@@ -728,9 +785,22 @@ inline void mvFluxYBody(device const float4* q, device const MVMom* M,
     const float a = M[id].ay;
     if (a <= TINY) { Fy[id] = float4(0.0f); return; }
     const float oy = (M[id].flags & MV_CONSTY) ? 0.0f : 0.5f * P.dy;
+#ifdef MV_WENO
+    float4 wB, wT;
+    if (!(M[id].flags & MV_CONSTY) && mvWenoFace(M, id, P.tx)) {
+        float4 w[6];
+        for (int k = 0; k < 6; ++k) w[k] = toPrim(q[id + (k - 2) * P.tx]);
+        mvWenoLR(w, wB, wT);
+    } else {
+        wB = recon(toPrim(q[id]), Gdx[id], Gdy[id], 0.0f, oy);
+        wT = recon(toPrim(q[id + P.tx]), Gdx[id + P.tx], Gdy[id + P.tx],
+                   0.0f, -oy);
+    }
+#else
     const float4 wB = recon(toPrim(q[id]), Gdx[id], Gdy[id], 0.0f, oy);
     const float4 wT = recon(toPrim(q[id + P.tx]), Gdx[id + P.tx],
                             Gdy[id + P.tx], 0.0f, -oy);
+#endif
     float4 f = (a * P.dx) *
                ((M[id].flags & MV_WALLY)
                     ? (j < NG ? wallFluxY(wT, -wT.z) : wallFluxY(wB, wB.z))
@@ -1234,6 +1304,7 @@ inline void mvFaceG(device const float4* q, device const MVMom* M,
     const float h = cst ? 0.0f : P.sHalf;
     const float2 sL = mvSlopeYG(q, S, M, id, st, P.stage);
     const float2 sR = mvSlopeYG(q, S, M, id + st, st, P.stage);
+#ifndef MV_WENO
     const float YL = mvY(q, S, id) + h * sL.x;
     const float YR = mvY(q, S, id + st) - h * sR.x;
     const float GL = clamp(S[id].y + h * sL.y, P.gLo, P.gHi);
@@ -1242,6 +1313,32 @@ inline void mvFaceG(device const float4* q, device const MVMom* M,
                             x ? o : 0.0f, x ? 0.0f : o);
     const float4 wR = recon(toPrimG(q[id + st], S[id + st].y), Gdx[id + st],
                             Gdy[id + st], x ? -o : 0.0f, x ? 0.0f : -o);
+#else
+    float YL = mvY(q, S, id) + h * sL.x;
+    float YR = mvY(q, S, id + st) - h * sR.x;
+    float GL = clamp(S[id].y + h * sL.y, P.gLo, P.gHi);
+    float GR = clamp(S[id + st].y - h * sR.y, P.gLo, P.gHi);
+    float4 wL = recon(toPrimG(q[id], S[id].y), Gdx[id], Gdy[id],
+                      x ? o : 0.0f, x ? 0.0f : o);
+    float4 wR = recon(toPrimG(q[id + st], S[id + st].y), Gdx[id + st],
+                      Gdy[id + st], x ? -o : 0.0f, x ? 0.0f : -o);
+    if (!cst && tw == 0 && mvWenoFace(M, id, st)) {
+        // WENO5 away from the bodies: states, Y and Gamma of the face
+        float4 w[6];
+        float Yc[6], Gc[6];
+        for (int k = 0; k < 6; ++k) {
+            const int c = id + (k - 2) * st;
+            w[k] = toPrimG(q[c], S[c].y);
+            Yc[k] = mvY(q, S, c);
+            Gc[k] = S[c].y;
+        }
+        mvWenoLR(w, wL, wR);
+        YL = clamp(mvWeno5(Yc[0], Yc[1], Yc[2], Yc[3], Yc[4]), -0.5f, 1.5f);
+        YR = clamp(mvWeno5(Yc[5], Yc[4], Yc[3], Yc[2], Yc[1]), -0.5f, 1.5f);
+        GL = clamp(mvWeno5(Gc[0], Gc[1], Gc[2], Gc[3], Gc[4]), P.gLo, P.gHi);
+        GR = clamp(mvWeno5(Gc[5], Gc[4], Gc[3], Gc[2], Gc[1]), P.gLo, P.gHi);
+    }
+#endif
     float ss = 0.0f;
     float4 f;
     if (tw != 0) { // tight wall of the domain: ghost below (-1) or above

@@ -18,7 +18,10 @@
 //   4. open sides (`farfield`, `outflow` of the case files, built from the
 //      waves with the Gamma of each cell): same fields with an interface
 //      and a box crossing the domain, the CPU filling the ghosts of both
-//      classes.
+//      classes;
+//   5. WENO5 away from the bodies (cfg.weno, cf. weno_bodies): gate 2 again
+//      on 3 levels, the two-gas kernel against moving::rateG. The pressure
+//      gate is the one of the CPU class there (2e-4: coarse-fine coupling).
 //
 // Usage: ./body_species_gpu
 #include "amr/AmrGpuMLCut.hpp"
@@ -48,6 +51,7 @@ namespace {
 
 constexpr int N = 32, BC = 4, LEVELS = 3;
 constexpr double VN = 3.5, RHOE = 1.2, PE = 1.5; // what a box blows
+bool WENO = false; // gate 5: the runs that follow use cfg.weno
 
 InjEdge edgeOf(const Polygon& P, std::size_t k) {
     double area = 0, size = 0;
@@ -81,6 +85,7 @@ AmrConfig config(double g1, double g2, int levels = LEVELS) {
     cfg.species = true;
     cfg.gamma1 = Real(g1);
     cfg.gamma2 = Real(g2);
+    cfg.weno = WENO;
     return cfg;
 }
 
@@ -391,6 +396,21 @@ bool interfaceGate(MetalContext& ctx) {
     return ok(a) && ok(b) && a.fine > 0;
 }
 
+bool wenoGate(MetalContext& ctx) {
+    WENO = true;
+    const IfaceRun a = interfaceRun(ctx, LEVELS);
+    WENO = false;
+    std::printf("gate 5 — WENO5 away from the bodies, interface carried with "
+                "a box, 3 subcycled levels, %d steps, up to %zu finest "
+                "patches: CPU/GPU state %.2e, scalars %.2e (gates 1e-4), "
+                "same hierarchy: %s; on the GPU max |p - 1| %.2e (gate "
+                "2e-4), species mass drift %.2e (gate 5e-6)\n",
+                a.steps, a.fine, a.worst.state, a.worst.scal,
+                a.worst.same ? "yes" : "NO", a.worst.pErr, a.drift);
+    return a.worst.state < 1e-4 && a.worst.scal < 1e-4 && a.worst.same &&
+           a.worst.pErr < 2e-4 && a.drift < 5e-6 && a.fine > 0;
+}
+
 // ---- gate 3: free body driven by a jet of gas 2 ----------------------------
 bool freeGate(MetalContext& ctx) {
     const double g1 = 1.4, g2 = 1.25;
@@ -527,6 +547,7 @@ int main() {
     ok = interfaceGate(ctx) && ok;
     ok = freeGate(ctx) && ok;
     ok = openGate(ctx) && ok;
+    ok = wenoGate(ctx) && ok;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
