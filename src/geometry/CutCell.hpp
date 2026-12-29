@@ -16,6 +16,7 @@
 // construction. All geometry math is done in double (fp32 solver reads Real).
 #pragma once
 
+#include "core/Boundary.hpp"
 #include "core/Grid.hpp"
 #include "core/Parallel.hpp"
 
@@ -31,6 +32,7 @@ struct EBFace {
     Real area = 0;          // length of the interface segment (2D "area")
     Real nx = 0, ny = 0;    // unit normal, pointing solid -> fluid
     Real cx = 0, cy = 0;    // centroid (placeholder in phase 1; used at 2nd order)
+    WallHeat wall;          // thermal option of this wall ([solid] wall.N)
 };
 
 struct CellMoments {

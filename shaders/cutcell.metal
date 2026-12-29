@@ -31,7 +31,8 @@ struct CCMom {
     float vol;                 // fluid volume fraction kappa
     float apXhi, apYhi;        // hi-face apertures (lo = neighbour's hi)
     float ebArea, ebnx, ebny;  // EB face length + normal (solid -> fluid)
-    float pad0, pad1;
+    float pad0, pad1;          // EB centroid offset from the cell centre
+    float wkind, wval;         // thermal option of the wall (1: T, 2: flux)
 };
 
 // ---- physics (verbatim from euler2d.metal) ------------------------------
@@ -224,7 +225,7 @@ inline float4 recon(float4 w, float4 gdx, float4 gdy, float ox, float oy) {
 // Jespersen limited (matches the CPU lsqGradients). Uniform grid, so the
 // neighbour offset is exactly (di*dx, dj*dy).
 // The fluid fraction is read through a float view of the geometry buffer
-// (vol[id * vs + vo]): CCMom has it at (8, 0), the moving-geometry record
+// (vol[id * vs + vo]): CCMom has it at (10, 0), the moving-geometry record
 // MVMom at (16, 0) for t^n and (16, 1) for t^{n+1}.
 // No-slip wall shear probe distance (mirror of solver/CutCell2D.hpp).
 inline float wallProbeDistance(float ox, float oy, float nx, float ny,
@@ -392,6 +393,9 @@ inline void ccDcO2Body(device const float4* q, device const CCMom* geo,
             const float un = wp.y * m.ebnx + wp.z * m.ebny;
             feb.y += P.mu * (wp.y - un * m.ebnx) / dn;
             feb.z += P.mu * (wp.z - un * m.ebny) / dn;
+            // thermal option of the wall (mirrors the CPU cutCellDcO2)
+            if (m.wkind == 1.0f) feb.w += P.kT * (wp.w / wp.x - m.wval) / dn;
+            else if (m.wkind == 2.0f) feb.w -= m.wval;
         }
         dU -= m.ebArea * feb;
     }
@@ -502,7 +506,7 @@ kernel void cc_grad(device const float4* q [[buffer(0)]],
                     device float4* Gdy [[buffer(3)]],
                     constant CCP& P [[buffer(4)]],
                     uint2 g [[thread_position_in_grid]]) {
-    ccGradBody(q, geo, 8, 0, Gdx, Gdy, P.tx, P.dx, P.dy, 0, int(g.x) + NG,
+    ccGradBody(q, geo, 10, 0, Gdx, Gdy, P.tx, P.dx, P.dy, 0, int(g.x) + NG,
                int(g.y) + NG);
 }
 kernel void cc_flux_x_o2(device const float4* q [[buffer(0)]],
@@ -554,7 +558,7 @@ kernel void cc_grad_pool(device const float4* q [[buffer(0)]],
                          constant CCP& P [[buffer(4)]],
                          device const uint* slots [[buffer(5)]],
                          uint3 g [[thread_position_in_grid]]) {
-    ccGradBody(q, geo, 8, 0, Gdx, Gdy, P.tx, P.dx, P.dy,
+    ccGradBody(q, geo, 10, 0, Gdx, Gdy, P.tx, P.dx, P.dy,
                int(slots[g.z]) * P.stride, int(g.x) + NG, int(g.y) + NG);
 }
 kernel void cc_flux_x_o2_pool(device const float4* q [[buffer(0)]],
