@@ -27,6 +27,10 @@ struct Params {
     float rA, rEa, rq, rTign; // single-step reaction (source kernels)
     int wkind[8];  // thermal options of the walls of the staircase bodies:
     float wval[8]; // mask value 3 + k -> option k (1: T, 2: heat flux)
+    // two gases with their own properties (trOn; cf. GasTransport on the
+    // CPU): viscosities, mu / Pr and gas constants, T = p / (rho R)
+    int trOn;
+    float mu1, mu2, mp1, mp2, r1, r2;
 };
 
 // ---- physics ------------------------------------------------------------
@@ -173,9 +177,27 @@ inline float4 bodyGhost(float4 w, uchar m, float h, constant Params& P) {
 // its 6-cell stencil (w00 | w10 normal, w0p/w0m/w1p/w1m transverse), as
 // the vector ADDED to the convective flux (mirrors the CPU
 // addViscousFluxes). One arithmetic for every path -> lock-step.
+// `mu`, `kT`: viscosity and conductivity of the face; `T00`, `T10`: the
+// temperatures of its two cells.
+inline float4 viscCoreXT(float4 w00, float4 w10, float4 w0p, float4 w0m,
+                         float4 w1p, float4 w1m, constant Params& P,
+                         float mu, float kT, float T00, float T10) {
+    const float ux = (w10.y - w00.y) / P.dx;
+    const float vx = (w10.z - w00.z) / P.dx;
+    const float Tx = (T10 - T00) / P.dx;
+    const float uy = ((w0p.y + w1p.y) - (w0m.y + w1m.y)) / (4.0f * P.dy);
+    const float vy = ((w0p.z + w1p.z) - (w0m.z + w1m.z)) / (4.0f * P.dy);
+    const float txx = mu * ((4.0f / 3.0f) * ux - (2.0f / 3.0f) * vy);
+    const float txy = mu * (uy + vx);
+    const float ub = 0.5f * (w00.y + w10.y);
+    const float vb = 0.5f * (w00.z + w10.z);
+    return float4(0.0f, -txx, -txy, -(ub * txx + vb * txy + kT * Tx));
+}
 inline float4 viscCoreX(float4 w00, float4 w10, float4 w0p, float4 w0m,
                         float4 w1p, float4 w1m, constant Params& P,
                         float kT) {
+    // (written out, not through viscCoreXT: the compiler then rounds as
+    // it did before the gases had their own properties)
     const float ux = (w10.y - w00.y) / P.dx;
     const float vx = (w10.z - w00.z) / P.dx;
     const float Tx = (w10.w / w10.x - w00.w / w00.x) / P.dx;
@@ -190,6 +212,20 @@ inline float4 viscCoreX(float4 w00, float4 w10, float4 w0p, float4 w0m,
 
 // Same for a y face (i, j+1/2): w00 | w01 normal, wp0/wm0/wp1/wm1
 // transverse.
+inline float4 viscCoreYT(float4 w00, float4 w01, float4 wp0, float4 wm0,
+                         float4 wp1, float4 wm1, constant Params& P,
+                         float mu, float kT, float T00, float T01) {
+    const float uy = (w01.y - w00.y) / P.dy;
+    const float vy = (w01.z - w00.z) / P.dy;
+    const float Ty = (T01 - T00) / P.dy;
+    const float ux = ((wp0.y + wp1.y) - (wm0.y + wm1.y)) / (4.0f * P.dx);
+    const float vx = ((wp0.z + wp1.z) - (wm0.z + wm1.z)) / (4.0f * P.dx);
+    const float txy = mu * (uy + vx);
+    const float tyy = mu * ((4.0f / 3.0f) * vy - (2.0f / 3.0f) * ux);
+    const float ub = 0.5f * (w00.y + w01.y);
+    const float vb = 0.5f * (w00.z + w01.z);
+    return float4(0.0f, -txy, -tyy, -(ub * txy + vb * tyy + kT * Ty));
+}
 inline float4 viscCoreY(float4 w00, float4 w01, float4 wp0, float4 wm0,
                         float4 wp1, float4 wm1, constant Params& P,
                         float kT) {
@@ -530,16 +566,56 @@ inline float kTofG(constant Params& P, float Ga, float Gb) {
 inline float4 primSc(device const float4* q, device const float2* sc, int c) {
     return toPrimG(q[c], sc[c].y);
 }
+// Gases with their own properties (P.trOn, mirrors the CPU GasTransport):
+// mass fraction of gas 2, then R, mu and k = (1 + Gamma) R mu / Pr of a cell.
+inline float trY(device const float4* q, device const float2* sc, int c) {
+    return clamp(sc[c].x / max(q[c].x, RHO_FLOOR), 0.0f, 1.0f);
+}
+inline float trR(constant Params& P, float Y) {
+    return P.r1 + Y * (P.r2 - P.r1);
+}
+inline float trMu(constant Params& P, float Y) {
+    return P.mu1 + Y * (P.mu2 - P.mu1);
+}
+inline float trK(constant Params& P, float Y, float G) {
+    return (1.0f + G) * trR(P, Y) * (P.mp1 + Y * (P.mp2 - P.mp1));
+}
+// the same with the properties of each gas (P.trOn)
+inline float4 viscFluxXGT(device const float4* q,
+        device const float2* sc, constant Params& P, int id) {
+    const float4 a = primSc(q, sc, id), b = primSc(q, sc, id + 1);
+    const float Ya = trY(q, sc, id), Yb = trY(q, sc, id + 1);
+    return viscCoreXT(
+        a, b, primSc(q, sc, id + P.tx), primSc(q, sc, id - P.tx),
+        primSc(q, sc, id + P.tx + 1), primSc(q, sc, id - P.tx + 1), P,
+        0.5f * (trMu(P, Ya) + trMu(P, Yb)),
+        0.5f * (trK(P, Ya, sc[id].y) + trK(P, Yb, sc[id + 1].y)),
+        a.w / (a.x * trR(P, Ya)), b.w / (b.x * trR(P, Yb)));
+}
 inline float4 viscFluxXG(device const float4* q, device const float2* sc,
                          constant Params& P, int id) {
+    if (P.trOn != 0) return viscFluxXGT(q, sc, P, id);
     return viscCoreX(primSc(q, sc, id), primSc(q, sc, id + 1),
                      primSc(q, sc, id + P.tx), primSc(q, sc, id - P.tx),
                      primSc(q, sc, id + P.tx + 1),
                      primSc(q, sc, id - P.tx + 1), P,
                      kTofG(P, sc[id].y, sc[id + 1].y));
 }
+// the same with the properties of each gas (P.trOn)
+inline float4 viscFluxYGT(device const float4* q,
+        device const float2* sc, constant Params& P, int id) {
+    const float4 a = primSc(q, sc, id), b = primSc(q, sc, id + P.tx);
+    const float Ya = trY(q, sc, id), Yb = trY(q, sc, id + P.tx);
+    return viscCoreYT(
+        a, b, primSc(q, sc, id + 1), primSc(q, sc, id - 1),
+        primSc(q, sc, id + P.tx + 1), primSc(q, sc, id + P.tx - 1), P,
+        0.5f * (trMu(P, Ya) + trMu(P, Yb)),
+        0.5f * (trK(P, Ya, sc[id].y) + trK(P, Yb, sc[id + P.tx].y)),
+        a.w / (a.x * trR(P, Ya)), b.w / (b.x * trR(P, Yb)));
+}
 inline float4 viscFluxYG(device const float4* q, device const float2* sc,
                          constant Params& P, int id) {
+    if (P.trOn != 0) return viscFluxYGT(q, sc, P, id);
     return viscCoreY(primSc(q, sc, id), primSc(q, sc, id + P.tx),
                      primSc(q, sc, id + 1), primSc(q, sc, id - 1),
                      primSc(q, sc, id + P.tx + 1),

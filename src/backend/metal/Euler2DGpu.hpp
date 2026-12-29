@@ -95,17 +95,31 @@ public:
         Real dt = cfl * std::min(dx_ / sx, dy_ / sy);
         if (mu_ > 0)
             dt = std::min(dt, viscousDtLimit(cfl, dx_, dy_,
-                                             mu_ / rhoMin(), gammaMax()));
+                                             mu_ / rhoMin(), gammaMax(),
+                                             transportDiffusivity()));
         return dt;
     }
 
     // `gamMax`: the larger gamma of the gases (two-gas case)
+    // `diffOverMu` > 0 (gases with their own properties): the factor
+    // that multiplies nu = mu / rho instead of max(4/3, gamMax / Pr).
     static Real viscousDtLimit(Real cfl, Real dx, Real dy, Real nu,
-                               Real gamMax = GAMMA) {
+                               Real gamMax = GAMMA, Real diffOverMu = 0) {
         const Real nuEff =
-            nu * std::max(Real(4.0 / 3.0), gamMax / PRANDTL);
+            nu * (diffOverMu > 0
+                      ? diffOverMu
+                      : std::max(Real(4.0 / 3.0), gamMax / PRANDTL));
         return cfl * Real(0.5) /
                (nuEff * (1 / (dx * dx) + 1 / (dy * dy)));
+    }
+
+    // Bound of the diffusivity of the two gases over mu_ (0 without their
+    // own properties): on the GPU the limit takes the smallest density of
+    // the grid, not the cell by cell value of the CPU classes.
+    Real transportDiffusivity() const {
+        return trOn_ && mu_ > 0
+                   ? tr_.diffusivityMax(gas_.gamma1, gas_.gamma2) / mu_
+                   : Real(0);
     }
 
     Real gammaMax() const {
@@ -173,6 +187,8 @@ public:
 
     // Dynamic viscosity for the flux kernels (0 = inviscid Euler).
     void setViscosity(Real mu) { mu_ = mu; }
+    // two gases with their own viscosity, Prandtl number and gas constant
+    void setTransport(const GasTransport& tr) { tr_ = tr; trOn_ = true; }
     // Thermal options of the walls of the staircase bodies (mask value
     // MaskBodyWall + k -> walls[k]; MaxBodyWalls entries).
     void setBodyWalls(const WallHeat* walls) {
@@ -351,6 +367,16 @@ public:
         float rA = 0, rEa = 0, rq = 0, rTign = 0; // reaction source
         std::int32_t wkind[MaxBodyWalls] = {}; // body wall options, by
         float wval[MaxBodyWalls] = {};         // mask value (cf. the shader)
+        // two gases with their own properties (cf. the shader)
+        std::int32_t trOn = 0;
+        float mu1 = 0, mu2 = 0, mp1 = 0, mp2 = 0, r1 = 1, r2 = 1;
+        void setTransport(const GasTransport* tr) {
+            if (tr == nullptr) return;
+            trOn = 1;
+            mu1 = tr->mu1; mu2 = tr->mu2;
+            mp1 = tr->mu1 / tr->pr1; mp2 = tr->mu2 / tr->pr2;
+            r1 = tr->r1; r2 = tr->r2;
+        }
         void setBodyWalls(const WallHeat* walls) {
             for (int k = 0; k < MaxBodyWalls; ++k) {
                 wkind[k] = walls[k].kind;
@@ -366,6 +392,7 @@ private:
         Params p{tx_, ty_, nx_, ny_, dx_, dy_, dt, 0, mu_, kT, gx_, gy_,
                  gas_.gamma1, gas_.gamma2};
         p.setBodyWalls(walls_);
+        p.setTransport(trOn_ ? &tr_ : nullptr);
         return p;
     }
 
@@ -393,6 +420,8 @@ private:
     WallHeat walls_[MaxBodyWalls];
     bool species_ = false;
     GasPair gas_;
+    GasTransport tr_;
+    bool trOn_ = false;
     Reaction react_;
     MTL::ComputePipelineState* reactP_ = nullptr;
     MTL::Library* lib_ = nullptr;

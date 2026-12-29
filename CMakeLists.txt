@@ -130,6 +130,8 @@ target_include_directories(bc_open PRIVATE src)
 # and conduction solutions.
 add_executable(bc_wall src/drivers/bc_wall.cpp)
 target_include_directories(bc_wall PRIVATE src)
+add_executable(gas_props src/drivers/gas_props.cpp)
+target_include_directories(gas_props PRIVATE src)
 # Thermal options of the walls of the bodies ([solid] wall.N), cut cells
 add_executable(body_wall src/drivers/body_wall.cpp)
 target_include_directories(body_wall PRIVATE src)
@@ -203,6 +205,8 @@ add_executable(bc_open_gpu src/drivers/bc_open_gpu.cpp)
 target_link_libraries(bc_open_gpu PRIVATE mm_metal)
 add_executable(bc_wall_gpu src/drivers/bc_wall_gpu.cpp)
 target_link_libraries(bc_wall_gpu PRIVATE mm_metal)
+add_executable(gas_props_gpu src/drivers/gas_props_gpu.cpp)
+target_link_libraries(gas_props_gpu PRIVATE mm_metal)
 # Thermal options of the walls of the staircase bodies on the GPU
 add_executable(body_wall_gpu src/drivers/body_wall_gpu.cpp)
 target_link_libraries(body_wall_gpu PRIVATE mm_metal)

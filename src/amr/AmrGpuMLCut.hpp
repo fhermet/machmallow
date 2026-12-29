@@ -143,6 +143,9 @@ public:
         ptx_ = nf_ + 2 * NG;
         ctxs_ = nx_ + 2 * NG;
         gas_ = GasPair{cfg_.gamma1, cfg_.gamma2};
+        if (cfg_.gasTransport)
+            throw std::runtime_error(
+                "gases with their own mu, Pr or R: no cut cells");
         const moving::ScalarBounds sb(gas_);
         if (cfg_.species) {
             coarse_.enableSpecies();

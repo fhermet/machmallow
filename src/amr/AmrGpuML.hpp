@@ -84,6 +84,12 @@ public:
           coarse_(ctx, nx, ny, lx / nx, ly / ny), nf_(2 * cfg.blockC) {
         assert(nx % cfg.blockC == 0 && ny % cfg.blockC == 0);
         coarse_.setViscosity(cfg.mu);
+        if (cfg.gasTransport) {
+            if (!cfg.species)
+                throw std::runtime_error(
+                    "gases with their own mu, Pr or R: two gases only");
+            coarse_.setTransport(cfg.transport);
+        }
         coarse_.setBodyWalls(cfg.bodyWalls);
         coarse_.setGravity(cfg.gx, cfg.gy);
         pTot_ = nf_ + 2 * NG;
@@ -433,8 +439,40 @@ public:
                 cfl, b.dx / Real(1 << D), b.dy / Real(1 << D),
                 cfg_.mu / rhoMin, coarse_.gammaMax());
             if (cfg_.subcycle) dtV *= Real(1 << D);
+            if (cfg_.gasTransport) dtV = transportDt_(cfl);
             dt = std::min(dt, dtV);
         }
+        return dt;
+    }
+
+    // Gases with their own properties: the viscous limit from the
+    // diffusivity of each cell, as AmrML does (a CPU pass over the shared
+    // buffers; with one bound for the grid, the largest diffusivity over
+    // the smallest density, the step was 2.4 times shorter in a cavity
+    // with a light gas over a heavy one).
+    Real transportDt_(Real cfl) const {
+        const GasTransport& tr = cfg_.transport;
+        const auto limit = [&](const GridRef& g, const PhiG* S) {
+            Real nuMax = 0;
+            for (int j = NG; j < NG + g.ny; ++j)
+                for (int i = NG; i < NG + g.nx; ++i) {
+                    const std::size_t id = g.idx(i, j);
+                    const Real rho = std::max(g.q[id].rho, RHO_FLOOR);
+                    nuMax = std::max(
+                        nuMax,
+                        tr.diffusivity(GasTransport::Yof(S[id].phi, rho),
+                                       S[id].G) / rho);
+                }
+            return cfl * Real(0.5) /
+                   (nuMax * (1 / (g.dx * g.dx) + 1 / (g.dy * g.dy)));
+        };
+        Real dt = limit(coarseRef(), baseS());
+        for (std::size_t k = 0; k < lvls_.size(); ++k)
+            for (const Patch& p : lvls_[k].patches) {
+                Real dtl = limit(patchRef(int(k) + 1, p), sOf(p));
+                if (cfg_.subcycle) dtl *= Real(1 << (k + 1));
+                dt = std::min(dt, dtl);
+            }
         return dt;
     }
 
@@ -625,6 +663,7 @@ private:
                              dt,    stride_, cfg_.mu, kT,
                              cfg_.gx, cfg_.gy, gas_.gamma1, gas_.gamma2};
         p.setBodyWalls(cfg_.bodyWalls);
+        p.setTransport(cfg_.gasTransport ? &cfg_.transport : nullptr);
         return p;
     }
 

@@ -39,9 +39,13 @@ struct ScratchY {
 
 // `gamMax`: the larger gamma of the two gases (thermal diffusivity
 // mu gamma / (Pr rho) in the viscous limit).
+// `tr` with `phi` (gases with their own properties): the diffusivity of
+// each cell, GasTransport::diffusivity / rho, instead of that bound.
 inline Real maxStableDtY(const Grid& g, const std::vector<Real>& Gm,
-                         Real cfl, Real mu = 0, Real gamMax = GAMMA) {
-    Real sx = 0, sy = 0, rhoMin = Real(1e30);
+                         Real cfl, Real mu = 0, Real gamMax = GAMMA,
+                         const GasTransport* tr = nullptr,
+                         const Real* phi = nullptr) {
+    Real sx = 0, sy = 0, rhoMin = Real(1e30), nuMax = 0;
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i) {
             const std::size_t id = g.idx(i, j);
@@ -50,10 +54,17 @@ inline Real maxStableDtY(const Grid& g, const std::vector<Real>& Gm,
             sx = std::max(sx, std::fabs(w.u) + c);
             sy = std::max(sy, std::fabs(w.v) + c);
             if (mu > 0) rhoMin = std::min(rhoMin, w.rho);
+            if (mu > 0 && tr != nullptr)
+                nuMax = std::max(
+                    nuMax, tr->diffusivity(GasTransport::Yof(phi[id], w.rho),
+                                           Gm[id]) / w.rho);
         }
     Real dt = cfl * std::min(g.dx / sx, g.dy / sy);
     if (mu > 0) {
-        const Real nuEff = (mu / rhoMin) *
+        const Real nuEff =
+            tr != nullptr
+                ? nuMax
+                : (mu / rhoMin) *
                            std::max(Real(4.0 / 3.0), gamMax / PRANDTL);
         dt = std::min(dt, cfl * Real(0.5) /
                               (nuEff * (1 / (g.dx * g.dx) +
@@ -77,7 +88,8 @@ inline Real maxStableDtY(const Grid& g, const std::vector<Real>& Gm,
 inline void step2DY(Grid& g, std::vector<Real>& phi,
                     std::vector<Real>& Gm, Real dt, ScratchY& s,
                     const GasPair& gas, Real mu = 0,
-                    const std::uint8_t* wall = nullptr) {
+                    const std::uint8_t* wall = nullptr,
+                    const GasTransport* tr = nullptr) {
     const int tx = g.totx(), ty = g.toty();
     s.resize(g.q.size());
 
@@ -95,7 +107,8 @@ inline void step2DY(Grid& g, std::vector<Real>& phi,
     if (mu > 0) {
         s.Vx.assign(g.q.size(), Cons{0, 0, 0, 0});
         s.Vy.assign(g.q.size(), Cons{0, 0, 0, 0});
-        addViscousFluxes(g, s.Vx, s.Vy, mu, nullptr, 1, nullptr, Gm.data());
+        addViscousFluxes(g, s.Vx, s.Vy, mu, nullptr, 1, nullptr, Gm.data(),
+                         tr, phi.data());
     }
     const Real idx = Real(1) / g.dx, idy = Real(1) / g.dy;
 

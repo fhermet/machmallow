@@ -51,7 +51,8 @@ Enables the two-gas model (mass-fraction `Y` transport via `phi = rho·Y`,
 quasi-conservative `Gamma` closure).
 
 With `mu > 0` (MUSCL, WENO5 and cut-cell bodies; CPU and GPU) the two gases share
-μ and Pr = 0.72 and the temperature is T = p/ρ (same gas constant). The
+μ and Pr = 0.72 and the temperature is T = p/ρ (same gas constant), unless
+they are given their own (`mu1`, `pr1`, `r1`, ...: see below). The
 viscous flux takes the pressure of each cell from its own Γ = 1/(γ − 1)
 and the conductivity of a face is κ = μ (1 + Γ)/Pr = μ γ/((γ − 1) Pr) at
 the mean Γ of its two cells, so γ1 ≠ γ2 is fine. The ghosts of the `noslip`
@@ -78,6 +79,40 @@ most, the interface lies inside a cell). See
 |---|---|---|
 | `gamma1` | 1.4 | γ of gas 1 (default for states) |
 | `gamma2` | 1.4 | γ of gas 2 (states with `gas = 2`) |
+| `mu1`, `mu2` | top-level `mu` | dynamic viscosity of each gas |
+| `pr1`, `pr2` | 0.72 | Prandtl number of each gas |
+| `r1`, `r2` | 1 | gas constant of each gas: T = p/(ρ R) |
+
+### Gases with their own properties: `mu1`, `mu2`, `pr1`, `pr2`, `r1`, `r2`
+
+Giving one of these keys lets each gas have its own viscosity, Prandtl
+number and gas constant (the others keep their defaults). The temperature
+becomes T = p/(ρ R) with the gas constant of the mixture, mass-weighted:
+R(Y) = (1 − Y) r1 + Y r2. A state still gives `rho` and `p`: two gases at
+the same pressure and temperature have densities in the ratio r2/r1 (a gas
+twice lighter: `r2 = 2`, `rho` halved). The walls `noslip T TW` hold that
+temperature, and `noslip flux Q` uses the conductivity of the gas next to
+the wall.
+
+In a cell the viscosity and μ/Pr are mass-weighted between the two gases (a
+simple mixing rule: exact in each gas, a model in the cells where they mix)
+and the conductivity is κ = cp μ/Pr with cp = R (1 + Γ): κ = μ R γ/((γ − 1)
+Pr) in each gas. A face takes the mean of its two cells. `mu1` and `mu2`
+are both zero (Euler) or both positive.
+
+MUSCL and WENO5, `backend = cpu` or `hybrid`, any number of levels. Not
+with `[solid]` (staircase or cut cells) nor `[reaction]`: refused. No
+diffusion of one gas into the other; viscosities do not depend on the
+temperature.
+
+Gate `gas_props` (32 cells between two walls, gas 2 with half the
+viscosity, Pr = 1 and R = 2): gas 2 alone in a Couette flow, T to 7e-5
+(order 1.7) and u to 8e-5; gas 1 under gas 2, u to 1e-2 and T to 4e-4
+(0.24 and 1.2e-2 with the properties of gas 1 for both); a heat flux
+through both layers, T to 3e-3 (5.5e-2). The interface lies inside a cell
+and the properties jump there: order 1 at most on u and T. Gate
+`gas_props_gpu`: GPU against CPU on two levels, 1.7e-5 (MUSCL), 6e-6
+(WENO5). See `cases/cavity_two_fluids.ini`.
 
 ## `[reaction]` — combustion (optional)
 

@@ -606,6 +606,19 @@ int main(int argc, char** argv) {
             acfg.species = true;
             acfg.gamma1 = cd.gases().gamma1;
             acfg.gamma2 = cd.gases().gamma2;
+            // gases with their own viscosity, Prandtl number and gas
+            // constant ([species] mu1, mu2, pr1, pr2, r1, r2): no bodies,
+            // no reaction for now — refused rather than run with the
+            // properties of one gas
+            if (cd.hasGasTransport()) {
+                if (cd.hasSolids() || cd.reacts())
+                    throw std::runtime_error(
+                        "[species] mu1, mu2, pr1, pr2, r1, r2: not with "
+                        "[solid] or [reaction]");
+                acfg.gasTransport = true;
+                acfg.transport = cd.transport();
+                acfg.mu = cd.mu;
+            }
         }
         if (cd.reacts()) { // single-step reaction (Strang-split source)
             acfg.react = true;

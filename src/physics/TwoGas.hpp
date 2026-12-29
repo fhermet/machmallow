@@ -26,6 +26,42 @@ struct GasPair {
     Real gammaOf(Real Y) const { return 1 + 1 / Gamma(Y); }
 };
 
+// Transport properties and gas constants of the two gases (`[species] mu1,
+// mu2, pr1, pr2, r1, r2`). The temperature is T = p / (rho R) with the gas
+// constant of the mixture, mass-weighted: R(Y) = (1 - Y) r1 + Y r2 (exact).
+// The viscosity mu(Y) and mu / Pr are mass-weighted too (a simple mixing
+// rule: exact in each gas, a model in between), and the conductivity is
+// k = cp mu / Pr with cp = R (1 + Gamma), Gamma being the advected field of
+// the cell: k_i = mu_i r_i gamma_i / ((gamma_i - 1) pr_i) in each gas.
+// Not used (the schemes keep one mu, Pr = 0.72 and R = 1) unless a case
+// gives one of the keys.
+struct GasTransport {
+    Real mu1 = 0, mu2 = 0;
+    Real pr1 = PRANDTL, pr2 = PRANDTL;
+    Real r1 = 1, r2 = 1;
+
+    static Real Yof(Real phi, Real rho) {
+        return std::clamp(phi / std::max(rho, RHO_FLOOR), Real(0), Real(1));
+    }
+    Real R(Real Y) const { return r1 + Y * (r2 - r1); }
+    Real mu(Real Y) const { return mu1 + Y * (mu2 - mu1); }
+    Real muPr(Real Y) const {
+        return mu1 / pr1 + Y * (mu2 / pr2 - mu1 / pr1);
+    }
+    Real k(Real Y, Real G) const { return (1 + G) * R(Y) * muPr(Y); }
+    // Diffusivity of the explicit time-step limit, times rho: the larger of
+    // 4/3 mu and k / cv, cv = R Gamma (mu gamma / Pr in each gas).
+    Real diffusivity(Real Y, Real G) const {
+        return std::max(Real(4.0 / 3.0) * mu(Y), k(Y, G) / (R(Y) * G));
+    }
+    // a bound of it over every mixture of the two gases
+    Real diffusivityMax(Real gamma1, Real gamma2) const {
+        return std::max(Real(4.0 / 3.0) * std::max(mu1, mu2),
+                        std::max(gamma1, gamma2) *
+                            std::max(mu1 / pr1, mu2 / pr2));
+    }
+};
+
 // EOS helpers with an explicit Gamma (per cell / per face).
 inline Prim toPrimG(const Cons& q, Real G) {
     const Real rho = std::max(q.rho, RHO_FLOOR);

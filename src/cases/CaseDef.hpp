@@ -91,6 +91,28 @@ public:
             if (c.gas_.gamma1 <= 1 || c.gas_.gamma2 <= 1)
                 throw std::runtime_error(
                     "[species] gammas must be > 1");
+            // each gas may have its own viscosity (default: the top-level
+            // mu), Prandtl number (0.72) and gas constant (1): T = p/(rho R)
+            GasTransport& tr = c.transport_;
+            tr.mu1 = Real(cfg.getReal("species.mu1", double(c.mu)));
+            tr.mu2 = Real(cfg.getReal("species.mu2", double(c.mu)));
+            tr.pr1 = Real(cfg.getReal("species.pr1", double(PRANDTL)));
+            tr.pr2 = Real(cfg.getReal("species.pr2", double(PRANDTL)));
+            tr.r1 = Real(cfg.getReal("species.r1", 1.0));
+            tr.r2 = Real(cfg.getReal("species.r2", 1.0));
+            for (const char* k : {"mu1", "mu2", "pr1", "pr2", "r1", "r2"})
+                c.gasTransport_ = c.gasTransport_ ||
+                                  cfg.has(std::string("species.") + k);
+            if (tr.mu1 < 0 || tr.mu2 < 0 || tr.pr1 <= 0 || tr.pr2 <= 0 ||
+                tr.r1 <= 0 || tr.r2 <= 0)
+                throw std::runtime_error(
+                    "[species] mu1, mu2 must be >= 0; pr1, pr2, r1, r2 > 0");
+            if (c.gasTransport_ && (tr.mu1 > 0) != (tr.mu2 > 0))
+                throw std::runtime_error(
+                    "[species] mu1 and mu2: both zero (Euler) or both > 0");
+            // the schemes switch the viscous terms on `mu > 0` and bound
+            // the time step with it
+            if (c.gasTransport_) c.mu = std::max(tr.mu1, tr.mu2);
         }
 
         // reacting flow: a [reaction] section (single-step Arrhenius)
@@ -454,6 +476,8 @@ public:
     }
     bool species() const { return species_; }
     const GasPair& gases() const { return gas_; }
+    bool hasGasTransport() const { return gasTransport_; }
+    const GasTransport& transport() const { return transport_; }
     bool reacts() const { return react_; }
     const Reaction& reaction() const { return reaction_; }
 
@@ -1748,13 +1772,18 @@ private:
                 w.u = (xSide ? Real(0) : 2 * sp.wallU) - w.u;
                 w.v = (xSide ? 2 * sp.wallU : Real(0)) - w.v;
                 if (sp.wallHeat) {
-                    const Real Ti = w.p / w.rho;
+                    // (gases with their own properties: T = p / (rho R)
+                    // and the conductivity of the gas of the cell)
+                    const Real Yc = std::clamp(Y, Real(0), Real(1));
+                    const Real Rg = gasTransport_ ? transport_.R(Yc) : Real(1);
+                    const Real Ti = w.p / (w.rho * Rg);
                     const Real d = (2 * k + 1) * (xSide ? g.dx : g.dy);
-                    const Real Tg =
-                        sp.wallHeat == 1
-                            ? 2 * sp.wallT - Ti
-                            : Ti + sp.wallQ * d / heatConductivityG(mu, Gi);
-                    w.rho = w.p / std::max(Tg, Real(0.2) * Ti);
+                    const Real kg = gasTransport_ ? transport_.k(Yc, Gi)
+                                                  : heatConductivityG(mu, Gi);
+                    const Real Tg = sp.wallHeat == 1
+                                        ? 2 * sp.wallT - Ti
+                                        : Ti + sp.wallQ * d / kg;
+                    w.rho = w.p / (Rg * std::max(Tg, Real(0.2) * Ti));
                 }
                 g.at(i, j) = toConsG(w, Gi);
                 (*phiAt)(i, j) = w.rho * Y;
@@ -1813,6 +1842,8 @@ private:
     bool species_ = false;
     bool react_ = false;
     GasPair gas_;
+    GasTransport transport_;    // [species] mu1, mu2, pr1, pr2, r1, r2
+    bool gasTransport_ = false; // one of those keys is given
     Reaction reaction_;
     Real defY_ = 0;
     std::map<std::string, NamedState> states_;
