@@ -1024,6 +1024,36 @@ normal velocity, slip). First brick laid:
   dropped (no measurable gain): the per-patch copies of U^n and of the
   time-interpolation states in parallel.
 
+  **Injection of a moving body on the GPU** (`perf/cutcell-inject-gpu`; gate
+  `cutcell_inject_moving_gpu` extended, CI GPU). The correction of the
+  injecting cells was done by the CPU between the GPU rate and the update:
+  one synchronisation per stage on every level where something blows.
+  Measured first on the rocket up to t = 1.5 (5647 steps, 110.0 s): 22588
+  of these synchronisations, 39.6 s of waiting, of which 29.1 s are the GPU
+  computing the rate (work that stays) and ~10 s the price of cutting the
+  batch — the gain to expect was therefore ~10 %, not the 39.6 s.
+  - Kernels `mv_inject` / `mv_inject_g` (one and two gases), mirror of
+    `moving::injectWith` / `injectGWith`, over the list of injecting cells
+    of the level. The CPU packs one record per cell and per step
+    (`packInject`: injecting vector, what is left of the wall, rotation of
+    the injected velocity, in the double-precision arithmetic of the CPU
+    code); everything else is read in the geometry record already there.
+    One list for both stages.
+  - The CPU correction stays as the reference (`injectOnCpu`) and as the
+    fallback when a cell is listed twice (two pieces in one cell: the
+    kernel would write it from two threads).
+  Gate (6 cases, 3 subcycled levels): kernel against the CPU correction of
+  the same class 2.5e-6 at worst over the run (gate 1e-5), same hierarchy,
+  one synchronisation less per stage (0.50–0.65 against 1.50–1.65);
+  lock-step on `AmrML` unchanged (3.6e-6 at worst, gates 1e-5 / 1e-4); two
+  gases: `body_species_gpu` (4.7e-7 on the blowing box). Measured:
+  `rocket_exhaust.ini` 292.1 s → **273.4 s** (10.4 → 11.1 Mcell-steps/s);
+  trajectory at t = 3: y 1.0904087 against 1.0904089, vy 0.7829138 against
+  0.7829139. A level step is now one batch, plus one synchronisation when
+  cells are covered or uncovered. What limits the throughput next is no
+  longer the synchronisations: the GPU itself computes during ~40 % of the
+  run, and the CPU waits for it instead of preparing the next step.
+
   **`polygon` solid regions** (`feature/polygon-region`; gates `casedef_test`
   CI CPU, `cutcell_moving_case` CI GPU; case `cases/ogive_cutcell.ini`). A
   body is given by its outline, `region.N = polygon x1 y1 ... xn yn` (≥ 3
@@ -1131,7 +1161,8 @@ normal velocity, slip). First brick laid:
   - `AmrML`, then `AmrGpuMLCut`: the injecting cells are corrected by the CPU
     in the shared buffers after the GPU rate phase (one more synchronisation
     per stage, only on levels where something blows), same code as the CPU
-    class. A unit a piece reaches is never skipped as "nothing moves here".
+    class (since moved to a GPU kernel, cf. the throughput
+    entries). A unit a piece reaches is never skipped as "nothing moves here".
   Gates: closed box, mass rate = rho un L at 8e-7 at worst, body moving away
   from the jet, along it, sideways, oblique body in oblique motion, 2 levels
   and 3 subcycled levels; body at rest on the moving path = static path

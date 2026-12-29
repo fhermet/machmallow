@@ -92,10 +92,13 @@ public:
         for (MTL::ComputePipelineState* p :
              {gradP_, fluxXo2P_, fluxYo2P_, dcO2P_, rk2P_})
             if (p) p->release();
+        for (MTL::ComputePipelineState* p : {mvInjPso_, mvInjGPso_})
+            if (p) p->release();
         for (int k = 0; k < 2; ++k) {
             for (MTL::Buffer* b : {mv_[k].M, mv_[k].dUa, mv_[k].dUb,
                                    mv_[k].extra})
                 if (b) b->release();
+            if (inj_[k].buf) inj_[k].buf->release();
             for (MTL::ComputePipelineState* p :
                  {mv_[k].grad, mv_[k].fluxX, mv_[k].fluxY, mv_[k].du,
                   mv_[k].dc, mv_[k].hybrid, mv_[k].apply})
@@ -569,6 +572,112 @@ public:
             }
     }
 
+    // Injecting cells of a step for mv_inject (matches struct MVInj in
+    // cutcell.metal, 48 bytes), with the arithmetic of moving::injectWith:
+    // injecting vector, then what is left of the closure EB vector once the
+    // injecting vector is taken away. `base`: index of the first cell of the
+    // grid in the buffers (slot * cells per slot). Cells injectWith skips
+    // (never holding fluid, or a vanishing piece) are left out.
+    struct MVInj {
+        std::uint32_t cell = 0;
+        float L = 0, nix = 0, niy = 0;
+        float rl = 0, nrx = 0, nry = 0;
+        float cr = 1, sr = 0;
+        float p0 = 0, p1 = 0, p2 = 0;
+    };
+    void packInject(const cutcell::MovingGeometry& G,
+                    const std::vector<cutcell::InjCell>& cells,
+                    std::size_t base, std::vector<MVInj>& out) const {
+        const Real tiny = Real(1e-9);
+        const auto alive = [&](int i, int j) {
+            return G.g0.at(i, j).vol > Real(1e-9) ||
+                   G.g1.at(i, j).vol > Real(1e-9);
+        };
+        const auto ax = [&](int i, int j) -> Real {
+            if (!alive(i, j) || !alive(i + 1, j)) return 0;
+            return G.avg.at(i, j).apXhi;
+        };
+        const auto ay = [&](int i, int j) -> Real {
+            if (!alive(i, j) || !alive(i, j + 1)) return 0;
+            return G.avg.at(i, j).apYhi;
+        };
+        for (const cutcell::InjCell& c : cells) {
+            const int i = c.i, j = c.j;
+            const Real L = std::hypot(c.ax, c.ay);
+            if (!alive(i, j) || L <= tiny * dx_) continue;
+            MVInj r;
+            r.cell = std::uint32_t(base + std::size_t(j) * tx_ + i);
+            r.L = L;
+            r.nix = -c.ax / L;
+            r.niy = -c.ay / L;
+            r.cr = c.cr;
+            r.sr = c.sr;
+            const double sx =
+                (double(ax(i, j)) - double(ax(i - 1, j))) * double(dy_);
+            const double sy =
+                (double(ay(i, j)) - double(ay(i, j - 1))) * double(dx_);
+            const double A = std::hypot(sx, sy);
+            if (A > double(tiny) * double(dx_)) {
+                const double rx = sx - double(c.ax), ry = sy - double(c.ay);
+                const double rl = std::hypot(rx, ry);
+                if (rl > 1e-5 * double(dx_)) {
+                    r.rl = Real(rl);
+                    r.nrx = Real(-rx / rl);
+                    r.nry = Real(-ry / rl);
+                }
+            }
+            out.push_back(r);
+        }
+    }
+    // Injecting cells of the step that starts (plain grid, or pool with
+    // `pool`); read by mvInjectPhase at both stages.
+    void mvSetInject(bool pool, const std::vector<MVInj>& cells) {
+        Inj& J = inj_[pool ? 1 : 0];
+        J.n = cells.size();
+        if (cells.empty()) return;
+        const std::size_t bytes = cells.size() * sizeof(MVInj);
+        if (!J.buf || J.buf->length() < bytes) {
+            if (J.buf) J.buf->release();
+            J.buf = ctx_.device()->newBuffer(std::max<std::size_t>(bytes, 4096),
+                                             MTL::ResourceStorageModeShared);
+        }
+        std::memcpy(J.buf->contents(), cells.data(), bytes);
+    }
+    // Correct the rate mvRatePhase just wrote in the injecting cells: `inj`
+    // (frame of the wall; two gases: mass fraction Yinj, Gamma Ginj, guard
+    // [Ylo, Yhi] on the mass fraction of the cell) is blown through the
+    // pieces given to mvSetInject.
+    void mvInjectPhase(int stage, bool second, bool o2, const Prim& inj,
+                       Real Yinj, Real Ginj, Real Ylo, Real Yhi,
+                       const std::vector<int>* active = nullptr) {
+        const Inj& J = inj_[active ? 1 : 0];
+        if (J.n == 0) return;
+        const Mv& m = mvOf_(active);
+        const Sp& sp = sp_[active ? 1 : 0];
+        struct {
+            float ir, iu, iv, ip, Yinj, Ginj, Ylo, Yhi;
+            std::int32_t stage, o2, p0, p1;
+        } ip{float(inj.rho), float(inj.u), float(inj.v), float(inj.p),
+             float(Yinj), float(Ginj), float(Ylo), float(Yhi), stage,
+             o2 ? 1 : 0, 0, 0};
+        MTL::CommandBuffer* cmd = mvCmd_();
+        MTL::ComputeCommandEncoder* enc = cmd->computeCommandEncoder();
+        int slot = 0;
+        enc->setComputePipelineState(sp.S ? mvInjGPso_ : mvInjPso_);
+        enc->setBuffer(q(active), 0, slot++);
+        enc->setBuffer(m.M, 0, slot++);
+        enc->setBuffer(gx(active), 0, slot++);
+        enc->setBuffer(gy(active), 0, slot++);
+        if (sp.S) enc->setBuffer(sp.S, 0, slot++);
+        enc->setBuffer(second ? m.dUb : m.dUa, 0, slot++);
+        if (sp.S) enc->setBuffer(second ? sp.dSb : sp.dSa, 0, slot++);
+        enc->setBuffer(J.buf, 0, slot++);
+        enc->setBytes(&ip, sizeof(ip), slot++);
+        enc->dispatchThreads(MTL::Size(J.n, 1, 1), MTL::Size(64, 1, 1));
+        enc->endEncoding();
+        mvDone_(cmd);
+    }
+
     // Allocate the moving path of the plain grid / of the pool (enablePool
     // first). Gradient and t^n buffers are shared with the 2nd-order path.
     void enableMoving() { enableMoving_(0, std::size_t(tx_) * ty_); }
@@ -911,6 +1020,9 @@ private:
         }
     }
     struct Map { MTL::Buffer* buf = nullptr; std::size_t n = 0; };
+    struct Inj { MTL::Buffer* buf = nullptr; std::size_t n = 0; };
+    Inj inj_[2]; // injecting cells of the step: [0] plain grid, [1] pool
+    MTL::ComputePipelineState *mvInjPso_ = nullptr, *mvInjGPso_ = nullptr;
     Map map_[8];
     MTL::Buffer *stage_ = nullptr, *stageS_ = nullptr;
     MTL::Buffer *f1x_[2] = {nullptr, nullptr}, *f1y_[2] = {nullptr, nullptr};
@@ -996,6 +1108,8 @@ private:
             mvCopyPso_ = ctx_.makePipeline(lib_, "mv_copy");
             mvPutPso_ = ctx_.makePipeline(lib_, "mv_put");
             mvCopySPso_ = ctx_.makePipeline(lib_, "mv_copy_s");
+            mvInjPso_ = ctx_.makePipeline(lib_, "mv_inject");
+            mvInjGPso_ = ctx_.makePipeline(lib_, "mv_inject_g");
         }
         m.grad = pso("mv_grad");
         m.fluxX = pso("mv_flux_x");

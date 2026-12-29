@@ -1,17 +1,20 @@
 // Injection through a face of a MOVING cut-cell body on the hybrid path
 // (AmrGpuMLCut), locked on the CPU reference (AmrML).
 //
-// The GPU computes the rate of the moving cut cells; the rate of the few
-// injecting cells is then corrected by the CPU in the shared buffers, with
-// the very code of the CPU class (moving::injectWith). Gates, on 3 subcycled
-// levels, body moving away from the jet (lift-off), sideways, and oblique
-// body in oblique motion:
+// The GPU computes the rate of the moving cut cells, then corrects the rate
+// of the few injecting cells with a kernel (mv_inject), mirror of the code of
+// the CPU class (moving::injectWith): a stage needs no synchronisation for
+// the injection. Gates, on 3 subcycled levels, body moving away from the jet
+// (lift-off), sideways, and oblique body in oblique motion:
 //   1. the GPU run blows the mass rate of the injected state (closed box),
 //      with the same hierarchy as AmrML over the run — every case;
 //   2. lock-step on the state: 1e-5 over the first 4 steps, 1e-4 over the
 //      run;
 //   3. a body at rest on the moving path still blows (its patches are not
-//      skipped as "nothing moves here").
+//      skipped as "nothing moves here");
+//   4. the kernel against the same class correcting on the CPU
+//      (`injectOnCpu`): state within 1e-5 over the run, same hierarchy, and
+//      fewer synchronisations per stage (the kernel is really the one used).
 // The axis-aligned box is the case that used to drift (1e-3 in 4 steps, 5e-2
 // over the run): the limiter of the gradients amplified rounding along rows
 // of identical cut cells (cf. lsqGradients). Smooth start, and half speed
@@ -109,9 +112,15 @@ bool run(MetalContext& ctx, const char* name, const Polygon& P, double wx,
     };
     AmrML cpu(N, N, 0, 0, 1, 1, cfg);
     AmrGpuMLCut gpu(ctx, N, N, 0, 0, 1, 1, cfg);
+    AmrGpuMLCut ref(ctx, N, N, 0, 0, 1, 1, cfg); // injection on the CPU
+    ref.injectOnCpu = true;
     wire(cpu);
     wire(gpu);
+    wire(ref);
     gpu.ghostsCopyOrData = true; // reflective walls only
+    ref.ghostsCopyOrData = true;
+    double kern = 0;
+    bool sameK = true;
 
     double worst = 0, worst4 = 0, t = 0, m1 = 0, ta = 0;
     bool same = true, first = true;
@@ -124,6 +133,7 @@ bool run(MetalContext& ctx, const char* name, const Polygon& P, double wx,
         if (first && t >= t1) { m1 = gpu.totalMass(); ta = t; first = false; }
         cpu.step(dt, t);
         gpu.step(dt, t);
+        ref.step(dt, t);
         t += double(dt);
         ++steps;
         const auto gap = [&](const Cons& a, const Cons& b) {
@@ -152,6 +162,34 @@ bool run(MetalContext& ctx, const char* name, const Polygon& P, double wx,
                         gap(pg.at(i, j), g.at(i, j));
             }
         }
+        { // kernel against the CPU correction, every cell of every level
+            const auto gapK = [&](const Cons& a, const Cons& b) {
+                kern = std::max({kern,
+                                 std::fabs(double(a.rho) - double(b.rho)) /
+                                     std::max(std::fabs(double(a.rho)), 1e-3),
+                                 std::fabs(double(a.E) - double(b.E)) /
+                                     std::max(std::fabs(double(a.E)), 1e-3)});
+            };
+            const GridRef rb = ref.coarseRef();
+            for (int j = 0; j < N; ++j)
+                for (int i = 0; i < N; ++i)
+                    if (!cpu.covered(1, i / BC, j / BC))
+                        gapK(rb.at(NG + i, NG + j), gb.at(NG + i, NG + j));
+            for (int l = 1; l < LEVELS; ++l) {
+                const auto& rp = ref.level(l).patches;
+                const auto& gp = gpu.level(l).patches;
+                if (rp.size() != gp.size()) { sameK = false; continue; }
+                for (std::size_t k = 0; k < rp.size(); ++k) {
+                    const GridRef a = ref.patchRef(l, rp[k]);
+                    const GridRef b = gpu.patchRef(l, gp[k]);
+                    if (rp[k].ci0 != gp[k].ci0 || rp[k].cj0 != gp[k].cj0)
+                        sameK = false;
+                    for (int j = NG; j < NG + a.ny; ++j)
+                        for (int i = NG; i < NG + a.nx; ++i)
+                            gapK(a.at(i, j), b.at(i, j));
+                }
+            }
+        }
         if (steps == 4) worst4 = worst;
         fine = std::max(fine, gpu.patchCount(LEVELS - 1));
     }
@@ -162,8 +200,15 @@ bool run(MetalContext& ctx, const char* name, const Polygon& P, double wx,
                 "hierarchy: %s | GPU mass rate, gap to the injected state "
                 "%.2e\n",
                 name, steps, fine, worst4, worst, same ? "yes" : "NO", eMass);
+    const auto ck = gpu.movingStats(), cr = ref.movingStats();
+    const double sk = double(ck.syncs) / double(ck.stages);
+    const double sr = double(cr.syncs) / double(cr.stages);
+    std::printf("  %-22s kernel against the CPU correction: gap %.3e over "
+                "the run, same hierarchy: %s, synchronisations per stage "
+                "%.2f against %.2f\n",
+                "", kern, sameK ? "yes" : "NO", sk, sr);
     return (!lock || (worst4 < 1e-5 && worst < 1e-4)) && same && eMass < 1e-5 &&
-           fine > 0;
+           fine > 0 && kern < 1e-5 && sameK && sk < sr;
 }
 
 } // namespace
