@@ -1144,10 +1144,12 @@ private:
                 p.rkw = W[s];
                 if (cfg_.species) {
                     encodePoolP_(cmd, l, wfluxXYP_,
-                                 {qP_, sP_, FxP_, FxAP_, sFxP_, sFxAP_},
+                                 {qP_, sP_, FxP_, FxAP_, sFxP_, sFxAP_,
+                                  smaskP_},
                                  p, nf_ + 1, nf_);
                     encodePoolP_(cmd, l, wfluxYYP_,
-                                 {qP_, sP_, FyP_, FyAP_, sFyP_, sFyAP_},
+                                 {qP_, sP_, FyP_, FyAP_, sFyP_, sFyAP_,
+                                  smaskP_},
                                  p, nf_, nf_ + 1);
                     encodePoolP_(cmd, l, rkUpdYP_,
                                  {qP_, sP_, u0P_, s0P_, FxP_, FyP_, sFxP_,

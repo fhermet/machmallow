@@ -249,9 +249,10 @@ public:
         p.rka = A[stage];
         p.rkb = B[stage];
         p.rkw = W[stage];
-        encode(cmd, wfluxXY_, {q_, s_, Fx_, FxA_, sFx_, sFxA_}, p,
+        encode(cmd, wfluxXY_, {q_, s_, Fx_, FxA_, sFx_, sFxA_, smask_}, p,
                nx_ + 1, ny_);
-        encode(cmd, wfluxYY_, {q_, s_, Fy_, FyA_, sFy_, sFyA_}, p, nx_,
+        encode(cmd, wfluxYY_, {q_, s_, Fy_, FyA_, sFy_, sFyA_, smask_}, p,
+               nx_,
                ny_ + 1);
         encode(cmd, rkUpdY_, {q_, s_, u0_, s0_, Fx_, Fy_, sFx_, sFy_}, p,
                nx_, ny_);

@@ -1987,22 +1987,49 @@ normal velocity, slip). First brick laid:
     rounding of the smeared interface, not the walls: the same run built
     once in double precision gives 3e-15 (and 7e-16 on the mass).
   - Limits. MUSCL only: with two gases WENO and cut cells keep ghost-cell
-    walls (note printed). With `mu > 0` both gases need the same gamma =
+    walls (note printed; done in the next entry). With `mu > 0` both gases need the same gamma =
     1.4 (the viscous flux and the wall ghosts use the single-gas law);
     older than this lot and not checked by the runner.
+
+- **Tight walls with two gases, WENO5 and cut cells** ✅
+  (`feature/tight-walls-two-gas-weno-cut`; gates `bc_wall` test 6 and
+  `bc_wall_gpu`, two-gas WENO5 pair and Euler cut-cell pairs).
+  - Found first: the two-gas WENO5 scheme had **no viscous flux** (`mu`
+    silently ignored: a lid-driven cavity stayed at rest). `wenoFluxesY`
+    and the kernels `weno_flux_x_y` / `weno_flux_y_y` now add the viscous
+    flux of the one-gas scheme, then take the mask of the tight walls
+    (wall pressure with the gamma of the interior face state). No case of
+    `cases/` used WENO5 with two gases and `mu > 0`.
+  - Cut cells with two gases are Euler only (the runner refuses `mu > 0`),
+    where a `noslip` wall with options acts as a plain wall: `moving::rateG`
+    and the kernel `mvFaceG` take the tight sides (`MV_WALLX/Y` flags) like
+    the one-gas balance. The runner no longer prints a note for two gases.
+  - Measured. Couette flow with two gases under WENO5, 16 cells, t = 40:
+    2e-5 on u, 2.3e-4 on T, mass +1.1e-6 (−1.2e-5 as ghost-cell walls), gas
+    2 at the rounding of the interface (9e-9 per step). Cavity with two
+    gases under WENO5, t = 20: 1.3e-6 on CPU and on GPU. GPU lock-step:
+    WENO5 6.4e-6; cut cells, pressure jump around a body at rest: 2.5e-5,
+    fluid mass −2.4e-8 on CPU and GPU (+3.1e-4 as ghost-cell walls).
+  - Not these walls: with the body moving the same Euler pair differs by
+    1.1e-3 between CPU and GPU in 144 steps (masses tight: −1.1e-8 and
+    −2.3e-8). The gap is there without the tight sides (1.9e-3) and with
+    one gas (7.6e-4 tight, 1.4e-3 not): the backlog item on a body moving
+    in a gas at rest. Printed by the gate, not gated.
+  - Limit. `mu > 0` with two gases still needs gamma1 = gamma2 = 1.4.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
-tight walls with options with two gases under WENO and cut cells, and a
-viscous flux that knows the gamma of each gas (today `mu > 0` with two
-gases needs gamma1 = gamma2 = 1.4, unchecked); a compensated update (the bits
+a viscous flux that knows the gamma of each gas (today `mu > 0` with two
+gases needs gamma1 = gamma2 = 1.4, unchecked), and viscous cut cells with
+two gases; a compensated update (the bits
 lost by each fp32 update carried to the next step) if the rounding drift of
 the mass ever matters, cf. the entry on 3 levels below; walls of bodies
 with a tangential speed (rotating cylinder); the rounding amplification of a
 moving isothermal wall on two levels and the 7e-4 CPU/GPU gap of a body
-moving in a gas at rest (cf. heated bodies, lot 4); open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
+moving in a gas at rest (cf. heated bodies, lot 4; 1e-3 in 144 steps in
+Euler, cf. tight walls with two gases, WENO5 and cut cells); open sides: try `outflow P relax T` on the nozzle jet and `farfield` on
 the free stream of Blasius (both exist, neither tried there); Richardson tagging;
 perf (GPU pipelining, GPU ghost fill, multi-level
 syncs); GPU kernel for the sides built from the waves and the walls with

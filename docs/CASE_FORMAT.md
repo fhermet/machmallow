@@ -477,12 +477,16 @@ over 61000 steps (rounding). Limits:
 - they are tight with **WENO and cut cells** too (`scheme = weno5`,
   `solid_method = cutcell`, bodies at rest or moving; Couette flow, 16
   cells: 4e-7 and 5e-7 for −1.3e-5 as ghost-cell walls), and with **two
-  gases** under MUSCL (`[species]`, CPU and GPU: no mass and no gas 2
-  through them; Couette flow, 16 cells: 2e-6 for 8e-3 as ghost-cell walls;
-  `cases/cavity_two_gas.ini`: 8e-7 over 12200 steps for 2e-4). Not with two
-  gases under WENO or cut cells, and with cut cells not on a side that has
-  two conditions of which only one is such a wall: there they stay
-  ghost-cell walls and a little mass crosses them. The runner says so;
+  gases** (`[species]`, CPU and GPU: no mass and no gas 2 through them).
+  MUSCL, Couette flow, 16 cells: 2e-6 for 8e-3 as ghost-cell walls;
+  `cases/cavity_two_gas.ini`: 8e-7 over 12200 steps for 2e-4. WENO5: 1e-6
+  for −1.2e-5 (the two-gas WENO5 scheme has the viscous flux since then;
+  before, `mu` was ignored there without a word). Cut cells with two gases
+  are Euler only, where these walls act as plain walls: tight too (3e-8
+  for 3e-4 on a pressure jump around a body). With cut cells not on a
+  side that has two conditions of which only one is such a wall: there
+  they stay ghost-cell walls and a little mass crosses them. The runner
+  says so;
 - with two gases the mass of gas 2 keeps the **fp32 rounding** of a smeared
   interface, about 1e-8 per step (Couette flow above: −1.4e-4 at t = 40,
   1e-15 in double precision), walls or not;

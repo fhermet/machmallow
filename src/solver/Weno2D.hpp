@@ -197,9 +197,15 @@ struct ScratchWY {
     }
 };
 
+// `mu` > 0 adds the viscous flux of the one-gas scheme (Stokes + Fourier,
+// T = p / rho). `wall` (optional): as in wenoFluxes, 2 in the ghost cells of
+// a tight wall of the domain; their faces get the wall pressure of the
+// reconstructed interior state with its own gamma: no mass, no species, no
+// energy through them, and a contact at rest for Gamma.
 inline void wenoFluxesY(const Grid& g, const std::vector<Real>& phi,
                         const std::vector<Real>& Gm, ScratchWY& s,
-                        const GasPair& gas) {
+                        const GasPair& gas, Real mu = 0,
+                        const std::uint8_t* wall = nullptr) {
     s.resize(g.q.size());
     using wenodetail::weno5;
     const Real Gmin = std::min(gas.Gamma(0), gas.Gamma(1));
@@ -246,6 +252,19 @@ inline void wenoFluxesY(const Grid& g, const std::vector<Real>& phi,
                     weno5(Gc[0], Gc[1], Gc[2], Gc[3], Gc[4]), Gmin, Gmax);
                 const Real GR = std::clamp(
                     weno5(Gc[5], Gc[4], Gc[3], Gc[2], Gc[1]), Gmin, Gmax);
+                if (wall != nullptr) {
+                    const bool wl = wall[id] == 2;
+                    const bool wr = wall[id + std::size_t(str)] == 2;
+                    if (wl != wr) {
+                        const Prim& W = wr ? L : R;
+                        const Real un = xDir ? W.u : W.v;
+                        const Real ps = wallPressureG(
+                            W, wr ? un : -un, 1 + 1 / (wr ? GL : GR));
+                        F[id] = xDir ? Cons{0, ps, 0, 0} : Cons{0, 0, ps, 0};
+                        Fp[id] = Ss[id] = Fg[id] = 0;
+                        continue;
+                    }
+                }
                 Real ss = 0;
                 const Cons f =
                     xDir ? hllcFluxXG(L, 1 + 1 / GL, R, 1 + 1 / GR, &ss)
@@ -261,6 +280,8 @@ inline void wenoFluxesY(const Grid& g, const std::vector<Real>& phi,
           NG + g.ny);
     faces(g.totx(), false, s.Fy, s.Fpy, s.Fgy, s.Ssy, NG, NG + g.nx,
           NG - 1, NG + g.ny);
+
+    if (mu > 0) addViscousFluxes(g, s.Fx, s.Fy, mu);
 }
 
 // SSP-RK3 two-gas step on a uniform grid; fill(g) refreshes ALL ghosts
