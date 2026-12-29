@@ -13,9 +13,11 @@
 // square body: at rest (AmrGpuMLCut against AmrML, AmrGpuCut against Amr2)
 // and moving (AmrGpuMLCut against AmrML), where the tight walls are given
 // side by side (`tightSides`).
-// And with two gases (MUSCL and WENO5, gas 2 in the right half, same gamma):
-// the two-gas flux kernels read the same mask; the mass of gas 2 and Gamma
-// are compared too. Two gases with cut cells are Euler only: there the gas
+// And with two gases of gamma 1.4 and 5/3 (MUSCL and WENO5, gas 2 in the
+// right half): the two-gas flux kernels read the same mask, the viscous
+// flux takes the pressure and the conductivity of each gas, and the ghosts
+// of the walls are built with the Gamma of the gas (`fillSpeciesPhysical`);
+// the mass of gas 2 and Gamma are compared too. Two gases with cut cells are Euler only: there the gas
 // is set in motion by a pressure jump, around the body at rest (lock-step)
 // and moving (masses only).
 
@@ -63,6 +65,22 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
         amr.fillPatchPhysical = [&cd](auto& g, double t, unsigned s) {
             cd.fillGhostSides(g, t, s);
         };
+        // two gases with viscosity: the ghosts of the walls take the Gamma
+        // of the gas (as the runner does)
+        if constexpr (requires { amr.fillSpeciesPhysical; })
+            if (cfg.species && cfg.mu > 0)
+                amr.fillSpeciesPhysical = [&cd](auto& g, Real* phi, Real* Gm,
+                                                int st, double t,
+                                                unsigned sd) {
+                    cd.fillGhostSidesSpecies(
+                        g, t, sd,
+                        [&](int i, int j) -> Real& {
+                            return phi[std::size_t(st) * g.idx(i, j)];
+                        },
+                        [&](int i, int j) -> Real& {
+                            return Gm[std::size_t(st) * g.idx(i, j)];
+                        });
+                };
         if (kind == 0) {
             if constexpr (requires { amr.wallAt; })
                 amr.wallAt = [&cd](Real x, Real y) { return cd.wallAt(x, y); };
@@ -76,9 +94,13 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
             if constexpr (requires { amr.bodiesAt; })
                 amr.bodiesAt = [&cd](double t) { return cd.bodiesAt(t); };
         }
-        const auto ic = [kind](Real x, Real) {
-            return toCons(Prim{1, 0, 0, kind >= 3 && x > Real(0.5)
-                                            ? Real(1.5) : Real(1)});
+        const GasPair gp{cfg.gamma1, cfg.gamma2};
+        const auto ic = [kind, gp, &cfg](Real x, Real) {
+            const Prim w{1, 0, 0, kind >= 3 && x > Real(0.5) ? Real(1.5)
+                                                             : Real(1)};
+            return cfg.species
+                       ? toConsG(w, gp.Gamma(x > Real(0.5) ? Real(1) : Real(0)))
+                       : toCons(w);
         };
         const auto icY = [](Real x, Real) { // gas 2 in the right half
             return x > Real(0.5) ? Real(1) : Real(0);
@@ -160,7 +182,10 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
     }
     for (int j = NG; j < NG + N; ++j)
         for (int i = NG; i < NG + N; ++i) {
-            const Prim w = toPrim(b.at(i, j));
+            Prim w = toPrim(b.at(i, j));
+            if constexpr (requires { cpu.baseGm(); })
+                if (cfg.species)
+                    w = toPrimG(b.at(i, j), cpu.baseGm()[b.idx(i, j)]);
             mass += double(w.rho);
             massG += double(gpu.coarseRef().at(i, j).rho);
             umax = std::max(umax, std::hypot(double(w.u), double(w.v)));
@@ -233,7 +258,12 @@ int main() {
                                   w) && ok;
     AmrConfig y = cfg;
     y.species = true;
-    ok = compare<AmrML, AmrGpuML>(ctx, "two gases, AmrGpuML against AmrML", cd,
+    y.gamma2 = Real(5.0 / 3.0); // gas 1: 1.4
+    // every wall stays refined to the end: at 0.01 a patch comes back near
+    // t = 0.84 one regrid apart on the two classes (a tag at the threshold,
+    // decided by the rounding), and the states differ by 8e-5 for a while
+    y.tagThreshold = Real(0.005);
+    ok = compare<AmrML, AmrGpuML>(ctx, "two gases (gamma 1.4 and 5/3), AmrGpuML against AmrML", cd,
                                   y) && ok;
     y.weno = true;
     ok = compare<AmrML, AmrGpuML>(ctx, "two gases, WENO5, AmrGpuML against "
@@ -248,6 +278,7 @@ int main() {
     ok = compare<AmrML, AmrGpuMLCut>(
              ctx, "moving body, AmrGpuMLCut against AmrML", cdM, c, 2) && ok;
     c.species = true; // two gases with cut cells: Euler only
+    c.gamma2 = Real(5.0 / 3.0);
     c.mu = 0;
     std::printf("Euler, two gases, cut cells, pressure jump (fluid mass gate "
                 "1e-6)\n");

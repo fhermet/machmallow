@@ -136,7 +136,10 @@ $$\tau_{xx} = \mu\big(\tfrac43 u_x - \tfrac23 v_y\big),\quad
 $$\mathbf F_v = \big(0,\ \tau_{xx},\ \tau_{xy},\ u\tau_{xx}+v\tau_{xy} + \kappa\,T_x\big)^\top,$$
 
 with conductivity $\kappa = \dfrac{\mu\,\gamma}{(\gamma-1)\,\mathrm{Pr}}$
-(Pr = 0.72). Face gradients use **2nd-order central differences** (2-point
+(Pr = 0.72). With two gases (same $\mu$, Pr and gas constant, $T = p/\rho$)
+the pressure of each cell comes from its own $\Gamma = 1/(\gamma-1)$ and a
+face takes $\kappa = \mu\,(1+\Gamma_f)/\mathrm{Pr}$ at the mean $\Gamma_f$
+of its two cells; the viscous time-step limit uses the larger $\gamma$. Face gradients use **2nd-order central differences** (2-point
 normal, 4-point average for transverse) — hence a viscous operator of **order
 2** regardless of the inviscid scheme (verified by MMS, see §11). In the
 MUSCL-Hancock steps the t^n viscous divergence also enters the predictor

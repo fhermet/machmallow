@@ -2015,15 +2015,45 @@ normal velocity, slip). First brick laid:
     −2.3e-8). The gap is there without the tight sides (1.9e-3) and with
     one gas (7.6e-4 tight, 1.4e-3 not): the backlog item on a body moving
     in a gas at rest. Printed by the gate, not gated.
-  - Limit. `mu > 0` with two gases still needs gamma1 = gamma2 = 1.4.
+  - Limit. `mu > 0` with two gases still needs gamma1 = gamma2 = 1.4 (lifted
+    in the next entry).
+
+- **Viscous flux with two gases of different gamma** ✅
+  (`feature/viscous-two-gas`; gates `bc_wall` test 7 and `bc_wall_gpu`,
+  two-gas pairs now at gamma 1.4 and 5/3; case `cases/cavity_two_gas.ini`).
+  - Before: with `mu > 0` the two-gas schemes took the temperature and the
+    conductivity from the one-gas law (gamma = 1.4), whatever the gases;
+    the ghosts of the `noslip` walls too.
+  - How. `addViscousFluxes` takes the Gamma field: pressure of each cell
+    from its own Gamma, conductivity of a face mu (1 + Gamma) / Pr at the
+    mean Gamma of its two cells (`heatConductivityG`; same mu, Pr and gas
+    constant for both gases). Kernels `viscFluxXG` / `viscFluxYG` in the
+    two-gas predictor, flux and WENO5 kernels. Viscous time-step limit
+    with the larger gamma. Ghosts of the `noslip` walls built in the gas
+    of their mirror cell (`CaseDef::wallSide_`, through
+    `fillSpeciesPhysical`, which the runner now wires for them too).
+  - Measured, gamma 1.4 under 5/3, MUSCL and WENO5 alike. Couette flow: T
+    to 1.4e-3, 3.6e-4, 8.9e-5 at 8, 16, 32 cells (order 2.0; 1.2e-2
+    against the one-gas solution). Heat flux through both layers: 1.0e-3
+    at 32 cells (3.8e-2 against the one-gas solution); the heated layer
+    expands and the interface settles at y = 0.527, inside a cell: order
+    1 at most there. GPU lock-step: 1.1e-5 (MUSCL), 5.8e-6 (WENO5).
+    Cavity with the two gases, t = 20: mass 2.7e-7 on CPU, 1.4e-6 on GPU.
+  - Also: the two-gas `init` of `AmrGpuML` now fills the ghosts of the
+    scalars as `AmrML` does. The two-gas pairs of `bc_wall_gpu` tag at
+    0.005: at 0.01 a patch came back one regrid apart on the two classes
+    near t = 0.84 (a tag at the threshold, decided by the rounding; states
+    8e-5 apart for a while, 3.7e-6 before).
+  - Limits. One mu, one Pr and one gas constant for both gases; no
+    diffusion of one gas into the other; not with bodies (two gases with
+    cut cells stay Euler only).
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
-a viscous flux that knows the gamma of each gas (today `mu > 0` with two
-gases needs gamma1 = gamma2 = 1.4, unchecked), and viscous cut cells with
-two gases; a compensated update (the bits
+viscous cut cells with two gases, and gases with their own viscosity,
+Prandtl number and gas constant; a compensated update (the bits
 lost by each fp32 update carried to the next step) if the rounding drift of
 the mass ever matters, cf. the entry on 3 levels below; walls of bodies
 with a tangential speed (rotating cylinder); the rounding amplification of a

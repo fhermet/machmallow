@@ -224,12 +224,14 @@ public:
     }
 
     Real maxStableDtAll(Real cfl) const {
-        Real dt = cfg_.species ? maxStableDtY(base, baseGm_, cfl, cfg_.mu)
+        const Real gMax = std::max(gas_.gamma1, gas_.gamma2);
+        Real dt = cfg_.species ? maxStableDtY(base, baseGm_, cfl, cfg_.mu,
+                                              gMax)
                                : maxStableDt(base, cfl, cfg_.mu);
         for (std::size_t k = 0; k < lvls_.size(); ++k)
             for (const Patch& p : lvls_[k].patches) {
                 Real dtl = cfg_.species
-                    ? maxStableDtY(p.grid, p.Gmf, cfl, cfg_.mu)
+                    ? maxStableDtY(p.grid, p.Gmf, cfl, cfg_.mu, gMax)
                     : maxStableDt(p.grid, cfl, cfg_.mu);
                 if (cfg_.subcycle) dtl *= Real(1 << (k + 1));
                 dt = std::min(dt, dtl);

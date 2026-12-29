@@ -95,15 +95,21 @@ public:
         Real dt = cfl * std::min(dx_ / sx, dy_ / sy);
         if (mu_ > 0)
             dt = std::min(dt, viscousDtLimit(cfl, dx_, dy_,
-                                             mu_ / rhoMin()));
+                                             mu_ / rhoMin(), gammaMax()));
         return dt;
     }
 
-    static Real viscousDtLimit(Real cfl, Real dx, Real dy, Real nu) {
+    // `gamMax`: the larger gamma of the gases (two-gas case)
+    static Real viscousDtLimit(Real cfl, Real dx, Real dy, Real nu,
+                               Real gamMax = GAMMA) {
         const Real nuEff =
-            nu * std::max(Real(4.0 / 3.0), GAMMA / PRANDTL);
+            nu * std::max(Real(4.0 / 3.0), gamMax / PRANDTL);
         return cfl * Real(0.5) /
                (nuEff * (1 / (dx * dx) + 1 / (dy * dy)));
+    }
+
+    Real gammaMax() const {
+        return species_ ? std::max(gas_.gamma1, gas_.gamma2) : GAMMA;
     }
 
     // One full step. Ghosts must be filled (via data()) by the caller.
@@ -148,10 +154,10 @@ public:
             encode(cmd, predictorY_,
                    {q_, s_, xL_, xR_, yB_, yT_, fXb_, fYb_}, p, tx_ - 2,
                    ty_ - 2);
-            encode(cmd, fluxXY_, {xL_, xR_, fXb_, q_, Fx_, sFx_, smask_}, p,
+            encode(cmd, fluxXY_, {xL_, xR_, fXb_, q_, Fx_, sFx_, smask_, s_}, p,
                    nx_ + 1,
                    ny_);
-            encode(cmd, fluxYY_, {yB_, yT_, fYb_, q_, Fy_, sFy_, smask_}, p,
+            encode(cmd, fluxYY_, {yB_, yT_, fYb_, q_, Fy_, sFy_, smask_, s_}, p,
                    nx_,
                    ny_ + 1);
             encode(cmd, updateY_, {q_, s_, Fx_, Fy_, sFx_, sFy_}, p, nx_,

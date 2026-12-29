@@ -19,7 +19,13 @@
 //      on one and on two levels: no mass and no gas 2 through the walls.
 //      What is left on the mass of gas 2 is the fp32 rounding of the
 //      smeared interface (about 1e-8 per step; 1e-15 over the run in a
-//      one-off double-precision build).
+//      one-off double-precision build);
+//   7. two gases of different gamma in two layers (1.4 below, 5/3 above):
+//      the viscous flux takes the pressure of each cell's Gamma and the
+//      conductivity mu (1 + Gamma) / Pr of each gas, and the ghosts of the
+//      walls are built in the gas of their mirror cell. Couette: T is two
+//      parabolas joined by the continuity of T and of k T'. Heat flux Q:
+//      two straight lines, the interface where both layers keep their mass.
 //
 // Also printed: the observed order of test 1, what a wall without the
 // option gives, and the drift of mass. Walls with options are TIGHT: the AMR
@@ -68,8 +74,9 @@ struct Out {
 // the record. `scheme`: 0 MUSCL, 1 WENO5, 2 cut cells (2nd order, no body),
 // 3 MUSCL with two gases (gas 2 in the upper half, same gamma), 4 WENO5
 // with two gases.
+// `gam2`: gamma of gas 2 (gas 1 keeps 1.4).
 Out run(const std::string& bc, int ny, double tEnd, int levels = 1,
-        bool tight = true, int scheme = 0) {
+        bool tight = true, int scheme = 0, double gam2 = 1.4) {
     const int nx = 8;
     const std::string path =
         (std::filesystem::temp_directory_path() / "mm_bc_wall.ini").string();
@@ -92,6 +99,7 @@ Out run(const std::string& bc, int ny, double tEnd, int levels = 1,
     a.weno = scheme == 1 || scheme == 4;
     a.cutCell = a.cutCellO2 = scheme == 2;
     a.species = scheme >= 3;
+    a.gamma2 = Real(gam2);
     // cut cells take the tight walls side by side, the others face by face
     if (scheme == 2 && tight) a.tightSides = cd.tightSides();
     AmrML amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, a);
@@ -105,11 +113,30 @@ Out run(const std::string& bc, int ny, double tEnd, int levels = 1,
         };
     else if (tight)
         amr.wallAt = [&cd](Real x, Real y) { return cd.wallAt(x, y); };
-    const auto ic = [](Real, Real) { return toCons(Prim{1, 0, 0, 1}); };
+    // two gases: the ghosts of the viscous walls take the Gamma of the gas
     if (scheme >= 3)
-        amr.init(ic, [](Real, Real y) {
-            return y > Real(0.5) ? Real(1) : Real(0);
-        });
+        amr.fillSpeciesPhysical = [&cd](auto& g, Real* phi, Real* Gm, int st,
+                                        double t, unsigned sd) {
+            cd.fillGhostSidesSpecies(
+                g, t, sd,
+                [&](int i, int j) -> Real& {
+                    return phi[std::size_t(st) * g.idx(i, j)];
+                },
+                [&](int i, int j) -> Real& {
+                    return Gm[std::size_t(st) * g.idx(i, j)];
+                });
+        };
+    const GasPair gp{Real(1.4), Real(gam2)};
+    const auto icY = [](Real, Real y) {
+        return y > Real(0.5) ? Real(1) : Real(0);
+    };
+    // gas at rest at p = 1 and T = 1 in both layers
+    const auto ic = [&](Real x, Real y) {
+        return scheme >= 3 ? toConsG(Prim{1, 0, 0, 1}, gp.Gamma(icY(x, y)))
+                           : toCons(Prim{1, 0, 0, 1});
+    };
+    if (scheme >= 3)
+        amr.init(ic, icY);
     else
         amr.init(ic);
 
@@ -143,7 +170,11 @@ Out run(const std::string& bc, int ny, double tEnd, int levels = 1,
     for (int j = NG; j < NG + ny; ++j) {
         double u = 0, T = 0, p = 0;
         for (int i = NG; i < NG + nx; ++i) {
-            const Prim w = toPrim(amr.base.at(i, j));
+            const Prim w =
+                scheme >= 3
+                    ? toPrimG(amr.base.at(i, j),
+                              amr.baseGm()[amr.base.idx(i, j)])
+                    : toPrim(amr.base.at(i, j));
             u += double(w.u);
             T += double(w.p) / double(w.rho);
             p += double(w.p);
@@ -308,6 +339,67 @@ int main() {
                 "interface (MUSCL: 1e-15 over the run in double precision), not "
                 "the walls\n");
 
+    // ---- 7. two gases of different gamma ----------------------------------
+    // gas 1 (gamma 1.4) below y = 1/2, gas 2 (gamma 5/3) above: same mu and
+    // Pr, conductivities k = mu (1 + Gamma) / Pr = mu gamma / ((gamma - 1) Pr)
+    {
+        const double G2 = 5.0 / 3.0;
+        const double k1 = KT, k2 = MU * G2 / ((G2 - 1) * double(PRANDTL));
+        const double S = MU * U * U;
+        // Couette: k T' = c - S y continuous, T continuous at y = 1/2
+        const double c = S * (1 / k1 + 3 / k2) / (4 * (1 / k1 + 1 / k2));
+        const auto Tc = [&](double y) {
+            return y < 0.5 ? 1 + (c * y - S * y * y / 2) / k1
+                           : 1 + (c * (y - 1) - S * (y * y - 1) / 2) / k2;
+        };
+        // conduction: the flux Q crosses both layers. The lower one heats
+        // up more and expands: the interface settles at yi, where both
+        // layers hold their initial mass 1/2 at the same pressure,
+        //   p (k2 / Q) ln(Ti) = p (k1 / Q) ln(T0 / Ti) = 1/2 .
+        double ya = 0.5, yb = 1;
+        for (int it = 0; it < 60; ++it) {
+            const double yi = 0.5 * (ya + yb);
+            const double Ti = 1 + Q * (1 - yi) / k2, T0 = Ti + Q * yi / k1;
+            (k2 * std::log(Ti) > k1 * std::log(T0 / Ti) ? ya : yb) = yi;
+        }
+        const double yi = 0.5 * (ya + yb);
+        const auto Tq = [&](double y) {
+            return y > yi ? 1 + Q * (1 - y) / k2
+                          : 1 + Q * (1 - yi) / k2 + Q * (yi - y) / k1;
+        };
+        const std::string bcQ = "top = noslip T 1\nbottom = noslip flux 0.05\n";
+        std::printf("7. two gases of different gamma (1.4 below y = 1/2, "
+                    "5/3 above; k = %.4f and %.4f), t = 80; with the flux "
+                    "Q the interface settles at y = %.4f\n", k1, k2, yi);
+        for (int sch = 3; sch <= 4; ++sch) {
+            Err ec[3], eq[3];
+            Out oc[3];
+            for (int k = 0; k < 3; ++k) {
+                oc[k] = run(bc1, 8 << k, 80, 1, true, sch, G2);
+                ec[k] = errors(oc[k], uC, Tc);
+                eq[k] = errors(run(bcQ, 8 << k, 80, 1, true, sch, G2), zero,
+                               Tq);
+            }
+            // the single-gas solutions (gamma = 1.4 everywhere), for the record
+            const double w1 = errors(oc[2], uC, T1).T;
+            const double w3 =
+                errors(run(bcQ, 32, 80, 1, true, sch, G2), zero, T3).T;
+            const double ordC = std::log2(ec[0].T / ec[2].T) / 2;
+            std::printf("   %s  Couette, error on T: %.2e, %.2e, %.2e at ny = "
+                        "8, 16, 32 (order %.2f; on u %.2e; against the "
+                        "one-gas solution %.2e; mass drift %+.1e)\n"
+                        "          heat flux Q through both layers, error "
+                        "on T: %.2e, %.2e, %.2e (the interface lies inside "
+                        "a cell: order 1 at most; against the one-gas "
+                        "solution %.2e)\n", sch == 3 ? "MUSCL" : "WENO5",
+                        ec[0].T, ec[1].T, ec[2].T, ordC, ec[2].u, w1,
+                        oc[2].mass, eq[0].T, eq[1].T, eq[2].T, w3);
+            ok = ok && ec[2].T < 5e-4 && ordC > 1.5 && ec[2].u < 5e-4 &&
+                 eq[2].T < 2e-3 && w1 > 20 * ec[2].T && w3 > 5 * eq[2].T &&
+                 std::fabs(oc[2].mass) < 1e-4;
+        }
+    }
+
     std::printf("gates at ny = 32: u 5e-4, T 5e-4 (1e-3 in tests 2 and "
                 "3), order of T > 1.5, mass drift 1e-4 on every grid (2e-4 "
                 "in test 2) and 50 times the one of ghost-cell walls, heat "
@@ -317,7 +409,9 @@ int main() {
                 "errors as test 5, mass drift 3e-6 and 50 times the one of "
                 "ghost-cell walls (WENO: 5 times), gas 2: 5e-8 per step "
                 "(MUSCL: 20 times less than ghost-cell walls); on 2 levels "
-                "errors 5e-4, mass 1e-4, gas 2 2e-7 per base step\n%s\n",
+                "errors 5e-4, mass 1e-4, gas 2 2e-7 per base step; test 7: "
+                "Couette T 5e-4 with order > 1.5 and 20 times better than "
+                "the one-gas solution, flux Q 2e-3 and 5 times\n%s\n",
                 ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

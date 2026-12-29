@@ -700,8 +700,21 @@ public:
     void fillGhostSidesSpecies(G& g, double t, unsigned mask, PhiAt&& phiAt,
                                GmAt&& gmAt) const {
         for (int d = 0; d < 4; ++d)
-            if (mask & (1u << d))
+            if (mask & (1u << d)) {
                 waveSide_(g, t, d, &phiAt, &gmAt);
+                wallSide_(g, d, &phiAt, &gmAt);
+            }
+    }
+    // Viscous walls (`noslip`, with or without options) of a two-gas case:
+    // their ghosts need the Gamma of the gas, cf. wallSide_.
+    bool hasNoSlipSides() const {
+        for (int d = 0; d < 4; ++d) {
+            if (d < 2 ? periodicX : periodicY) continue;
+            if (sides_[d].a.type == Bc::NoSlip ||
+                (sides_[d].split && sides_[d].b.type == Bc::NoSlip))
+                return true;
+        }
+        return false;
     }
     // ---- relaxed outflow sides (`outflow P relax T`) -----------------------
     // Their memory: the normal velocity of the exterior medium, one value
@@ -1695,6 +1708,60 @@ private:
     // Two gases: wave-based ghosts of side `dir`, state and scalars (cf.
     // fillGhostSidesSpecies). Same cells and same nearest interior cell as
     // side_.
+    // Two gases, viscous wall: the ghost cell is the image of its mirror
+    // cell IN THE SAME GAS (Gamma and mass fraction of the mirror cell, not
+    // the transmissive copy of the scalars), so that its temperature
+    // p / rho, read with its own Gamma, is the one the wall asks for: the
+    // mirror's (adiabatic), 2 TW - T (isothermal) or T + Q d / k with the
+    // conductivity mu (1 + Gamma) / Pr of that gas. As side_, case NoSlip.
+    template <class G, class PhiAt, class GmAt>
+    void wallSide_(G& g, int dir, PhiAt* phiAt, GmAt* gmAt) const {
+        const Side& sd = sides_[dir];
+        if (sd.a.type != Bc::NoSlip && !(sd.split && sd.b.type == Bc::NoSlip))
+            return;
+        const bool xSide = dir < 2;
+        const int n1 = xSide ? g.toty() : g.totx();
+        for (int s = 0; s < n1; ++s) {
+            const Real coord = xSide ? g.yc(s) : g.xc(s);
+            const Spec& sp =
+                (sd.split && coord < sd.splitAt) ? sd.a
+                : sd.split                       ? sd.b
+                                                 : sd.a;
+            if (sp.type != Bc::NoSlip) continue;
+            for (int k = 0; k < NG; ++k) {
+                int i, j, mi, mj;
+                if (dir == 0) {
+                    i = NG - 1 - k; j = s; mi = NG + k; mj = s;
+                } else if (dir == 1) {
+                    i = NG + g.nx + k; j = s;
+                    mi = NG + g.nx - 1 - k; mj = s;
+                } else if (dir == 2) {
+                    i = s; j = NG - 1 - k; mi = s; mj = NG + k;
+                } else {
+                    i = s; j = NG + g.ny + k;
+                    mi = s; mj = NG + g.ny - 1 - k;
+                }
+                const Cons qm = g.at(mi, mj);
+                const Real Gi = (*gmAt)(mi, mj);
+                const Real Y = (*phiAt)(mi, mj) / std::max(qm.rho, RHO_FLOOR);
+                Prim w = toPrimG(qm, Gi);
+                w.u = (xSide ? Real(0) : 2 * sp.wallU) - w.u;
+                w.v = (xSide ? 2 * sp.wallU : Real(0)) - w.v;
+                if (sp.wallHeat) {
+                    const Real Ti = w.p / w.rho;
+                    const Real d = (2 * k + 1) * (xSide ? g.dx : g.dy);
+                    const Real Tg =
+                        sp.wallHeat == 1
+                            ? 2 * sp.wallT - Ti
+                            : Ti + sp.wallQ * d / heatConductivityG(mu, Gi);
+                    w.rho = w.p / std::max(Tg, Real(0.2) * Ti);
+                }
+                g.at(i, j) = toConsG(w, Gi);
+                (*phiAt)(i, j) = w.rho * Y;
+                (*gmAt)(i, j) = Gi;
+            }
+        }
+    }
     template <class G, class PhiAt, class GmAt>
     void waveSide_(G& g, double t, int dir, PhiAt* phiAt, GmAt* gmAt) const {
         const Side& sd = sides_[dir];

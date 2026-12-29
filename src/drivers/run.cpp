@@ -794,7 +794,9 @@ int main(int argc, char** argv) {
         // reservoir, backpressure) need the Gamma of the cells, and set
         // the scalars of their ghosts (multi-level classes).
         const auto wireSpecies = [&cd](auto& amr) {
-            if (!cd.species() || !cd.hasWaveSides()) return;
+            if (!cd.species() ||
+                !(cd.hasWaveSides() || cd.hasNoSlipSides()))
+                return;
             amr.fillSpeciesPhysical = [&cd](auto& g, Real* phi, Real* Gm,
                                             int st, double t, unsigned s) {
                 cd.fillGhostSidesSpecies(
