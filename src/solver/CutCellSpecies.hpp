@@ -49,32 +49,6 @@
 
 namespace mm {
 
-// wallPressure (numerics/Hllc.hpp) for a gas of ratio `gam`.
-inline Real wallPressureG(const Prim& W, Real un, Real gam) {
-    const Real c = soundSpeedG(W, gam);
-    const Real A = Real(2) / ((gam + 1) * W.rho);
-    const Real B = (gam - 1) / (gam + 1) * W.p;
-    const Real m = (gam - 1) / (2 * gam);
-    const auto f = [&](Real p) {
-        if (p > W.p) return (p - W.p) * std::sqrt(A / (p + B));
-        return Real(2) * c / (gam - 1) * (std::pow(p / W.p, m) - 1);
-    };
-    const auto df = [&](Real p) {
-        if (p > W.p) {
-            const Real s = std::sqrt(A / (p + B));
-            return s * (1 - Real(0.5) * (p - W.p) / (p + B));
-        }
-        return Real(1) / (W.rho * c) *
-               std::pow(p / W.p, -(gam + 1) / (2 * gam));
-    };
-    Real p = std::max(P_FLOOR, W.p + un * W.rho * c);
-    for (int it = 0; it < 30; ++it) {
-        const Real step = (f(p) - un) / df(p);
-        p = std::max(P_FLOOR, p - step);
-        if (std::fabs(step) < Real(1e-6) * (p + P_FLOOR)) break;
-    }
-    return p;
-}
 inline Cons ebMovingWallFluxG(const Prim& w, Real nox, Real noy, Real wx,
                               Real wy, Real gam) {
     const Real un = (w.u - wx) * nox + (w.v - wy) * noy;

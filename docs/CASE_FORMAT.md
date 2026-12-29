@@ -476,17 +476,25 @@ of the Couette flow: 2e-6 at t = 40 and at t = 80; of the cavity: 2e-5
 over 61000 steps (rounding). Limits:
 - they are tight with **WENO and cut cells** too (`scheme = weno5`,
   `solid_method = cutcell`, bodies at rest or moving; Couette flow, 16
-  cells: 4e-7 and 5e-7 for −1.3e-5 as ghost-cell walls). Not with **two
-  gases**, and with cut cells not on a side that has two conditions of
-  which only one is such a wall: there they stay ghost-cell walls and a
-  little mass crosses them while the flow settles. The runner says so;
+  cells: 4e-7 and 5e-7 for −1.3e-5 as ghost-cell walls), and with **two
+  gases** under MUSCL (`[species]`, CPU and GPU: no mass and no gas 2
+  through them; Couette flow, 16 cells: 2e-6 for 8e-3 as ghost-cell walls;
+  `cases/cavity_two_gas.ini`: 8e-7 over 12200 steps for 2e-4). Not with two
+  gases under WENO or cut cells, and with cut cells not on a side that has
+  two conditions of which only one is such a wall: there they stay
+  ghost-cell walls and a little mass crosses them. The runner says so;
+- with two gases the mass of gas 2 keeps the **fp32 rounding** of a smeared
+  interface, about 1e-8 per step (Couette flow above: −1.4e-4 at t = 40,
+  1e-15 in double precision), walls or not;
 - what is left is the **fp32 rounding** of the updates, which grows with
   the number of fine steps: lid-driven cavity with a square body and cut
   cells, t = 20: 2e-6 on 2 levels, 7e-5 on 3 (about 2e-9 per step). The
   scheme itself is conservative: the same case in double precision drifts
   by 3e-15;
 - constant μ and Pr; the wall velocity and temperature are constants (no
-  law in time, no profile); one gas only (`mu > 0` excludes `[species]`);
+  law in time, no profile); with two gases both need the same γ = 1.4 (the
+  viscous flux and these ghosts take the temperature from the single-gas
+  law; the runner does not check it);
 - on `backend = hybrid` these ghosts are filled on the CPU.
 
 **A blast that is still leaving: put the sides far away.** Once the front

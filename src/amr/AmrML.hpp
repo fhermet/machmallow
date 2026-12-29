@@ -1569,7 +1569,7 @@ private:
         if (l == 0) {
             if (cfg_.species)
                 step2DY(base, basePhi_, baseGm_, dt, scratchYB_, gas_,
-                        cfg_.mu);
+                        cfg_.mu, coarseSolid_());
             else
                 step2D(base, dt, scratchB_, cfg_.mu, cfg_.gx, cfg_.gy,
                        coarseSolid_(), nullptr,
@@ -1578,7 +1578,8 @@ private:
         }
         for (Patch& p : lvls_[l - 1].patches) {
             if (cfg_.species) {
-                step2DY(p.grid, p.phi, p.Gmf, dt, scratchY_, gas_, cfg_.mu);
+                step2DY(p.grid, p.phi, p.Gmf, dt, scratchY_, gas_, cfg_.mu,
+                        psolid_(p));
                 p.Fx = scratchY_.Fx;
                 p.Fy = scratchY_.Fy;
                 p.Fpx = scratchY_.Fpx;

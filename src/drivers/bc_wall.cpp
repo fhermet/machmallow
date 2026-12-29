@@ -13,7 +13,12 @@
 //   4. test 1 on two levels (fine patches against both walls: they fill
 //      their own physical ghosts);
 //   5. test 1 with the WENO5 scheme and with the cut-cell scheme (no body:
-//      every cell is full), where these walls are tight too.
+//      every cell is full), where these walls are tight too;
+//   6. test 1 with two gases (MUSCL, gas 2 in the upper half, same gamma),
+//      on one and on two levels: no mass and no gas 2 through the walls.
+//      What is left on the mass of gas 2 is the fp32 rounding of the
+//      smeared interface (about 1e-8 per step; 1e-15 over the run in a
+//      one-off double-precision build).
 //
 // Also printed: the observed order of test 1, what a wall without the
 // option gives, and the drift of mass. Walls with options are TIGHT: the AMR
@@ -52,13 +57,15 @@ const double KT = MU * double(GAMMA) / ((double(GAMMA) - 1) * double(PRANDTL));
 struct Out {
     std::vector<double> y, u, T, p; // means over x, row by row
     double mass = 0;                // relative drift of the mass
+    double spec = 0;                // the same for the mass of gas 2
     double vmax = 0;                // largest |v|
     int steps = 0;
     std::size_t fine = 0;
 };
 
 // `tight` = false: the walls with options left as plain ghost-cell walls, for
-// the record. `scheme`: 0 MUSCL, 1 WENO5, 2 cut cells (2nd order, no body).
+// the record. `scheme`: 0 MUSCL, 1 WENO5, 2 cut cells (2nd order, no body),
+// 3 MUSCL with two gases (gas 2 in the upper half, same gamma).
 Out run(const std::string& bc, int ny, double tEnd, int levels = 1,
         bool tight = true, int scheme = 0) {
     const int nx = 8;
@@ -82,6 +89,7 @@ Out run(const std::string& bc, int ny, double tEnd, int levels = 1,
     a.mu = Real(MU);
     a.weno = scheme == 1;
     a.cutCell = a.cutCellO2 = scheme == 2;
+    a.species = scheme == 3;
     // cut cells take the tight walls side by side, the others face by face
     if (scheme == 2 && tight) a.tightSides = cd.tightSides();
     AmrML amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, a);
@@ -95,7 +103,13 @@ Out run(const std::string& bc, int ny, double tEnd, int levels = 1,
         };
     else if (tight)
         amr.wallAt = [&cd](Real x, Real y) { return cd.wallAt(x, y); };
-    amr.init([](Real, Real) { return toCons(Prim{1, 0, 0, 1}); });
+    const auto ic = [](Real, Real) { return toCons(Prim{1, 0, 0, 1}); };
+    if (scheme == 3)
+        amr.init(ic, [](Real, Real y) {
+            return y > Real(0.5) ? Real(1) : Real(0);
+        });
+    else
+        amr.init(ic);
 
     const auto mass = [&] {
         double m = 0;
@@ -104,7 +118,14 @@ Out run(const std::string& bc, int ny, double tEnd, int levels = 1,
                 m += double(amr.base.at(i, j).rho);
         return m;
     };
-    const double m0 = mass();
+    const auto spec = [&] {
+        double m = 0;
+        for (int j = NG; j < NG + ny; ++j)
+            for (int i = NG; i < NG + nx; ++i)
+                m += double(amr.basePhi()[amr.base.idx(i, j)]);
+        return m;
+    };
+    const double m0 = mass(), s0 = scheme == 3 ? spec() : 1;
     Out o;
     double t = 0;
     while (t < tEnd * (1 - 1e-9)) {
@@ -116,6 +137,7 @@ Out run(const std::string& bc, int ny, double tEnd, int levels = 1,
         if (levels > 1) o.fine = std::max(o.fine, amr.patchCount(1));
     }
     o.mass = mass() / m0 - 1;
+    if (scheme == 3) o.spec = spec() / s0 - 1;
     for (int j = NG; j < NG + ny; ++j) {
         double u = 0, T = 0, p = 0;
         for (int i = NG; i < NG + nx; ++i) {
@@ -252,12 +274,42 @@ int main() {
              std::fabs(l.mass) > 5 * std::fabs(o.mass);
     }
 
+    // ---- 6. two gases ------------------------------------------------------
+    {
+        const Out o = run(bc1, 16, 40, 1, true, 3);
+        const Out l = run(bc1, 16, 40, 1, false, 3);
+        const Out o2l = run(bc1, 16, 40, 2, true, 3);
+        const Err e = errors(o, uC, T1), e2l = errors(o2l, uC, T1);
+        std::printf("6. test 1 with two gases (gas 2 in the upper half), ny "
+                    "= 16, t = 40\n   error on u %.2e, on T %.2e, mass "
+                    "drift %+.1e, of gas 2 %+.1e; left as ghost-cell walls: "
+                    "%+.1e, %+.1e\n   on 2 levels (up to %zu fine patches): "
+                    "error on u %.2e, on T %.2e, mass drift %+.1e, of gas 2 "
+                    "%+.1e\n   the drift of gas 2 is the fp32 rounding of "
+                    "the smeared interface (%.1e and %.1e per base step; "
+                    "1e-15 over the run in double precision), not the "
+                    "walls\n", e.u, e.T, o.mass, o.spec, l.mass, l.spec,
+                    o2l.fine, e2l.u, e2l.T, o2l.mass, o2l.spec,
+                    std::fabs(o.spec) / o.steps,
+                    std::fabs(o2l.spec) / o2l.steps);
+        ok = ok && e.u < 1e-4 && e.T < 5e-4 && std::fabs(o.mass) < 3e-6 &&
+             std::fabs(o.spec) < 5e-8 * o.steps &&
+             std::fabs(l.mass) > 50 * std::fabs(o.mass) &&
+             std::fabs(l.spec) > 20 * std::fabs(o.spec) && o2l.fine > 0 &&
+             e2l.u < 5e-4 && e2l.T < 5e-4 && std::fabs(o2l.mass) < 1e-4 &&
+             std::fabs(o2l.spec) < 2e-7 * o2l.steps;
+    }
+
     std::printf("gates at ny = 32: u 5e-4, T 5e-4 (1e-3 in tests 2 and "
                 "3), order of T > 1.5, mass drift 1e-4 on every grid (2e-4 "
                 "in test 2) and 50 times the one of ghost-cell walls, heat "
                 "balance 5e-3, the options matter, T better "
                 "on 2 levels than on one; test 5: u 1e-4, T 5e-4, mass "
-                "drift 3e-6 and 5 times the one of ghost-cell walls\n%s\n",
+                "drift 3e-6 and 5 times the one of ghost-cell walls; test 6: "
+                "errors as test 5, mass drift 3e-6 and 50 times the one of "
+                "ghost-cell walls, gas 2: 5e-8 per step and 20 times; on 2 "
+                "levels errors 5e-4, mass 1e-4, gas 2 2e-7 per base "
+                "step\n%s\n",
                 ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

@@ -757,17 +757,17 @@ int main(int argc, char** argv) {
         // tight: MUSCL and WENO through the mask of the class (`wallAt`,
         // face by face), cut cells side by side (`tightSides`: a side with
         // two conditions of which one only is such a wall stays a ghost-cell
-        // wall). Not with two gases.
-        const bool tightWalls = cd.hasTightWalls() && !acfg.species &&
-                                !cutCell;
+        // wall). With two gases: MUSCL only (not WENO, not cut cells).
+        const bool looseY = acfg.species && (cutCell || scheme != "muscl");
+        const bool tightWalls = cd.hasTightWalls() && !looseY && !cutCell;
         if (cutCell && !acfg.species) acfg.tightSides = cd.tightSides();
         if (cd.hasTightWalls() &&
-            (acfg.species || (cutCell && cd.hasPartTightSide())))
+            (looseY || (cutCell && cd.hasPartTightSide())))
             std::printf("note: walls with options (noslip speed / T / flux) "
                         "are not made tight %s: a little mass crosses them "
                         "(cf. docs/CASE_FORMAT.md)\n",
-                        acfg.species
-                            ? "with two gases"
+                        looseY
+                            ? "with two gases under WENO or cut cells"
                             : "with cut cells on a side that has two "
                               "conditions");
         const auto wireWalls = [&cd, tightWalls](auto& amr) {
