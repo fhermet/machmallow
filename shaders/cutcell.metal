@@ -661,7 +661,25 @@ struct MVP {
     // two gases: guard on Gamma, and 0.5 (2nd order) or 0 for the face
     // values of Y and Gamma
     float gLo, gHi, sHalf;
+    // two gases with their own properties (trOn; cf. GasTransport on the
+    // CPU): viscosities, mu / Pr and gas constants, T = p / (rho R)
+    int trOn;
+    float mu1, mu2, mp1, mp2, r1, r2;
 };
+// mass fraction of gas 2 of a cell (S = (phi, Gamma)), then R, mu and
+// k = (1 + Gamma) R mu / Pr
+inline float mvTrY(device const float4* q, device const float4* S, int c) {
+    return clamp(S[c].x / max(q[c].x, RHO_FLOOR), 0.0f, 1.0f);
+}
+inline float mvTrR(constant MVP& P, float Y) {
+    return P.r1 + Y * (P.r2 - P.r1);
+}
+inline float mvTrMu(constant MVP& P, float Y) {
+    return P.mu1 + Y * (P.mu2 - P.mu1);
+}
+inline float mvTrK(constant MVP& P, float Y, float G) {
+    return (1.0f + G) * mvTrR(P, Y) * (P.mp1 + Y * (P.mp2 - P.mp1));
+}
 
 // Moving-wall flux: no mass, wall pressure from the Riemann problem on the
 // normal velocity RELATIVE to the wall, work p* w.n.
@@ -1242,26 +1260,34 @@ inline void mvFaceG(device const float4* q, device const MVMom* M,
                        // conductivity of the gas (mirrors moving::rateG)
         const float4 a0 = toPrimG(q[id], S[id].y);
         const float4 a1 = toPrimG(q[id + st], S[id + st].y);
-        const float kT = P.kT * ((GAMMA - 1.0f) / GAMMA) *
-                         (1.0f + 0.5f * (S[id].y + S[id + st].y));
+        float kT = P.kT * ((GAMMA - 1.0f) / GAMMA) *
+                   (1.0f + 0.5f * (S[id].y + S[id + st].y));
+        float mf = P.mu, T0 = a0.w / a0.x, T1 = a1.w / a1.x;
+        if (P.trOn != 0) { // the properties of each gas (mirrors rateG)
+            const float Ya = mvTrY(q, S, id), Yb = mvTrY(q, S, id + st);
+            kT = 0.5f * (mvTrK(P, Ya, S[id].y) + mvTrK(P, Yb, S[id + st].y));
+            mf = 0.5f * (mvTrMu(P, Ya) + mvTrMu(P, Yb));
+            T0 = a0.w / (a0.x * mvTrR(P, Ya));
+            T1 = a1.w / (a1.x * mvTrR(P, Yb));
+        }
         const float ub = 0.5f * (a0.y + a1.y), vb = 0.5f * (a0.z + a1.z);
         if (x) {
             const float ux = (a1.y - a0.y) / P.dx;
             const float vx = (a1.z - a0.z) / P.dx;
             const float uy = 0.5f * (Gdy[id].y + Gdy[id + st].y);
             const float vy = 0.5f * (Gdy[id].z + Gdy[id + st].z);
-            const float txx = P.mu * (4.0f / 3.0f * ux - 2.0f / 3.0f * vy);
-            const float txy = P.mu * (uy + vx);
-            const float Tx = (a1.w / a1.x - a0.w / a0.x) / P.dx;
+            const float txx = mf * (4.0f / 3.0f * ux - 2.0f / 3.0f * vy);
+            const float txy = mf * (uy + vx);
+            const float Tx = (T1 - T0) / P.dx;
             f -= al * float4(0.0f, txx, txy, ub * txx + vb * txy + kT * Tx);
         } else {
             const float uy = (a1.y - a0.y) / P.dy;
             const float vy = (a1.z - a0.z) / P.dy;
             const float ux = 0.5f * (Gdx[id].y + Gdx[id + st].y);
             const float vx = 0.5f * (Gdx[id].z + Gdx[id + st].z);
-            const float txy = P.mu * (uy + vx);
-            const float tyy = P.mu * (4.0f / 3.0f * vy - 2.0f / 3.0f * ux);
-            const float Ty = (a1.w / a1.x - a0.w / a0.x) / P.dy;
+            const float txy = mf * (uy + vx);
+            const float tyy = mf * (4.0f / 3.0f * vy - 2.0f / 3.0f * ux);
+            const float Ty = (T1 - T0) / P.dy;
             f -= al * float4(0.0f, txy, tyy, ub * txy + vb * tyy + kT * Ty);
         }
     }
@@ -1334,10 +1360,15 @@ inline void mvDuGBody(device const float4* q, device const MVMom* M,
                            cx - dn * m.nox, cy - dn * m.noy);
             const float ru = wp.y - m.wx, rv = wp.z - m.wy;
             const float rn = ru * m.nox + rv * m.noy;
-            const float tx = P.mu * (ru - rn * m.nox) / dn;
-            const float ty = P.mu * (rv - rn * m.noy) / dn;
+            const float Yw = P.trOn != 0 ? mvTrY(q, S, id) : 0.0f;
+            const float mw = P.trOn != 0 ? mvTrMu(P, Yw) : P.mu;
+            const float tx = mw * (ru - rn * m.nox) / dn;
+            const float ty = mw * (rv - rn * m.noy) / dn;
             fw += float4(0.0f, tx, ty, tx * m.wx + ty * m.wy);
-            if (m.flags & MV_HEATT)
+            if ((m.flags & MV_HEATT) && P.trOn != 0)
+                fw.w += mvTrK(P, Yw, G) *
+                        (wp.w / (wp.x * mvTrR(P, Yw)) - m.pad1) / dn;
+            else if (m.flags & MV_HEATT)
                 fw.w += P.kT * ((GAMMA - 1.0f) / GAMMA) * (1.0f + G) *
                         (wp.w / wp.x - m.pad1) / dn;
             else if (m.flags & MV_HEATQ) fw.w -= m.pad1;

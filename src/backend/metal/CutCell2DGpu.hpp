@@ -12,6 +12,7 @@
 #include "core/Boundary.hpp"
 #include "core/Grid.hpp"
 #include "geometry/CutCell.hpp"
+#include "physics/TwoGas.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -44,6 +45,9 @@ public:
     // Enable the viscous (Stokes/Fourier + no-slip EB) terms in the 2nd-order
     // path. kT = mu*GAMMA/((GAMMA-1)*Pr) (pass heatConductivity(mu)).
     void setViscosity(Real mu, Real kT) { mu_ = mu; kT_ = kT; }
+    // two gases with their own viscosity, Prandtl number and gas constant
+    // (moving two-gas kernels)
+    void setTransport(const GasTransport& tr) { tr_ = tr; trOn_ = true; }
     // Sides of the plain grid (mm::Side bits) that are tight walls: their
     // faces get the wall flux (2nd-order path). A pool slot carries them in
     // its side mask (setPoolSides, withTightSides); the moving path in the
@@ -475,6 +479,8 @@ public:
         std::int32_t stride, stage, avg;
         float mu = 0, kT = 0;
         float gLo = 0, gHi = 0, sHalf = 0; // two gases (cf. MVP)
+        std::int32_t trOn = 0; // the gases have their own properties
+        float mu1 = 0, mu2 = 0, mp1 = 0, mp2 = 0, r1 = 1, r2 = 1;
     };
 
     // Pack a MovingGeometry for the kernels, with the arithmetic of
@@ -881,6 +887,8 @@ private:
     };
     Sp sp_[2];
     Real gLo_ = 0, gHi_ = 0, sHalf_ = 0;
+    GasTransport tr_;
+    bool trOn_ = false;
     const Sp& spBuf_(int slot) const { return sp_[slot < 0 ? 0 : 1]; }
     void enableSpecies_(int k, std::size_t n) {
         Sp& sp = sp_[k];
@@ -949,9 +957,16 @@ private:
     }
     MVParams mvParams_(const std::vector<int>* active, Real dt, int stage,
                        int avg) const {
-        return MVParams{tx_, ty_, nx_, ny_, float(dx_), float(dy_), float(dt),
-                        active ? tx_ * ty_ : 0, stage, avg, float(mu_),
-                        float(kT_), float(gLo_), float(gHi_), float(sHalf_)};
+        MVParams p{tx_, ty_, nx_, ny_, float(dx_), float(dy_), float(dt),
+                   active ? tx_ * ty_ : 0, stage, avg, float(mu_),
+                   float(kT_), float(gLo_), float(gHi_), float(sHalf_)};
+        if (trOn_) {
+            p.trOn = 1;
+            p.mu1 = tr_.mu1; p.mu2 = tr_.mu2;
+            p.mp1 = tr_.mu1 / tr_.pr1; p.mp2 = tr_.mu2 / tr_.pr2;
+            p.r1 = tr_.r1; p.r2 = tr_.r2;
+        }
+        return p;
     }
     void mvEncode_(MTL::CommandBuffer* cmd, MTL::ComputePipelineState* pso,
                    std::initializer_list<MTL::Buffer*> bufs, const MVParams& p,
