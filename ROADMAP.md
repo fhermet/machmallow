@@ -1054,6 +1054,29 @@ normal velocity, slip). First brick laid:
   longer the synchronisations: the GPU itself computes during ~40 % of the
   run, and the CPU waits for it instead of preparing the next step.
 
+  **Rocket with a realistic exhaust, subcycled**
+  (`feature/rocket-exhaust-case`; case `cases/rocket_exhaust.ini`, checked
+  by `run --check` in CI). The free lift-off of `rocket_twogas.ini` with an
+  exhaust that has its own viscosity, Prandtl number and gas constant
+  (jet Reynolds number 320 on the nozzle width, cell Reynolds number 10 on
+  the fine level). It is the case the throughput entries above were
+  measured on, so far run from an untracked file WITHOUT subcycling
+  (`amr.subcycle` defaults to false): the base grid, 60 % of the cells
+  computed, was taking the small time step of the fine level. Profile up to
+  t = 1.5 (102.0 s): base grid 25.0 s of GPU and 12.5 s of geometry, fine
+  level 19.9 s and 4.7 s. Measured up to t = 1.5:
+  - `amr.subcycle = true`: 71.8 s (−30 %), y 0.246492 against 0.246394;
+  - base 160×200 and 3 levels, same fine cell, subcycled: 63.8 s (−37 %),
+    y 0.246699, but the far field left unrefined is twice as coarse — not
+    kept.
+  The case is committed subcycled: 6031 base steps in **208.0 s** against
+  12051 in 273.4 s; at t = 3, y 1.09068 against 1.09041 and vy 0.78309
+  against 0.78291 (0.025 %). Mcell-steps/s drops (11.1 → 7.3) while the run
+  is faster: that figure rewards computing many easy cells, the time to
+  reach t_end is the one to compare. Left: the geometry of the base grid
+  copies the whole grid at every step where the body only reaches a small
+  window (~5 % of the main thread).
+
   **`polygon` solid regions** (`feature/polygon-region`; gates `casedef_test`
   CI CPU, `cutcell_moving_case` CI GPU; case `cases/ogive_cutcell.ini`). A
   body is given by its outline, `region.N = polygon x1 y1 ... xn yn` (≥ 3
