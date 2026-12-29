@@ -153,8 +153,11 @@ inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
 // the lower cell of each face, for the AMR flux registers.
 // `mu` > 0 (needs the gradients): Navier-Stokes. Face fluxes get the Stokes +
 // Fourier terms of cutCellDcO2 through the averaged apertures, and the wall
-// is NO-SLIP and adiabatic: it drags the gas with the traction
-// mu (u - w)_t / d_n and gives it the work of that traction, tau . w.
+// is NO-SLIP: it drags the gas with the traction mu (u - w)_t / d_n and
+// gives it the work of that traction, tau . w. It is adiabatic unless the
+// geometry carries a thermal option for the cell (`M.wall`, cf.
+// cutCellDcO2): heat k (T_probe - T_wall) / d_n taken from the gas, or the
+// flux Q given to it. `power` counts the work of the wall, not that heat.
 inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
                               const cutcell::Geometry& geo,
                               const std::vector<PrimGrad>* gradIn,
@@ -275,6 +278,7 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
                                : toPrim(g.at(i, j));
             const Real wx = M.wx[g.idx(i, j)], wy = M.wy[g.idx(i, j)];
             Cons fw = ebMovingWallFlux(w, nox, noy, wx, wy);
+            Real heat = 0; // heat flux from the gas to the wall
             if (visc) { // no-slip traction on the gas RELATIVE to the wall,
                         // velocity at the probe point (cf. wallProbeDistance)
                 const Real ox = m.eb.cx - g.xc(i), oy = m.eb.cy - g.yc(j);
@@ -289,10 +293,18 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
                 fw.mx += tx;                    // outward momentum flux
                 fw.my += ty;
                 fw.E += tx * wx + ty * wy;      // work of the traction
+                if (!M.wall.empty()) {
+                    const WallHeat& h = M.wall[g.idx(i, j)];
+                    if (h.kind == 1)
+                        heat = kT * (wp.p / wp.rho - h.value) / dn;
+                    else if (h.kind == 2)
+                        heat = -h.value;
+                }
             }
             const Cons f = Real(A) * fw;
             dU[g.idx(i, j)] = dU[g.idx(i, j)] - f;
             power -= double(f.E);
+            dU[g.idx(i, j)].E -= Real(A) * heat; // heat leaving for the wall
         }
     return dU;
 }

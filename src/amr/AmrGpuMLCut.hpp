@@ -107,6 +107,10 @@ public:
     // polygons at time t, same order and vertex for vertex. Replaces momentFn; GPU mirror
     // of AmrML::bodiesAt (1st order, or 2nd order with cfg.cutCellO2; Euler).
     std::function<std::vector<cutcell::Polygon>(double)> bodiesAt;
+    // Thermal option of the wall of each of these bodies, in the same order
+    // ([solid] wall.N; empty: adiabatic walls). Moving path only: at rest
+    // the option rides the moments (momentFn).
+    std::vector<WallHeat> bodyWalls;
 
     // Two gases (cfg.species; moving path only, Euler): GPU mirror of the
     // two-gas moving path of AmrML (solver/CutCellSpecies.hpp). The scalars
@@ -561,7 +565,8 @@ private:
                                 Real ly) const {
         Grid tmp(nx, ny, ox, oy, lx, ly); // geometry-only
         if (movingOn_()) // geometry "now"
-            return cutcell::buildPolygons(tmp, bodiesAt(tGeo_), lattice_());
+            return cutcell::buildPolygons(tmp, bodiesAt(tGeo_), lattice_(),
+                                          &bodyWalls);
         return cutcell::build(tmp, [&](double a, double b, double c0,
                                        double d) {
             return momentFn(a, b, c0, d);
@@ -798,7 +803,7 @@ private:
             prev = cur;
             Grid tmp(g.nx, g.ny, g.x0, g.y0, g.nx * g.dx, g.ny * g.dy);
             u.M = cutcell::buildMoving(tmp, bodies, double(dt), lattice_(),
-                                       u.geo);
+                                       u.geo, &bodyWalls);
             u.inj = cutcell::buildInjectionMoving(tmp, injE, injD, u.M,
                                                   lattice_());
             anyInj = anyInj || !u.inj.empty();

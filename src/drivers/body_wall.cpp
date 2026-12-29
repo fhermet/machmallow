@@ -1,7 +1,7 @@
 // Gate of the thermal options of the walls of the bodies, `[solid] wall.N =
-// T TW | flux Q`, on cut cells at rest (tests 1 to 4) and on staircase
-// bodies (tests 5 and 6), through the path of the runner (CaseDef -> AmrML /
-// Amr2). Gas at rest, constant mu and conductivity
+// T TW | flux Q`, on cut cells at rest (tests 1 to 4), on staircase bodies
+// (tests 5 and 6) and on moving cut-cell bodies (test 7), through the path
+// of the runner (CaseDef -> AmrML / Amr2). Gas at rest, constant mu and conductivity
 // k = mu gamma / ((gamma - 1) Pr), T = p / rho.
 //
 //   1. conduction between two bodies with flat walls that fall INSIDE the
@@ -23,6 +23,12 @@
 //      that of the interpolation between levels (order 2);
 //   6. test 4 with a staircase disk: heat balance, and the heat rate against
 //      that of the cut cells.
+//   7. MOVING bodies: the lower body of test 1 slides along x at the speed
+//      U = 0.8 (Couette flow with viscous heating), the upper one is at
+//      rest. With T1 and T2 on the walls, eta = (y - ya) / L:
+//        u = U (1 - eta),  T = T1 + (T2 - T1) eta + mu U^2 eta (1 - eta) / 2k
+//      and with the flux Q on the sliding wall:
+//        T = T2 + (Q L (1 - eta) + mu U^2 (1 - eta^2) / 2) / k.
 //
 // Witness: the same bodies left adiabatic.
 
@@ -145,6 +151,65 @@ Flat flat(const std::string& walls, int ny, double tEnd, int levels,
             o.eT = std::max(o.eT,
                             std::fabs(double(w.p) / double(w.rho) - exact(y)));
             o.vmax = std::max(o.vmax, std::hypot(double(w.u), double(w.v)));
+        }
+    }
+    return o;
+}
+
+// Test 7: the two flat bodies of test 1 through the MOVING path (bodiesAt),
+// the lower one sliding at (U, 0). Errors on T and on u over the full cells.
+struct Slide {
+    double eT = 0, eU = 0, vmax = 0;
+};
+Slide slide(const std::string& walls, int ny, double tEnd, double U,
+            const std::function<double(double)>& exactT, int levels = 1) {
+    const int nx = 8;
+    const CaseDef cd = parse(
+        "mu = " + std::to_string(MU) + "\n[domain]\nx0 = 0\nx1 = " +
+        std::to_string(double(nx) / ny) + "\ny0 = 0\ny1 = 1\n[grid]\nnx = " +
+        std::to_string(nx) + "\nny = " + std::to_string(ny) +
+        "\n[state.amb]\nrho = 1\nu = 0\nv = 0\np = 1\n[ic]\ndefault = amb\n"
+        "[bc]\nx = periodic\ntop = reflective\nbottom = reflective\n"
+        "[solid]\nregion.1 = rect -50 50 -1 " + std::to_string(YA) +
+        "\nvelocity.1 = " + std::to_string(U) + " 0\nregion.2 = rect -50 50 " +
+        std::to_string(YB) + " 2\n" + walls);
+    AmrConfig a;
+    a.blockC = 8;
+    a.maxLevels = levels;
+    a.tagThreshold = Real(1e30); // the band of the walls only
+    a.regridEvery = 2;
+    a.subcycle = levels > 1;
+    a.periodicX = true;
+    a.mu = Real(MU);
+    a.cutCell = a.cutCellO2 = true;
+    AmrML amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, a);
+    amr.fillPhysicalGhosts = [&cd](Grid& g, double t) { cd.fillGhosts(g, t); };
+    amr.fillPatchPhysical = [&cd](Grid& g, double t, unsigned s) {
+        cd.fillGhostSides(g, t, s);
+    };
+    amr.bodiesAt = [&cd](double t) { return cd.bodiesAt(t); };
+    amr.bodyWalls = cd.wallOfBodies();
+    amr.init([](Real, Real) { return toCons(Prim{1, 0, 0, 1}); });
+    double t = 0;
+    while (t < tEnd * (1 - 1e-9)) {
+        const Real dt =
+            std::min(amr.maxStableDtAll(Real(0.4)), Real(tEnd - t));
+        amr.step(dt, t);
+        t += double(dt);
+    }
+    Slide o;
+    const Grid& b = amr.base;
+    const double dy = 1.0 / ny;
+    for (int j = NG; j < NG + ny; ++j) {
+        const double y = double(b.yc(j));
+        if (y - dy / 2 < YA || y + dy / 2 > YB) continue; // full cells only
+        for (int i = NG; i < NG + nx; ++i) {
+            const Prim w = toPrim(b.at(i, j));
+            o.eT = std::max(o.eT,
+                            std::fabs(double(w.p) / double(w.rho) - exactT(y)));
+            o.eU = std::max(o.eU, std::fabs(double(w.u) - U * (YB - y) /
+                                                              (YB - YA)));
+            o.vmax = std::max(o.vmax, std::fabs(double(w.v)));
         }
     }
     return o;
@@ -308,11 +373,40 @@ int main() {
     ok = ok && std::fabs(d6.q / d4.q - 1) < 0.05 &&
          std::fabs(d6.gain / d6.q) < 1e-6;
 
+    // ---- 7. moving bodies ---------------------------------------------------
+    const double U = 0.8, L = YB - YA;
+    const auto eta = [&](double y) { return (y - YA) / L; };
+    const auto T7 = [&](double y) {
+        return 1.5 - 0.5 * eta(y) + MU * U * U * eta(y) * (1 - eta(y)) / (2 * KT);
+    };
+    const auto T7q = [&](double y) {
+        return 1 + (Q * L * (1 - eta(y)) +
+                    MU * U * U * (1 - eta(y) * eta(y)) / 2) / KT;
+    };
+    const Slide m1 = slide(w1, 16, 10, U, T7);
+    const Slide m2 = slide(w1, 32, 10, U, T7);
+    const Slide mq = slide("wall.1 = flux 0.05\nwall.2 = T 1\n", 32, 25, U, T7q);
+    const Slide m0 = slide("", 32, 10, U, T7);
+    const Slide ml = slide(w1, 16, 10, U, T7, 2);
+    const double ord7 = std::log2(m1.eT / m2.eT);
+    std::printf("7. moving bodies: the lower body slides at U = %.1f (viscous "
+                "heating up to %.4f), t = 10\n   T 1.5 / T 1: error on T "
+                "%.2e (ny = 16), %.2e (ny = 32), order %.2f; on u %.2e; "
+                "largest |v| %.1e\n   flux %.2f on the sliding body / T 1, "
+                "ny = 32, t = 25: error on T %.2e, on u %.2e\n   2 "
+                "subcycled levels, ny = 16, T 1.5 / T 1: error on T %.2e "
+                "(one level: %.2e)\n   the same bodies left adiabatic: "
+                "error on T %.2e\n", U, MU * U * U / (8 * KT), m1.eT, m2.eT,
+                ord7, m2.eU, m2.vmax, Q, mq.eT, mq.eU, ml.eT, m1.eT, m0.eT);
+    ok = ok && m2.eT < 5e-4 && mq.eT < 5e-4 && m2.eU < 5e-4 && ord7 > 1.5 &&
+         m0.eT > 20 * m2.eT && ml.eT < m1.eT;
+
     std::printf("gates: error on T 3e-4 at ny = 32 (tests 1 and 2), order > "
                 "1.5, gas at rest to 1e-3, the option matters (20 times), "
                 "better on 2 levels than on one, shape factor to 2%%, steady "
                 "to 1e-6; staircase: error on T 1e-4 on one level, 4e-4 on "
-                "two with order > 1.5, disk within 5%% of the cut cells\n"
-                "%s\n", ok ? "PASS" : "FAIL");
+                "two with order > 1.5, disk within 5%% of the cut cells; "
+                "moving: error on T and u 5e-4 at ny = 32, order > 1.5, "
+                "better on 2 levels\n%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

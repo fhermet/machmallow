@@ -661,6 +661,14 @@ public:
                                       : std::uint8_t(MaskBodyWall + r.wallSlot);
         return 0;
     }
+    // The thermal option of the wall of each body, in the order of bodiesAt
+    // (empty when no body has one).
+    std::vector<WallHeat> wallOfBodies() const {
+        std::vector<WallHeat> out;
+        if (!hasBodyWalls()) return out;
+        for (const Region& r : solids_) out.push_back(r.wall);
+        return out;
+    }
     // The distinct thermal options of the walls of the bodies.
     const std::vector<WallHeat>& bodyWalls() const { return bodyWalls_; }
 

@@ -948,6 +948,8 @@ struct MovingGeometry {
     Geometry g0, g1;   // cut-cell moments at t^n and t^{n+1}
     Geometry avg;      // time-averaged apertures + closure EB (vol unused)
     std::vector<Real> wx, wy;   // wall velocity seen by each cell
+    // thermal option of the wall seen by each cell (empty: adiabatic walls)
+    std::vector<WallHeat> wall;
 };
 
 // Injecting cells over a step during which the pieces `edges` (at t^n)
@@ -1193,23 +1195,70 @@ inline Geometry buildRowsWindow(const Grid& g, F fn, const Lattice& base,
 
 // Static moments of a union of polygons (the same expression buildMoving uses
 // for g0 / g1, so both agree bit for bit for the same vertices).
+// Thermal option of the wall seen by each cell of `g`, from that of each
+// body (`walls`, in the order of the bodies): set(id, option) is called for
+// the cells a body with an option cuts or covers — cutsBody(k, x0, x1, y0,
+// y1), asked only inside reach[k]. Should two such bodies cut the same
+// cell, the last one gives its option. Returns false, and does nothing,
+// when no body has an option.
+template <class Cuts, class Set>
+inline bool wallsOfCells(const Grid& g, const Lattice& base,
+                         const std::vector<WallHeat>* walls,
+                         const std::vector<PolyBox>& reach, Cuts cutsBody,
+                         Set set) {
+    bool heated = false;
+    if (walls != nullptr)
+        for (const WallHeat& h : *walls) heated = heated || h.kind != 0;
+    if (!heated) return false;
+    buildRows(g, [&](std::size_t id, double x0, double x1, double y0,
+                     double y1) {
+        for (std::size_t k = 0; k < reach.size() && k < walls->size(); ++k)
+            if ((*walls)[k].kind != 0 && !reach[k].apart(x0, x1, y0, y1) &&
+                cutsBody(k, x0, x1, y0, y1))
+                set(id, (*walls)[k]);
+        return CellMoments{};
+    }, base);
+    return true;
+}
+inline bool cutsCell(const Polygon& poly, double x0, double x1, double y0,
+                     double y1) {
+    const CellMoments c = polygonMoments(poly, x0, x1, y0, y1);
+    return c.vol < Real(1) || c.apXlo < Real(1) || c.apXhi < Real(1) ||
+           c.apYlo < Real(1) || c.apYhi < Real(1);
+}
+
+// `walls` (optional): the thermal option of the wall of each polygon; the
+// cells it cuts carry it in their moments (eb.wall).
 inline Geometry buildPolygons(const Grid& g, const std::vector<Polygon>& polys,
-                              const Lattice& base) {
+                              const Lattice& base,
+                              const std::vector<WallHeat>* walls = nullptr) {
     std::vector<PolyBox> box(polys.size());
     for (std::size_t k = 0; k < polys.size(); ++k) box[k] = PolyBox::of(polys[k]);
     const auto at = [&](std::size_t k) -> const Polygon& { return polys[k]; };
-    return buildRows(g, [&](std::size_t, double x0, double x1, double y0,
-                            double y1) {
+    Geometry G = buildRows(g, [&](std::size_t, double x0, double x1, double y0,
+                                  double y1) {
         return polygonsMomentsBoxed(polys.size(), at, box, x0, x1, y0, y1);
     }, base);
+    wallsOfCells(g, base, walls, box,
+                 [&](std::size_t k, double x0, double x1, double y0,
+                     double y1) { return cutsCell(polys[k], x0, x1, y0, y1); },
+                 [&](std::size_t id, const WallHeat& h) {
+                     G.cell[id].eb.wall = h;
+                 });
+    return G;
 }
 
 // `g0known`: the moments of this grid at t^n when the caller already holds
 // them (the g1 of its previous step, or buildPolygons on the same vertices):
 // they are copied instead of being rebuilt.
+// `walls` (optional): the thermal option of the wall of each body, in the
+// order of `bodies`. A cell takes that of the body that cuts it at the
+// start, the middle or the end of the step (the last one with an option,
+// should two bodies cut the same cell).
 inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies,
                                   double dt, const Lattice& base,
-                                  const Geometry* g0known = nullptr) {
+                                  const Geometry* g0known = nullptr,
+                                  const std::vector<WallHeat>* walls = nullptr) {
     MovingGeometry M;
     const std::size_t nb = bodies.size();
     std::vector<Polygon> half(nb), end(nb);
@@ -1401,6 +1450,28 @@ inline MovingGeometry buildMoving(const Grid& g, const std::vector<Body>& bodies
         }
         return m;
     });
+    // thermal options: per cell for the moving scheme (M.wall), and in the
+    // moments of g0 / g1 for the grids that go through the scheme at rest
+    std::vector<PolyBox> reach(nb, PolyBox::empty());
+    for (std::size_t k = 0; k < nb; ++k) {
+        reach[k].add(bodies[k].poly);
+        reach[k].add(half[k]);
+        reach[k].add(end[k]);
+    }
+    M.wall.assign(g.q.size(), WallHeat{});
+    const bool heated = wallsOfCells(
+        g, base, walls, reach,
+        [&](std::size_t k, double x0, double x1, double y0, double y1) {
+            return cutsCell(bodies[k].poly, x0, x1, y0, y1) ||
+                   cutsCell(half[k], x0, x1, y0, y1) ||
+                   cutsCell(end[k], x0, x1, y0, y1);
+        },
+        [&](std::size_t id, const WallHeat& h) {
+            M.wall[id] = h;
+            M.g0.cell[id].eb.wall = h;
+            M.g1.cell[id].eb.wall = h;
+        });
+    if (!heated) M.wall.clear();
     return M;
 }
 

@@ -130,6 +130,10 @@ public:
     // solver/CutCellSpecies.hpp) Euler only. A body must not cross a periodic
     // seam.
     std::function<std::vector<cutcell::Polygon>(double)> bodiesAt;
+    // Thermal option of the wall of each of these bodies, in the same order
+    // ([solid] wall.N; empty: adiabatic walls). Moving path only: at rest
+    // the option rides the moments (momentFn).
+    std::vector<WallHeat> bodyWalls;
 
     AmrML(int nx, int ny, Real x0, Real y0, Real lx, Real ly,
           AmrConfig cfg)
@@ -543,7 +547,7 @@ private:
                                 double(base.dx), double(base.dy)};
     }
     cutcell::Geometry geoAt_(const Grid& g, double t) const {
-        return cutcell::buildPolygons(g, bodiesAt(t), lattice_());
+        return cutcell::buildPolygons(g, bodiesAt(t), lattice_(), &bodyWalls);
     }
 
     // (phi, Gamma) of every cell, interleaved (TreeState)
@@ -846,7 +850,7 @@ private:
         cutcell::movingInjEdges(injectEdges, bodies, injE, injD);
         for (Unit& u : us) {
             u.s->M = cutcell::buildMoving(*u.g, bodies, double(dt), lattice_(),
-                                          u.geo);
+                                          u.geo, &bodyWalls);
             u.s->inj = cutcell::buildInjectionMoving(*u.g, injE, injD, u.s->M,
                                                      lattice_());
             u.s->own.assign(u.g->q.size(), 0);
