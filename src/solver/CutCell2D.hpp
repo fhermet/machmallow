@@ -387,10 +387,11 @@ inline std::vector<Cons> cutCellDc(const Grid& g, const cutcell::Geometry& geo,
 // (with gradient ghosts filled from siblings). Its bits shifted by
 // SideTightShift mark the sides that are tight walls (wall flux: no mass, no
 // energy through the face; the viscous flux still reads the ghost cells).
-// `bodyWall` (optional, mu > 0): thermal option of the embedded wall of each
-// cut cell. Isothermal: the wall takes the heat k (T_probe - T_wall) / d_n
-// from the gas, T_probe being the temperature at the probe point of the
-// traction; imposed flux: it gives Q. Without it the wall is adiabatic.
+// Thermal option of the embedded wall of a cut cell (mu > 0), carried by its
+// moments (`eb.wall`). Isothermal: the wall takes the heat
+// k (T_probe - T_wall) / d_n from the gas, T_probe being the temperature at
+// the probe point of the traction; imposed flux: it gives Q. Default:
+// adiabatic.
 inline std::vector<Cons> cutCellDcO2(const Grid& g,
                                      const cutcell::Geometry& geo,
                                      const std::vector<PrimGrad>& grad,
@@ -398,8 +399,7 @@ inline std::vector<Cons> cutCellDcO2(const Grid& g,
                                      std::vector<Cons>& Fy,
                                      unsigned physSides = SideLeft | SideRight |
                                                           SideBottom | SideTop,
-                                     Real mu = 0,
-                                     const BodyWallFn* bodyWall = nullptr) {
+                                     Real mu = 0) {
     const Real dx = g.dx, dy = g.dy, V = dx * dy, tiny = Real(1e-9);
     const Real hx = Real(0.5) * dx, hy = Real(0.5) * dy;
     const Real kT = mu > 0 ? heatConductivity(mu) : Real(0);
@@ -502,14 +502,11 @@ inline std::vector<Cons> cutCellDcO2(const Grid& g,
                 const Real un = wp.u * m.eb.nx + wp.v * m.eb.ny;
                 feb.mx += mu * (wp.u - un * m.eb.nx) / dn;
                 feb.my += mu * (wp.v - un * m.eb.ny) / dn;
-                if (bodyWall != nullptr && *bodyWall) {
-                    const WallHeat h =
-                        (*bodyWall)(m.eb.cx, m.eb.cy, m.eb.nx, m.eb.ny);
-                    if (h.kind == 1) // heat leaving the gas for the wall
-                        feb.E += kT * (wp.p / wp.rho - h.value) / dn;
-                    else if (h.kind == 2)
-                        feb.E -= h.value;
-                }
+                const WallHeat& h = m.eb.wall;
+                if (h.kind == 1) // heat leaving the gas for the wall
+                    feb.E += kT * (wp.p / wp.rho - h.value) / dn;
+                else if (h.kind == 2)
+                    feb.E -= h.value;
             }
             dU[g.idx(i, j)] = dU[g.idx(i, j)] - m.eb.area * feb;
         }

@@ -507,8 +507,8 @@ int list() {
         "             moves at (u, v), from rest over [0, T] if ramp is set\n"
         "             wall.N = T TW | flux Q (mu > 0): the wall of region N\n"
         "             is held at the temperature TW, or lets the heat flux Q\n"
-        "             in (default: adiabatic). Staircase bodies: cpu and\n"
-        "             hybrid, scheme muscl; cut cells: cpu, bodies at rest\n"
+        "             in (default: adiabatic). Staircase bodies: scheme\n"
+        "             muscl; cut cells: bodies at rest\n"
         "             inject.N = EDGE [EDGE ...] STATE -> STATE is blown\n"
         "             through those edges of region N (edge k joins vertex k\n"
         "             to k+1; rect: 1 bottom 2 right 3 top 4 left); single\n"
@@ -688,10 +688,10 @@ int main(int argc, char** argv) {
         if (cd.hasBodyWalls()) {
             if (acfg.species)
                 throw std::runtime_error("solid wall.N: single gas only");
-            if (cutCell && (backend != "cpu" || moving))
+            if (cutCell && moving)
                 throw std::runtime_error(
                     "solid wall.N with solid_method = cutcell: for now with "
-                    "backend = cpu and bodies at rest");
+                    "bodies at rest");
             if (!cutCell) { // staircase: the option rides the solid mask
                 if (scheme != "muscl")
                     throw std::runtime_error(
@@ -829,19 +829,6 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(
                     "solid inject.N: scheme = muscl only");
         }
-        // Thermal option of the walls of the bodies ([solid] wall.N): cut
-        // cells at rest on the CPU classes, for now.
-        const bool bodyWalls = cd.hasBodyWalls();
-        const Real hFine = std::min(cd.lx / cd.nx, cd.ly / cd.ny) /
-                           Real(1 << (acfg.maxLevels - 1));
-        const auto wireBodyWalls = [&cd, bodyWalls, hFine](auto& amr) {
-            if constexpr (requires { amr.bodyWallAt; })
-                if (bodyWalls)
-                    amr.bodyWallAt = [&cd, hFine](Real x, Real y, Real nx,
-                                                  Real ny) {
-                        return cd.bodyWallAt(x, y, nx, ny, hFine);
-                    };
-        };
         const auto wireInject = [&cd, inject](auto& amr) {
             if (!inject) return;
             amr.injectEdges = cd.injectEdges();
@@ -857,7 +844,6 @@ int main(int argc, char** argv) {
             if (twoLevel) {
                 Amr2 amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, acfg);
                 wireCpu(amr);
-                wireBodyWalls(amr);
                 if (cutCell) amr.momentFn = momentFn;
                 else if (cd.hasSolids())
                     amr.solidAt = [&cd](Real x, Real y) { return cd.solidAt(x, y); };
@@ -867,7 +853,6 @@ int main(int argc, char** argv) {
                 wireCpu(amr);
                 wireSpecies(amr);
                 wireInject(amr);
-                wireBodyWalls(amr);
                 if (moving || cutSpecies) amr.bodiesAt = bodiesAt;
                 else if (cutCell) amr.momentFn = momentFn;
                 else if (cd.hasSolids())

@@ -1891,6 +1891,31 @@ normal velocity, slip). First brick laid:
     per case; a staircase wall is where the faces are, so an oblique or
     curved wall keeps the error of the staircase (1.8 % on the disk).
     Left: cut cells on the GPU (lot 3), moving bodies (lot 4).
+- **Heated bodies, lot 3: cut cells at rest on the GPU** ✅
+  (`feature/body-walls-cutcell-gpu`; gate `body_wall_gpu`, cut-cell pairs).
+  - How. The option of a wall now rides the moments of its cut cell
+    (`EBFace::wall`), filled by `CaseDef::cutCellMoments` from the region
+    that cuts the cell: the CPU scheme and the upload of the GPU geometry
+    read the same field. The hook `bodyWallAt` of lot 1 (a point probed
+    behind the wall) is gone. On the GPU the per-cell geometry record
+    `CCMom` grows from 8 to 10 floats (`wkind`, `wval`) and `ccDcO2Body`
+    adds the heat term, as `cutCellDcO2`.
+  - A trap found on the way: the gradient kernels read the fluid fraction
+    through a float view of the geometry buffer with a hard-coded stride
+    of 8 (`ccGradBody(q, geo, 8, 0, ...)`). With 10 floats per cell every
+    cut-cell GPU run went wrong, without any option (`bc_wall_gpu`: 1.2e-1
+    for 1.7e-5). Stride fixed, and a `static_assert` on `sizeof(CCMom)`
+    now points at it.
+  - Measured (`body_wall_gpu`). The disk at T = 1.5, the rectangle with a
+    flux and the adiabatic one as cut cells, 2 subcycled levels, 1152
+    steps: AmrGpuMLCut against AmrML 9.9e-6, AmrGpuCut against Amr2 1.0e-5,
+    same hierarchy; T next to the disk 1.429 (staircase: 1.425).
+    `bc_wall_gpu` back to 1.7e-5. `body_wall` (CPU) unchanged after the
+    move of the option to the moments. `cases/hot_disk.ini` through the
+    runner to t = 8: 35.8 s cpu, 54.7 s hybrid (64 x 64 on one level: too
+    small for the GPU to pay), same density range.
+  - Limits: bodies at rest (lot 4: moving bodies); should two bodies with
+    different options cut the same cell, the last one gives its option.
 
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 

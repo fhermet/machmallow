@@ -297,11 +297,12 @@ level (the linear field is exact for the scheme), 2.4e-4 with 16 cells on
 two levels, where the error left is that of the interpolation between
 levels (order 1.9); the staircase disk gives the heat rate of the cut cells
 to 1.8 %. On the GPU (gate `body_wall_gpu`) the state follows the CPU
-classes to 2e-6. Case `cases/hot_bodies.ini`.
+classes to 2e-6 with staircase bodies and to 1e-5 with cut cells. Case
+`cases/hot_bodies.ini`.
 
-**For now**: a single gas. Staircase bodies: `scheme = muscl`, `backend =
-cpu` or `hybrid`. Cut cells: `backend = cpu` and bodies at rest. The runner
-refuses the other cases with this key rather than running them adiabatic.
+**For now**: a single gas, on `backend = cpu` and `hybrid`. Staircase
+bodies: `scheme = muscl`. Cut cells: bodies at rest. The runner refuses the
+other cases with this key rather than running them adiabatic.
 
 ### Moving bodies: `velocity.N`
 

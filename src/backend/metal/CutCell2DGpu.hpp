@@ -31,6 +31,7 @@ public:
         float apXhi = 1, apYhi = 1;
         float ebArea = 0, ebnx = 0, ebny = 0;
         float pad0 = 0, pad1 = 0;
+        float wkind = 0, wval = 0; // thermal option of the wall (1: T, 2: flux)
     };
     struct Params {
         std::int32_t tx, ty, nx, ny;
@@ -135,6 +136,8 @@ public:
                 const Real yc = y0 + (Real(j - NG) + Real(0.5)) * dy_;
                 c.pad0 = float(m.eb.cx - xc);
                 c.pad1 = float(m.eb.cy - yc);
+                c.wkind = float(m.eb.wall.kind);
+                c.wval = float(m.eb.wall.value);
                 g[std::size_t(j) * tx_ + i] = c;
             }
     }
@@ -307,7 +310,8 @@ public:
                 g[std::size_t(j) * tx_ + i] =
                     CCMom{float(m.vol), float(m.apXhi), float(m.apYhi),
                           float(m.eb.area), float(m.eb.nx), float(m.eb.ny),
-                          float(m.eb.cx - xc), float(m.eb.cy - yc)};
+                          float(m.eb.cx - xc), float(m.eb.cy - yc),
+                          float(m.eb.wall.kind), float(m.eb.wall.value)};
             }
     }
     // Advance the given slots in one pooled dispatch.
@@ -1067,5 +1071,10 @@ private:
 };
 
 static_assert(sizeof(Cons) == 4 * sizeof(float), "Cons must be float4");
+// The gradient kernels read the fluid fraction through a float view of the
+// geometry buffer, with this stride (ccGradBody(q, geo, 10, 0, ...) in
+// cutcell.metal): a change of CCMom must change it there too.
+static_assert(sizeof(CutCell2DGpu::CCMom) == 10 * sizeof(float),
+              "CCMom: 10 floats, as the stride given to ccGradBody");
 
 } // namespace mm

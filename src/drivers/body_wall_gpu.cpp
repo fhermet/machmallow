@@ -1,5 +1,5 @@
-// Lock-step gate of the thermal options of the walls of the staircase
-// bodies on the GPU: `[solid] wall.N = T TW | flux Q` (cf. body_wall.cpp for
+// Lock-step gate of the thermal options of the walls of the bodies on the
+// GPU, staircase bodies then cut cells at rest: `[solid] wall.N = T TW | flux Q` (cf. body_wall.cpp for
 // the exact solutions). AmrGpuML against AmrML, and AmrGpu against Amr2 (the
 // 2-level classes the runner picks for such a case), on a start from rest in
 // a square whose sides are tight walls at T = 1: a disk held at T = 1.5, a
@@ -7,12 +7,16 @@
 // subcycled levels with fine patches against the bodies. The gas, heated,
 // expands and moves. The option of each body rides the solid mask (values
 // 3 + k) down to the Metal kernels.
+// The same bodies as cut cells (AmrGpuMLCut against AmrML, AmrGpuCut against
+// Amr2), where the option rides the per-cell geometry of the kernels.
 // Witness: the same GPU run with the table of options emptied (adiabatic
 // walls), where the gas must stay at T = 1.
 
 #include "amr/Amr2.hpp"
 #include "amr/AmrGpu.hpp"
+#include "amr/AmrGpuCut.hpp"
 #include "amr/AmrGpuML.hpp"
+#include "amr/AmrGpuMLCut.hpp"
 #include "amr/AmrML.hpp"
 #include "backend/metal/MetalContext.hpp"
 #include "cases/CaseDef.hpp"
@@ -34,7 +38,7 @@ constexpr int N = 32;
 
 template <class Cpu, class Gpu>
 bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
-             const AmrConfig& cfg) {
+             const AmrConfig& cfg, bool cut = false) {
     Cpu cpu(N, N, 0, 0, 1, 1, cfg);
     Gpu gpu(ctx, N, N, 0, 0, 1, 1, cfg);
     const auto wire = [&](auto& amr) {
@@ -44,8 +48,20 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
         amr.fillPatchPhysical = [&cd](auto& g, double t, unsigned s) {
             cd.fillGhostSides(g, t, s);
         };
-        amr.wallAt = [&cd](Real x, Real y) { return cd.wallAt(x, y); };
-        amr.solidAt = [&cd](Real x, Real y) { return cd.solidAt(x, y); };
+        if (cut) {
+            if constexpr (requires { amr.momentFn; })
+                amr.momentFn = [&cd](double xa, double xb, double ya,
+                                     double yb) {
+                    return cd.cutCellMoments(xa, xb, ya, yb);
+                };
+        } else {
+            if constexpr (requires { amr.solidAt; }) {
+                amr.wallAt = [&cd](Real x, Real y) { return cd.wallAt(x, y); };
+                amr.solidAt = [&cd](Real x, Real y) {
+                    return cd.solidAt(x, y);
+                };
+            }
+        }
         amr.init([](Real, Real) { return toCons(Prim{1, 0, 0, 1}); });
     };
     wire(cpu);
@@ -171,6 +187,14 @@ int main() {
                 "square, 2 subcycled levels\n");
     bool ok = compare<AmrML, AmrGpuML>(ctx, "AmrGpuML against AmrML", cd, cfg);
     ok = compare<Amr2, AmrGpu>(ctx, "AmrGpu against Amr2", cd, cfg) && ok;
+    AmrConfig c = cfg;
+    c.cutCell = c.cutCellO2 = true;
+    c.tightSides = cd.tightSides();
+    std::printf("the same bodies as cut cells\n");
+    ok = compare<AmrML, AmrGpuMLCut>(ctx, "AmrGpuMLCut against AmrML", cd, c,
+                                     true) && ok;
+    ok = compare<Amr2, AmrGpuCut>(ctx, "AmrGpuCut against Amr2", cd, c, true)
+         && ok;
     AmrConfig off = cfg; // the same masks, the table emptied
     for (WallHeat& w : off.bodyWalls) w = WallHeat{};
     const double hOn = heating<AmrGpuML>(ctx, cd, cfg);

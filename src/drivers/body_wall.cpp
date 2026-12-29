@@ -57,7 +57,7 @@ CaseDef parse(const std::string& text) {
 }
 
 template <class Amr>
-void wire(Amr& amr, const CaseDef& cd, Real h, bool stair = false) {
+void wire(Amr& amr, const CaseDef& cd, bool stair = false) {
     amr.fillPhysicalGhosts = [&cd](Grid& g, double t) { cd.fillGhosts(g, t); };
     amr.fillPatchPhysical = [&cd](Grid& g, double t, unsigned s) {
         cd.fillGhostSides(g, t, s);
@@ -70,10 +70,6 @@ void wire(Amr& amr, const CaseDef& cd, Real h, bool stair = false) {
             return cd.cutCellMoments(xa, xb, ya, yb);
         };
     }
-    if (!stair && cd.hasBodyWalls())
-        amr.bodyWallAt = [&cd, h](Real x, Real y, Real nx, Real ny) {
-            return cd.bodyWallAt(x, y, nx, ny, h);
-        };
     amr.init([](Real, Real) { return toCons(Prim{1, 0, 0, 1}); });
 }
 
@@ -124,7 +120,7 @@ Flat flat(const std::string& walls, int ny, double tEnd, int levels,
     a.mu = Real(MU);
     method(a, cd, stair);
     Amr amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, a);
-    wire(amr, cd, Real(1.0 / ny) / Real(1 << (levels - 1)), stair);
+    wire(amr, cd, stair);
     Flat o;
     double t = 0;
     while (t < tEnd * (1 - 1e-9)) {
@@ -177,7 +173,7 @@ Disk disk(bool stair, double tEnd) {
     method(a, cd, stair);
     if (!stair) a.tightSides = cd.tightSides();
     AmrML amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, a);
-    wire(amr, cd, Real(1.0 / n), stair);
+    wire(amr, cd, stair);
     // heat taken by the four sides, one-sided as the scheme sees it
     const auto sides = [&] {
         const Grid& b = amr.base;

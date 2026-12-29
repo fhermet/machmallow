@@ -497,15 +497,6 @@ public:
             if (r.wall.kind != 0) return true;
         return false;
     }
-    // Wall option of the body whose boundary passes at (x, y), of normal
-    // (nx, ny) from the solid to the fluid: that of the region holding a
-    // point just behind the wall. `h`: cell size of the caller.
-    WallHeat bodyWallAt(Real x, Real y, Real nx, Real ny, Real h) const {
-        for (const Real f : {Real(1e-3), Real(1e-2), Real(1e-1)})
-            for (const Region& r : solids_)
-                if (r.inside(x - f * h * nx, y - f * h * ny, 0)) return r.wall;
-        return WallHeat{};
-    }
     bool hasMovingSolids() const {
         for (const Region& r : solids_)
             if (r.vel[0] != 0 || r.vel[1] != 0 || r.mass > 0 || r.spin != 0 ||
@@ -626,10 +617,13 @@ public:
     }
 
     // Exact cut-cell moments of the cell [x0,x1]x[y0,y1] against the UNION of
-    // the [solid] regions (which may touch but must not overlap).
+    // the [solid] regions (which may touch but must not overlap). The wall of
+    // a cut cell takes the thermal option of the region that cuts it (of the
+    // last one with an option, should two bodies cut the same cell).
     CellMoments cutCellMoments(double x0, double x1, double y0,
                                double y1) const {
         CellMoments m;
+        WallHeat wall;
         for (const Region& r : solids_) {
             CellMoments b;
             switch (r.shape) {
@@ -648,8 +642,13 @@ public:
                 break;
             default: break;
             }
+            if (r.wall.kind != 0 &&
+                (b.vol < Real(1) || b.apXlo < Real(1) || b.apXhi < Real(1) ||
+                 b.apYlo < Real(1) || b.apYhi < Real(1)))
+                wall = r.wall;
             m = cutcell::unionMoments(m, b, x1 - x0, y1 - y0);
         }
+        m.eb.wall = wall;
         return m;
     }
     // Solid mask value at (x, y) (static: no t): 0 outside the bodies, 1 in
