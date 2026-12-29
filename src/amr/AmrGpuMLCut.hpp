@@ -244,9 +244,18 @@ public:
     Real maxStableDtAll(Real cfl) const {
         // convective limit + explicit diffusion limit (as maxStableDt)
         const Real mu = cfg_.mu;
+        // (maxima over the cells: exact whatever the order, so the rows of
+        // a large grid and the patches of a level go in parallel)
         const auto waveDt = [&](const GridRef& g, const Cons* S) {
-            Real sx = 0, sy = 0, nuMax = 0, nuTr = 0;
-            for (int j = NG; j < NG + g.ny; ++j)
+            struct Mx { Real sx = 0, sy = 0, nuMax = 0, nuTr = 0; };
+            const bool par = std::size_t(g.nx) * g.ny >= 4096;
+            std::vector<Mx> rows(par ? std::size_t(g.ny) : 1);
+            const auto row = [&](std::size_t r) {
+                const int j = NG + int(r);
+                Real& sx = rows[par ? r : 0].sx;
+                Real& sy = rows[par ? r : 0].sy;
+                Real& nuMax = rows[par ? r : 0].nuMax;
+                Real& nuTr = rows[par ? r : 0].nuTr;
                 for (int i = NG; i < NG + g.nx; ++i) {
                     // (two gases: the Gamma of the cell, as maxStableDtY)
                     const Real G = S ? S[g.idx(i, j)].mx : Real(0);
@@ -263,6 +272,18 @@ public:
                                       GasTransport::Yof(S[g.idx(i, j)].rho,
                                                         w.rho), G) / w.rho);
                 }
+            };
+            if (par)
+                parallelFor(std::size_t(g.ny), [&](std::size_t r) { row(r); });
+            else
+                for (std::size_t r = 0; r < std::size_t(g.ny); ++r) row(r);
+            Real sx = 0, sy = 0, nuMax = 0, nuTr = 0;
+            for (const Mx& m : rows) {
+                sx = std::max(sx, m.sx);
+                sy = std::max(sy, m.sy);
+                nuMax = std::max(nuMax, m.nuMax);
+                nuTr = std::max(nuTr, m.nuTr);
+            }
             Real dt = cfl * std::min(g.dx / sx, g.dy / sy);
             if (mu > 0) {
                 // (gases with their own properties: the diffusivity of
@@ -282,13 +303,19 @@ public:
         };
         const bool sp = cfg_.species;
         Real dt = waveDt(coarseRef(), sp ? baseScalars() : nullptr);
-        for (std::size_t k = 0; k < lvls_.size(); ++k)
-            for (const Patch& p : lvls_[k].patches) {
-                Real dtl = waveDt(patchRef(int(k) + 1, p),
-                                  sp ? patchScalars(int(k) + 1, p) : nullptr);
+        for (std::size_t k = 0; k < lvls_.size(); ++k) {
+            const auto& ps = lvls_[k].patches;
+            std::vector<Real> dts(ps.size());
+            parallelFor(ps.size(), [&](std::size_t n) {
+                dts[n] = waveDt(patchRef(int(k) + 1, ps[n]),
+                                sp ? patchScalars(int(k) + 1, ps[n])
+                                   : nullptr);
+            });
+            for (Real dtl : dts) {
                 if (cfg_.subcycle) dtl *= Real(1 << (k + 1));
                 dt = std::min(dt, dtl);
             }
+        }
         return dt;
     }
 
@@ -795,14 +822,17 @@ private:
             }
             return false;
         };
-        bool anyInj = false;
-        for (Unit& u : us) {
+        // The units are independent (each builds and packs its own
+        // geometry): in parallel over the patches of a level. The base grid
+        // is one unit, whose rows buildMoving spreads itself.
+        parallelFor(us.size(), [&](std::size_t ku) {
+            Unit& u = us[ku];
             const GridRef& g = u.g;
             MvWin& prev = u.p ? u.p->mvWin : baseMvWin_;
             const MvWin cur = window(g);
             if (prev.valid && prev.empty() && cur.empty() && !blows(g)) {
                 u.skip = true; // at rest, and packed as such
-                continue;
+                return;
             }
             // repack where a body is or just was; everything the first time
             MvWin pk = cur;
@@ -826,7 +856,6 @@ private:
                                        u.geo, &bodyWalls);
             u.inj = cutcell::buildInjectionMoving(tmp, injE, injD, u.M,
                                                   lattice_());
-            anyInj = anyInj || !u.inj.empty();
             u.own.assign(std::size_t(g.totx()) * g.toty(), 0);
             for (int j = 0; j < g.toty(); ++j)
                 for (int i = 0; i < g.totx(); ++i) {
@@ -845,7 +874,9 @@ private:
             // that stop blowing are in the window just packed, mark cleared)
             for (const cutcell::InjCell& c : u.inj)
                 dev->mvMom(u.slot)[g.idx(c.i, c.j)].pad0 = 1.0f;
-        }
+        });
+        bool anyInj = false;
+        for (const Unit& u : us) anyInj = anyInj || !u.inj.empty();
 
         const auto refill = [&](double tt, Real th) {
             if (l == 0) {
@@ -1015,11 +1046,12 @@ private:
         };
         if (!needHand) { // `extra` stays zero for the whole step
             const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
-            for (Unit& u : us) {
+            parallelFor(us.size(), [&](std::size_t ku) {
+                const Unit& u = us[ku];
                 std::memset(dev->mvExtra(u.slot), 0, n * sizeof(Cons));
                 if (sp)
                     std::memset(dev->mvExtraS(u.slot), 0, n * sizeof(Cons));
-            }
+            });
         }
 
         // Injection: the rate of the few injecting cells is corrected by the
@@ -1093,14 +1125,15 @@ private:
             injectStage(1, true);
             composite(true); // U^n + dt D(average rate)
             dev->mvFlush();
-            for (const Unit& u : us) {
+            parallelFor(us.size(), [&](std::size_t ku) {
+                const Unit& u = us[ku];
                 avgInPlace_(dev->mvFx(u.slot), dev->mvF1x(u.slot), n);
                 avgInPlace_(dev->mvFy(u.slot), dev->mvF1y(u.slot), n);
                 if (sp) { // species fluxes of the registers
                     avgInPlace_(dev->mvFSx(u.slot), dev->mvF1Sx(u.slot), n);
                     avgInPlace_(dev->mvFSy(u.slot), dev->mvF1Sy(u.slot), n);
                 }
-            }
+            });
         } else {
             dev->mvRatePhase(0, false, act);
             injectStage(0, false);
@@ -1373,6 +1406,7 @@ private:
             return;
         }
         Level& L = lvls_[l - 1];
+        refreshBases_();
         Cons* out = L.pool->mvStage();
         int scratchOf = -1;
         for (std::size_t k = 0; k < L.mvStageCells.size(); ++k) {
@@ -1665,11 +1699,14 @@ private:
         const auto ptr = [](const std::vector<Cons>& v) {
             return v.empty() ? nullptr : v.data();
         };
+        // (state and scalars read through `bases_`: asking Metal for the
+        // address of a shared buffer at every cell cost ~10 % of a moving
+        // run; cf. refreshBases_)
         if (l == 1) {
-            const GridRef b = coarseRef();
+            const GridRef& b = bases_[0].g;
             const std::size_t id = b.idx(NG + cg, NG + cgj);
             if (sc)
-                return blend_(baseScalars()[id], ptr(baseOldS_), ptr(baseNewS_), id,
+                return blend_(bases_[0].S[id], ptr(baseOldS_), ptr(baseNewS_), id,
                               theta);
             return blend_(b.at(NG + cg, NG + cgj),
                           baseOld_.empty() ? nullptr : baseOld_.data(),
@@ -1680,15 +1717,36 @@ private:
                              ? ownerAt_(l - 1, cg, cgj)
                              : nullptr;
         if (Q == nullptr) Q = home;
-        const GridRef g = patchRef(l - 1, *Q);
-        const std::size_t id = g.idx(NG + cg - 2 * Q->ci0,
+        const std::size_t id = pidx_(NG + cg - 2 * Q->ci0,
                                      NG + cgj - 2 * Q->cj0);
+        const std::size_t off = std::size_t(Q->slot) * poolN_();
         if (sc)
-            return blend_(patchScalars(l - 1, *Q)[id], ptr(Q->oldS), ptr(Q->nwS),
+            return blend_(bases_[l - 1].S[off + id], ptr(Q->oldS), ptr(Q->nwS),
                           id, theta);
-        return blend_(g.at(NG + cg - 2 * Q->ci0, NG + cgj - 2 * Q->cj0),
+        return blend_(bases_[l - 1].q[off + id],
                       Q->old.empty() ? nullptr : Q->old.data(),
                       Q->nw.empty() ? nullptr : Q->nw.data(), id, theta);
+    }
+
+    // Addresses of the shared buffers of every level (state, scalars), read
+    // once instead of at every cell. The buffers live as long as the
+    // object; refreshed on entry of each consumer anyway (a few calls).
+    struct Bases {
+        GridRef g{};               // base grid (level 0)
+        const Cons* q = nullptr;   // state: base grid, or slot 0 of the pool
+        const Cons* S = nullptr;   // scalars of the two gases, likewise
+    };
+    mutable std::vector<Bases> bases_;
+    void refreshBases_() const {
+        bases_.assign(lvls_.size() + 1, Bases{});
+        bases_[0].g = coarseRef();
+        bases_[0].q = bases_[0].g.q;
+        if (cfg_.species) bases_[0].S = baseScalars();
+        for (std::size_t k = 0; k < lvls_.size(); ++k) {
+            if (!lvls_[k].pool) continue;
+            bases_[k + 1].q = lvls_[k].pool->poolData(0);
+            if (cfg_.species) bases_[k + 1].S = lvls_[k].pool->mvS(0);
+        }
     }
 
     Cons prolong_(int l, const Patch* home, int cg, int cgj, int ox, int oy,
@@ -1708,11 +1766,19 @@ private:
     void fillLevelGhosts_(int l, double t, Real theta) {
         Level& lv = lvls_[l - 1];
         const int nxl = nxAt_(l), nyl = nyAt_(l);
-        for (Patch& p : lv.patches) {
+        refreshBases_();
+        Cons* const Q0 = const_cast<Cons*>(bases_[l].q);
+        Cons* const S0 = const_cast<Cons*>(bases_[l].S);
+        const std::size_t pn = poolN_();
+        // Sibling copies and prolongation: the ghosts of a patch are written
+        // from interior cells of its siblings and from the parent level,
+        // which this fill does not touch — the patches are independent.
+        parallelFor(lv.patches.size(), [&](std::size_t k) {
+            Patch& p = lv.patches[k];
             const Patch* home =
                 l >= 2 ? ownerAt_(l - 1, p.ci0, p.cj0) : nullptr;
-            GridRef g = patchRef(l, p);
-            Cons* S = cfg_.species ? lv.pool->mvS(p.slot) : nullptr;
+            Cons* const q = Q0 + std::size_t(p.slot) * pn;
+            Cons* const S = S0 ? S0 + std::size_t(p.slot) * pn : nullptr;
             const auto fillCell = [&](int i, int j) {
                 int gfi = 2 * p.ci0 + (i - NG);
                 int gfj = 2 * p.cj0 + (j - NG);
@@ -1720,40 +1786,43 @@ private:
                 if (cfg_.periodicY) gfj = (gfj % nyl + nyl) % nyl;
                 if (gfi >= 0 && gfi < nxl && gfj >= 0 && gfj < nyl)
                     if (const Patch* s = ownerAt_(l, gfi, gfj)) {
-                        const GridRef sg = patchRef(l, *s);
-                        g.at(i, j) = sg.at(NG + gfi - 2 * s->ci0,
-                                           NG + gfj - 2 * s->cj0);
-                        if (S)
-                            S[pidx_(i, j)] = lv.pool->mvS(s->slot)[pidx_(
-                                NG + gfi - 2 * s->ci0, NG + gfj - 2 * s->cj0)];
+                        const std::size_t src =
+                            std::size_t(s->slot) * pn +
+                            pidx_(NG + gfi - 2 * s->ci0, NG + gfj - 2 * s->cj0);
+                        q[pidx_(i, j)] = Q0[src];
+                        if (S) S[pidx_(i, j)] = S0[src];
                         return;
                     }
                 const int cg = (gfi >= 0) ? gfi / 2 : (gfi - 1) / 2;
                 const int cgj = (gfj >= 0) ? gfj / 2 : (gfj - 1) / 2;
-                g.at(i, j) = prolong_(l, home, cg, cgj, gfi - 2 * cg,
-                                      gfj - 2 * cgj, theta);
+                q[pidx_(i, j)] = prolong_(l, home, cg, cgj, gfi - 2 * cg,
+                                          gfj - 2 * cgj, theta);
                 if (S)
                     S[pidx_(i, j)] = prolong_(l, home, cg, cgj, gfi - 2 * cg,
                                               gfj - 2 * cgj, theta, true);
             };
             for (int j = 0; j < NG; ++j)
-                for (int i = 0; i < g.totx(); ++i) fillCell(i, j);
-            for (int j = NG + nf_; j < g.toty(); ++j)
-                for (int i = 0; i < g.totx(); ++i) fillCell(i, j);
+                for (int i = 0; i < ptx_; ++i) fillCell(i, j);
+            for (int j = NG + nf_; j < ptx_; ++j)
+                for (int i = 0; i < ptx_; ++i) fillCell(i, j);
             for (int j = NG; j < NG + nf_; ++j) {
                 for (int i = 0; i < NG; ++i) fillCell(i, j);
-                for (int i = NG + nf_; i < g.totx(); ++i) fillCell(i, j);
+                for (int i = NG + nf_; i < ptx_; ++i) fillCell(i, j);
             }
-            if (fillPatchPhysical)
-                if (const unsigned sides = domainSides_(l, p))
-                    fillPatchPhysical(g, t, sides);
-            if (S)
-                if (const unsigned sides = domainSides_(l, p)) {
-                    scalarSides_(S, nf_, nf_, sides);
-                    if (fillSpeciesPhysical)
-                        fillSpeciesPhysical(g, &S[0].rho, &S[0].mx, 4, t,
-                                            sides);
-                }
+        });
+        // Physical conditions of the edge patches (callbacks of the case:
+        // kept in sequence; they only read and write their own patch)
+        for (Patch& p : lv.patches) {
+            const unsigned sides = domainSides_(l, p);
+            if (!sides) continue;
+            GridRef g = patchRef(l, p);
+            if (fillPatchPhysical) fillPatchPhysical(g, t, sides);
+            if (S0) {
+                Cons* S = S0 + std::size_t(p.slot) * pn;
+                scalarSides_(S, nf_, nf_, sides);
+                if (fillSpeciesPhysical)
+                    fillSpeciesPhysical(g, &S[0].rho, &S[0].mx, 4, t, sides);
+            }
         }
     }
 
@@ -2259,6 +2328,7 @@ private:
         Patch p{bi, bj, ci0, cj0, slot, {}, {}};
         const Patch* home = l >= 2 ? ownerAt_(l - 1, ci0, cj0) : nullptr;
         const GridRef g = patchRef(l, p);
+        refreshBases_();
         // the slot holds what its last patch left: the ghosts start from
         // zero, as on the CPU, so the content of a new patch does not depend
         // on the history of the pool (checkpoint: bit-for-bit restart)

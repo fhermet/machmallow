@@ -994,6 +994,36 @@ normal velocity, slip). First brick laid:
   interior, where only the cells near the moving edges change. Throughput
   work stopped here.
 
+  **CPU side of a moving run on many patches** (`perf/cutcell-moving-cpu`;
+  no new gate: results bit for bit unchanged, covered by the lock-step gates
+  of the moving path). Profile of the two-gas viscous rocket
+  (`rocket_exhaust.ini`, 320×400, 2 levels, up to 736 patches, 7.2
+  Mcell-steps/s): 38 % waiting for the GPU, the rest on ONE core — geometry
+  of the step 14 %, coarse-fine ghosts 9.5 %, time step 4 %, loads on the
+  bodies 3.6 %, and ~12 % in Objective-C calls asking Metal for the address
+  of a shared buffer at every ghost cell. Three changes:
+  - **Buffer addresses read once per fill** (`refreshBases_`, used by
+    `parentVal_`), and the coarse-fine fill of the patches in parallel (the
+    ghosts of a patch read interior cells of its siblings and the parent
+    level only; the physical conditions stay in sequence).
+  - **Geometry of the patches in parallel**: build, injection cells,
+    ownership map and pack of each unit of a level are independent.
+  - **Time step and loads in parallel.** The time step is a maximum: exact
+    in any order. The loads are sums: the wall terms are collected grid by
+    grid in parallel, then added in the order of the sequential sweep
+    (`bodydetail::WallTerm`), so the trajectory of a free body keeps its
+    bits. Flux average and zeroing of `extra` per patch in parallel too.
+  Measured (output files and trajectory log compared byte for byte, 2 and 3
+  levels): `rocket_exhaust.ini` 418.6 s → **292.1 s** (7.2 → 10.4
+  Mcell-steps/s); the first 0.6 time units on 2 levels 39.2 → 29.0 s, the
+  first 0.3 on 3 levels 108.9 → 65.5 s. What is left on the main thread:
+  49 % waiting for the GPU (two thirds of it behind the mid-stage
+  synchronisations of the injection and of the covered and uncovered
+  cells), 18 % in the CPU part of the level step, 9 % geometry of the base
+  grid. Ceiling without rewriting the kernels: ~20 Mcell-steps/s. Tried and
+  dropped (no measurable gain): the per-patch copies of U^n and of the
+  time-interpolation states in parallel.
+
   **`polygon` solid regions** (`feature/polygon-region`; gates `casedef_test`
   CI CPU, `cutcell_moving_case` CI GPU; case `cases/ogive_cutcell.ini`). A
   body is given by its outline, `region.N = polygon x1 y1 ... xn yn` (≥ 3

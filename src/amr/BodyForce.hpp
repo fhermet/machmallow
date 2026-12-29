@@ -26,6 +26,7 @@
 //
 // Generic over AmrML / AmrGpuMLCut (the state is read through GridRef: on the
 // hybrid class, in the shared buffers, outside a GPU batch).
+#include "core/Parallel.hpp"
 #include "core/Grid.hpp"
 #include "geometry/CutCell.hpp"
 #include "solver/CutCellSpecies.hpp"
@@ -73,10 +74,30 @@ inline double dist2(const cutcell::Polygon& P, double x, double y) {
     return best;
 }
 
+// What one wall cell gives its body. Collected grid by grid (in parallel),
+// then summed in the order of the sequential sweep: the loads keep their
+// bits whatever the number of threads.
+struct WallTerm {
+    std::size_t k;      // the body
+    double fx, fy, md;  // force, injected mass rate
+    double rx, ry, om;  // arm of the wall, rotation rate of the body
+};
+inline void addTerm(std::vector<BodyLoad>& out, const WallTerm& w) {
+    out[w.k].fx += w.fx;
+    out[w.k].fy += w.fy;
+    out[w.k].mdot += w.md;
+    out[w.k].tz += w.rx * w.fy - w.ry * w.fx;
+    out[w.k].jx -= w.md * w.om * w.ry;
+    out[w.k].jy += w.md * w.om * w.rx;
+    out[w.k].jz += w.md * w.om * (w.rx * w.rx + w.ry * w.ry);
+    out[w.k].sx += w.md * w.rx;
+    out[w.k].sy += w.md * w.ry;
+}
+
 // One grid: `covered(i, j)` (interior indices) masks the cells a finer level
-// refines.
+// refines. Its wall terms, in the order of the sweep (rows, then columns).
 template <class Covered>
-inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
+inline void addGrid(std::vector<WallTerm>& out, const GridRef& g,
                     const cutcell::Geometry& geo, Covered&& covered,
                     const std::vector<cutcell::Polygon>& bodies,
                     const std::vector<BodyMotion>& vel,
@@ -112,7 +133,12 @@ inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
         for (const cutcell::InjCell& c : cells)
             a[std::size_t(c.j) * geo.totx + c.i] = {c.ax, c.ay, c.cr, c.sr};
     }
-    for (int j = NG; j < NG + g.ny; ++j)
+    // a large grid (the base): its rows in parallel, gathered in order
+    const bool par = std::size_t(g.nx) * g.ny >= 4096;
+    std::vector<std::vector<WallTerm>> rows(par ? std::size_t(g.ny) : 1);
+    const auto row = [&](std::size_t r) {
+        const int j = NG + int(r);
+        std::vector<WallTerm>& dst = rows[par ? r : 0];
         for (int i = NG; i < NG + g.nx; ++i) {
             const CellMoments& m = geo.at(i, j);
             if (m.vol <= tiny) continue;
@@ -179,16 +205,14 @@ inline void addGrid(std::vector<BodyLoad>& out, const GridRef& g,
                 fx += double(sl) * double(f.mx);
                 fy += double(sl) * double(f.my);
             }
-            out[k].fx += fx;
-            out[k].fy += fy;
-            out[k].mdot += md;
-            out[k].tz += rx * fy - ry * fx;
-            out[k].jx -= md * bm.omega * ry;
-            out[k].jy += md * bm.omega * rx;
-            out[k].jz += md * bm.omega * (rx * rx + ry * ry);
-            out[k].sx += md * rx;
-            out[k].sy += md * ry;
+            dst.push_back(WallTerm{k, fx, fy, md, rx, ry, bm.omega});
         }
+    };
+    if (par)
+        parallelFor(std::size_t(g.ny), [&](std::size_t r) { row(r); });
+    else
+        for (std::size_t r = 0; r < std::size_t(g.ny); ++r) row(r);
+    for (const auto& v : rows) out.insert(out.end(), v.begin(), v.end());
 }
 
 } // namespace bodydetail
@@ -212,25 +236,44 @@ std::vector<BodyLoad> bodyLoads(
     const bool sp = amr.species();
     const Real Ginj = sp ? amr.injectGm() : Real(0);
     const int gs = amr.gmStride();
-    bodydetail::addGrid(
-        out, b, amr.baseGeo(),
-        [&](int i, int j) {
-            return amr.numLevels() > 1 && amr.covered(1, i / bC, j / bC);
-        },
-        bodies, vel, edges, inj, lat, sp ? amr.gmBase() : nullptr, Ginj, gs);
+    // the grids in the order of the sequential sweep: base, then the patches
+    // level by level; their terms in parallel, summed in that order
+    struct Unit { int l; std::size_t k; };
+    std::vector<Unit> units{{0, 0}};
     for (int l = 1; l < amr.numLevels(); ++l)
-        for (const auto& p : amr.level(l).patches) {
-            const int ci0 = p.ci0, cj0 = p.cj0;
+        for (std::size_t k = 0; k < amr.level(l).patches.size(); ++k)
+            units.push_back({l, k});
+    std::vector<std::vector<bodydetail::WallTerm>> terms(units.size());
+    const auto one = [&](std::size_t u) {
+        const int l = units[u].l;
+        if (l == 0) {
             bodydetail::addGrid(
-                out, amr.patchRef(l, p), p.geo,
+                terms[u], b, amr.baseGeo(),
                 [&](int i, int j) {
-                    if (l >= amr.numLevels() - 1) return false;
-                    return amr.covered(l + 1, (2 * ci0 + i) / bC,
-                                       (2 * cj0 + j) / bC);
+                    return amr.numLevels() > 1 &&
+                           amr.covered(1, i / bC, j / bC);
                 },
-                bodies, vel, edges, inj, lat,
-                sp ? amr.gmPatch(l, p) : nullptr, Ginj, gs);
+                bodies, vel, edges, inj, lat, sp ? amr.gmBase() : nullptr,
+                Ginj, gs);
+            return;
         }
+        const auto& p = amr.level(l).patches[units[u].k];
+        const int ci0 = p.ci0, cj0 = p.cj0;
+        bodydetail::addGrid(
+            terms[u], amr.patchRef(l, p), p.geo,
+            [&](int i, int j) {
+                if (l >= amr.numLevels() - 1) return false;
+                return amr.covered(l + 1, (2 * ci0 + i) / bC,
+                                   (2 * cj0 + j) / bC);
+            },
+            bodies, vel, edges, inj, lat, sp ? amr.gmPatch(l, p) : nullptr,
+            Ginj, gs);
+    };
+    one(0); // the base grid spreads its own rows
+    if (units.size() > 1)
+        parallelFor(units.size() - 1, [&](std::size_t u) { one(u + 1); });
+    for (const auto& v : terms)
+        for (const bodydetail::WallTerm& w : v) bodydetail::addTerm(out, w);
     return out;
 }
 
