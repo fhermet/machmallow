@@ -677,6 +677,10 @@ private:
                             L.pool->setTransport(cfg_.transport);
                     }
                 }
+                if (cfg_.weno && cfg_.cutCellO2) { // as moving::rate
+                    coarse_.setWeno();
+                    for (Level& L : lvls_) L.pool->setWeno();
+                }
                 mvReady_ = true;
             }
             return;

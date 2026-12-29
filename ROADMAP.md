@@ -1111,6 +1111,52 @@ normal velocity, slip). First brick laid:
     cells do not form. The adapted jet stays within 5 % of the ambient
     pressure on the same line.
 
+  **WENO5 around bodies** (`feature/weno-bodies`; gates `weno_bodies` CI
+  CPU, `cutcell_moving_gpu` and `body_species_gpu` CI GPU; case
+  `cases/rocket_twogas_weno5.ini`, checked by `run --check` in CI).
+  `scheme = weno5` was refused with any body. It now runs on the moving
+  cut-cell path (bodies that move, or two gases), CPU and hybrid: the faces
+  whose six cells along the normal are whole fluid cells at t^n and t^{n+1}
+  take the WENO5 states (and Y, Gamma with two gases); the faces next to a
+  body, the wall, the redistribution, the viscous flux and the two-stage
+  time integration are those of the 2nd-order scheme (`moving::wenoFace`,
+  `wenoStates`, argument `weno` of `rate` / `rateG`). Staircase bodies and
+  the static single-gas cut cells still need `scheme = muscl` (refused with
+  a message that says so).
+  - accuracy (`weno_bodies` gate 1, vortex next to a body moving with the
+    flow, exact solution): L1(rho) 2.32e-3 / 2.29e-4 / 5.01e-5 at 32 / 64 /
+    128 cells against 8.94e-3 / 3.19e-3 / 6.97e-4, i.e. 14 times lower at
+    64 and 128; order 2.19 between the last two (time integration of order
+    2: the gain is the constant, not the order);
+  - free stream on 3 subcycled levels 2.6e-6, closed box with a body moving
+    through a pressure pulse: mass drift 6.9e-9 over 116 steps;
+  - two gases, interface carried with a box: on one level (N = 128)
+    pressure and velocity uniform to 1.3e-6, as the 2nd-order scheme
+    (9.5e-7). On 3 subcycled levels 7.8e-5, where the 2nd-order scheme stays
+    at 1.7e-6 (2.5e-5 on 2 levels). Measured, not fixed: the figure is the
+    same without the body and nil on one level, so it comes from the
+    coarse-fine coupling and not from the scheme near the body. Probable
+    cause, not demonstrated: the WENO profile of the interface has tails (Y
+    within 1.7e-4 of 0 and 1) that reach the edge of the refined band,
+    where the state and Gamma are prolonged with independent slopes. The
+    gate is 2e-4 there; to be taken up again;
+  - GPU: the flux kernels of that scheme are compiled as a second library
+    from the same source (`MV_WENO`), so that the 2nd-order kernels are not
+    recompiled differently: `rocket_overexpanded.ini` to t = 0.4 gives the
+    same 315 files byte for byte as with the shader of `main` (a first
+    version with a run-time switch moved 251 of them at rounding level).
+    CPU/GPU lock-step in WENO5: closed box 2.1e-6, blob 7.2e-7, two-gas
+    interface 1.7e-5 (gates 1e-4), same hierarchy;
+  - rockets: `rocket_overexpanded.ini` (viscous, Reynolds 320) in WENO5 runs
+    in 159.0 s against 158.3 s and gives the same field (pressure peak on
+    the axis 1.455 against 1.432 at t = 2.4, y 1.0151 against 1.0154 at
+    t = 3): at a resolved Reynolds number there is nothing finer to
+    capture. Without viscosity (`rocket_twogas_weno5.ini`, 226 s) the shear
+    layers roll up into finer structures (mean schlieren +35 % and
+    interfaces 7 % thinner at t = 2, measured with `amr.subcycle = true`), thrust 2.485 against 2.484, y 1.0911 against
+    1.0910 at t = 3; those structures are scheme-dependent (inviscid KH,
+    see the lesson below), a finer picture rather than a more exact one.
+
   **`polygon` solid regions** (`feature/polygon-region`; gates `casedef_test`
   CI CPU, `cutcell_moving_case` CI GPU; case `cases/ogive_cutcell.ini`). A
   body is given by its outline, `region.N = polygon x1 y1 ... xn yn` (≥ 3

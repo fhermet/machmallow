@@ -50,8 +50,9 @@ MetalContext::~MetalContext() {
     if (device_ != nullptr) device_->release();
 }
 
-MTL::Library* MetalContext::compileLibrary(const std::string& path) const {
-    const std::string source = readFile(path);
+MTL::Library* MetalContext::compileLibrary(const std::string& path,
+                                           const std::string& prelude) const {
+    const std::string source = prelude + readFile(path);
     NS::String* src =
         NS::String::string(source.c_str(), NS::UTF8StringEncoding);
 

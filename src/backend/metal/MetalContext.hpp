@@ -21,7 +21,10 @@ public:
 
     // Compile a .metal file (path relative to MACHMALLOW_SHADER_DIR, or
     // absolute) and return the library. Caller releases.
-    MTL::Library* compileLibrary(const std::string& path) const;
+    // `prelude`: text put ahead of the source (a `#define` selecting a
+    // variant of the kernels, compiled as a library of its own).
+    MTL::Library* compileLibrary(const std::string& path,
+                                 const std::string& prelude = "") const;
 
     // Build a compute pipeline for a kernel function of the library.
     // Caller releases.

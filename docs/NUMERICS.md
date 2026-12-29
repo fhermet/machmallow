@@ -122,6 +122,24 @@ closed Couette flow, 4e-7 with the first form; held by test 5 of `bc_wall`).
 > keeps a **much smaller error constant** (vortex ~6× less dissipated than
 > MUSCL).
 
+**Around bodies** (`solver/CutCellMoving.hpp`, `moving::wenoFace` /
+`wenoStates`): on the moving cut-cell path (bodies that move, or two gases)
+`scheme = weno5` keeps the two-stage scheme of that path — predictor, then
+the average of the two rates on the time-averaged apertures — and only
+changes the two states of the faces **away from the bodies**: a face whose
+six cells along its normal are whole fluid cells at $t^n$ and at $t^{n+1}$
+takes the WENO5 reconstruction of the primitive variables (and of $Y$,
+$\Gamma$ with two gases) instead of the limited least-squares gradients.
+The faces next to a body, the wall fluxes, the redistribution and the
+viscous flux are untouched, so conservation and the free stream are those
+of the 2nd-order scheme. The time integration being of order 2, so is the
+formal order; the gain is the error constant: on a vortex carried next to a
+body moving with the flow, L1(ρ) 2.29e-4 against 3.19e-3 at 64 cells and
+5.01e-5 against 6.97e-4 at 128 (`weno_bodies`). On the GPU the flux kernels
+of that scheme come from a second library, compiled from the same source
+with `MV_WENO`: the kernels of the 2nd-order scheme stay bit for bit what
+they were.
+
 ---
 
 ## 6. Viscous terms (`addViscousFluxes`)

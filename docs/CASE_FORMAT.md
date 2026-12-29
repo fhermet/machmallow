@@ -17,7 +17,7 @@ line**. Unknown keys are flagged by `./build/run --check`.
 | `cfl` | 0.4 | CFL number |
 | `mu` | 0 | dynamic viscosity; `> 0` → Navier–Stokes (incompatible with two-gas) |
 | `backend` | `hybrid` | `cpu` (reference) \| `hybrid` (Metal GPU) |
-| `scheme` | `muscl` | `muscl` (MUSCL-Hancock) \| `weno5` (WENO5 + RK3; single-gas) |
+| `scheme` | `muscl` | `muscl` (MUSCL-Hancock) \| `weno5` (WENO5 + RK3; with bodies: WENO5 away from them on the moving cut cells, see `[solid]`) |
 | `restart` | — | path to a checkpoint to resume from (cf. `[output]`) |
 
 ---
@@ -310,7 +310,8 @@ inject.1 = 1 jet         # edge 1 of region 1 blows the state `jet`
   brought back to the grid frame, so a supersonic outlet blows `rho un L`
   whatever the motion.
 
-Limits: `scheme = muscl`, one injected state (and one ramp) per case; with
+Limits: one injected state (and one ramp) per case (`scheme = weno5` as for
+the moving bodies, see below); with
 two gases (`[species]`) the gas blown is the `gas` of `STATE`; the viscous wall traction is kept on the injecting edge when `mu > 0`;
 the motion is prescribed (the thrust does not drive the body).
 See `cases/jet_cutcell.ini`, `cases/rocket_ignition.ini` (a rocket on its
@@ -396,7 +397,16 @@ region.2 = rect 18 60 1 9   # no velocity: static (a tunnel, a wall)
 The wall does work on the gas (moving-wall flux), cells are covered and
 uncovered conservatively, and the refined band follows the body. Limits of the
 moving path: `rect`, `triangle` and `polygon` regions only (every region of
-the case, moving or not), `scheme = muscl`. With `mu > 0` the moving wall is
+the case, moving or not). `scheme = weno5` is WENO5 **away from the bodies**
+there (and with two gases around bodies at rest, which take the same path):
+a face whose six cells along its normal are whole fluid cells, at the
+beginning and at the end of the step, takes its two states (and Y, Γ with
+two gases) from the WENO5 reconstruction; the other faces keep the
+2nd-order scheme, and the time integration stays the two-stage one of the
+moving path. On a vortex carried past a body the error is 14 times lower
+than with `muscl` at 64 and 128 cells (gate `weno_bodies`); reference case
+`cases/rocket_twogas_weno5.ini`. Staircase bodies and the static
+single-gas cut cells keep `scheme = muscl`. With `mu > 0` the moving wall is
 no-slip (the gas sticks to it and receives the work of the wall shear),
 second-order like the static cut cells. It runs on the
 multi-level classes (`cpu` and `hybrid`), and the time step is also limited so
@@ -426,7 +436,7 @@ ramp.1 = 0.05               # optional: smooth start, as for velocity.N
   file.
 
 Same limits as the translation (`rect`, `triangle`, `polygon` regions,
-`scheme = muscl`, multi-level classes). The time step also keeps the
+multi-level classes). The time step also keeps the
 fastest corner from crossing more than half a cell per step.
 
 ### Free bodies: `mass.N`

@@ -502,7 +502,9 @@ int list() {
         "  [solid]    region.N  = rect|circle|halfplane|band|sinex ...\n"
         "             (immersed body: same geometric grammar as [ic],\n"
         "              no state ; reflective wall. backend cpu + muscl\n"
-        "              single-gas ; base grid only)\n"
+        "              single-gas ; base grid only. scheme = weno5: with\n"
+        "              solid_method = cutcell and moving bodies or\n"
+        "              [species], WENO5 away from the bodies)\n"
         "             velocity.N = u v, ramp.N = T (cutcell only): region N\n"
         "             moves at (u, v), from rest over [0, T] if ramp is set\n"
         "             wall.N = T TW | flux Q (mu > 0): the wall of region N\n"
@@ -644,12 +646,10 @@ int main(int argc, char** argv) {
         // (2 levels, lock-step). Bi-gas/WENO and GPU multi-level are not
         // ported yet — guard explicitly. The body boundary auto-refines.
         if (cd.hasSolids()) {
-            if (acfg.weno ||
-                (acfg.species &&
-                 cfg.getString("solid_method", "staircase") != "cutcell"))
+            if (acfg.species &&
+                cfg.getString("solid_method", "staircase") != "cutcell")
                 throw std::runtime_error(
-                    "immersed solids: scheme = muscl required, and "
-                    "solid_method = cutcell with two gases");
+                    "immersed solids with two gases: solid_method = cutcell");
         }
 
         // Cut-cell embedded boundary (solid_method = cutcell): exact geometry
@@ -679,8 +679,6 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(
                     "moving solids: every [solid] region must be a rect, a "
                     "triangle or a polygon");
-            if (acfg.weno)
-                throw std::runtime_error("moving solids: scheme = muscl only");
         }
         // Two gases with cut-cell bodies ([species] + solid_method =
         // cutcell): the two-gas model on the moving cut-cell scheme
@@ -695,6 +693,16 @@ int main(int argc, char** argv) {
             if (acfg.react)
                 throw std::runtime_error(
                     "two gases with cut-cell bodies: no [reaction]");
+        }
+        // WENO5 with bodies: on the moving cut-cell path only (moving
+        // bodies, or two gases), where it reconstructs the faces away from
+        // the bodies; the cells next to a body keep the 2nd-order scheme.
+        if (cd.hasSolids() && acfg.weno) {
+            if (!(cutCell && (moving || cutSpecies)))
+                throw std::runtime_error(
+                    "immersed solids with scheme = weno5: needs solid_method "
+                    "= cutcell with moving bodies (velocity.N, mass.N) or "
+                    "two gases ([species]); otherwise scheme = muscl");
         }
         // Thermal option of the walls of the bodies ([solid] wall.N):
         // refused where it is not done yet, rather than run adiabatic.
@@ -829,9 +837,6 @@ int main(int argc, char** argv) {
             if (!cutCell)
                 throw std::runtime_error(
                     "solid inject.N needs solid_method = cutcell");
-            if (acfg.weno)
-                throw std::runtime_error(
-                    "solid inject.N: scheme = muscl only");
         }
         const auto wireInject = [&cd, inject](auto& amr) {
             if (!inject) return;

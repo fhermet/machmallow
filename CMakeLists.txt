@@ -87,6 +87,8 @@ target_include_directories(mms PRIVATE src)
 
 add_executable(cutcell_geom src/drivers/cutcell_geom.cpp)
 target_include_directories(cutcell_geom PRIVATE src)
+add_executable(weno_bodies src/drivers/weno_bodies.cpp)
+target_include_directories(weno_bodies PRIVATE src)
 
 add_executable(cutcell_poly src/drivers/cutcell_poly.cpp)
 target_include_directories(cutcell_poly PRIVATE src)
