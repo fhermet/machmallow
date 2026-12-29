@@ -1095,6 +1095,22 @@ normal velocity, slip). First brick laid:
   the first in place. `rocket_exhaust.ini`: output files and trajectory log
   byte for byte the same (1725 files up to t = 1.5), 208.0 s → **192.5 s**.
 
+  **Rocket with an over-expanded jet** (`feature/rocket-overexpanded-case`;
+  case `cases/rocket_overexpanded.ini`, checked by `run --check` in CI).
+  `rocket_exhaust.ini` with the exhaust leaving at half the ambient pressure,
+  as an engine at sea level (Mach 4.5 at the exit, 1.6 times the ambient
+  temperature). 4785 base steps in 160.3 s; at t = 3, y 1.0154 and vy
+  0.7324 (1.0907 and 0.7831 adapted). Checked against what is expected:
+  - thrust: the pressure deficit on the exit area takes 0.10 off; measured
+    2.394 against 2.484 on average for t > 0.5 (0.091 less), same mass rate
+    0.4200 = rho u a;
+  - jet: on the axis at t = 2.4 the pressure climbs from 0.50 to 1.43 and
+    the density from 0.35 to 0.80 about 1.5 nozzle widths below the exit,
+    then both fall back before the deflector. ONE shock cell, not a train:
+    at Reynolds 320 and with the deflector 5 widths below, the following
+    cells do not form. The adapted jet stays within 5 % of the ambient
+    pressure on the same line.
+
   **`polygon` solid regions** (`feature/polygon-region`; gates `casedef_test`
   CI CPU, `cutcell_moving_case` CI GPU; case `cases/ogive_cutcell.ini`). A
   body is given by its outline, `region.N = polygon x1 y1 ... xn yn` (≥ 3
