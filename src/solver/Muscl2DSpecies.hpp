@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace mm {
@@ -73,7 +74,8 @@ inline Real maxStableDtY(const Grid& g, const std::vector<Real>& Gm,
 // so a viscous equilibrium carries no O(dt) splitting error.
 inline void step2DY(Grid& g, std::vector<Real>& phi,
                     std::vector<Real>& Gm, Real dt, ScratchY& s,
-                    const GasPair& gas, Real mu = 0) {
+                    const GasPair& gas, Real mu = 0,
+                    const std::uint8_t* wall = nullptr) {
     const int tx = g.totx(), ty = g.toty();
     s.resize(g.q.size());
 
@@ -200,11 +202,28 @@ inline void step2DY(Grid& g, std::vector<Real>& phi,
 
     // HLLC fluxes with per-side gamma; species flux = mass flux times
     // the upwinded face Y.
+    // `wall` (optional): mask whose value 2 marks the ghost cells of a tight
+    // wall of the domain (cf. step2D). Their faces get the wall flux of the
+    // interior face state: pressure only, so no mass, no species and no
+    // energy through them, and a contact at rest for Gamma. The slopes
+    // still read the ghost values, and the viscous flux is added as usual.
+    const auto tight = [&](std::size_t k) {
+        return wall != nullptr && wall[k] == 2;
+    };
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG - 1; i < NG + g.nx; ++i) {
             const std::size_t id = g.idx(i, j);
             const std::size_t idp = g.idx(i + 1, j);
             const Real GL = s.gxR[id], GR = s.gxL[idp];
+            if (tight(id) != tight(idp)) {
+                const bool hi = tight(idp); // wall on the high side
+                const Real G = hi ? GL : GR;
+                const Prim w = toPrimG(hi ? s.xR[id] : s.xL[idp], G);
+                s.Fx[id] = Cons{0, wallPressureG(w, hi ? w.u : -w.u,
+                                                 1 + 1 / G), 0, 0};
+                s.Fpx[id] = s.Ssx[id] = s.Fgx[id] = 0;
+                continue;
+            }
             Real ss = 0;
             const Cons F = hllcFluxXG(toPrimG(s.xR[id], GL), 1 + 1 / GL,
                                       toPrimG(s.xL[idp], GR), 1 + 1 / GR,
@@ -219,6 +238,15 @@ inline void step2DY(Grid& g, std::vector<Real>& phi,
             const std::size_t id = g.idx(i, j);
             const std::size_t idp = g.idx(i, j + 1);
             const Real GB = s.gyT[id], GT = s.gyB[idp];
+            if (tight(id) != tight(idp)) {
+                const bool hi = tight(idp);
+                const Real G = hi ? GB : GT;
+                const Prim w = toPrimG(hi ? s.yT[id] : s.yB[idp], G);
+                s.Fy[id] = Cons{0, 0, wallPressureG(w, hi ? w.v : -w.v,
+                                                    1 + 1 / G), 0};
+                s.Fpy[id] = s.Ssy[id] = s.Fgy[id] = 0;
+                continue;
+            }
             Real ss = 0;
             const Cons F = hllcFluxYG(toPrimG(s.yT[id], GB), 1 + 1 / GB,
                                       toPrimG(s.yB[idp], GT), 1 + 1 / GT,

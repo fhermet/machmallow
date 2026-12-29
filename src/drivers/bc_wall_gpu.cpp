@@ -13,6 +13,9 @@
 // square body: at rest (AmrGpuMLCut against AmrML, AmrGpuCut against Amr2)
 // and moving (AmrGpuMLCut against AmrML), where the tight walls are given
 // side by side (`tightSides`).
+// And with two gases (MUSCL, gas 2 in the right half, same gamma): the
+// two-gas flux kernels read the same mask; the mass of gas 2 and Gamma are
+// compared too.
 
 #include "amr/Amr2.hpp"
 #include "amr/AmrGpu.hpp"
@@ -66,7 +69,16 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
             if constexpr (requires { amr.bodiesAt; })
                 amr.bodiesAt = [&cd](double t) { return cd.bodiesAt(t); };
         }
-        amr.init([](Real, Real) { return toCons(Prim{1, 0, 0, 1}); });
+        const auto ic = [](Real, Real) { return toCons(Prim{1, 0, 0, 1}); };
+        const auto icY = [](Real x, Real) { // gas 2 in the right half
+            return x > Real(0.5) ? Real(1) : Real(0);
+        };
+        if constexpr (requires { amr.init(ic, icY); }) {
+            if (cfg.species) amr.init(ic, icY);
+            else amr.init(ic);
+        } else {
+            amr.init(ic);
+        }
     };
     wire(cpu);
     wire(gpu);
@@ -80,6 +92,8 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
     };
 
     double gap = 0, t = 0, umax = 0, Tmax = 0, mass = 0, mass0 = 0;
+    double massG = 0; // the same sum on the GPU class
+    bool gases = false; // the two-gas fields have been compared
     bool same = true;
     int steps = 0;
     std::size_t fine = 0;
@@ -104,6 +118,19 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
                      std::fabs(double(a.mx) - double(c.mx)) / double(a.rho),
                      std::fabs(double(a.my) - double(c.my)) / double(a.rho),
                      std::fabs(double(a.E) - double(c.E)) / double(a.E)});
+                // two gases: mass of gas 2 and Gamma = 1 / (gamma - 1) too
+                if constexpr (requires { cpu.basePhi(); gpu.baseS(); })
+                    if (cfg.species) {
+                        const std::size_t id = b.idx(i, j);
+                        const auto& s = gpu.baseS()[id];
+                        gap = std::max(
+                            {gap,
+                             std::fabs(double(cpu.basePhi()[id]) -
+                                       double(s.phi)) / double(a.rho),
+                             std::fabs(double(cpu.baseGm()[id]) -
+                                       double(s.G)) / double(s.G)});
+                        gases = true;
+                    }
             }
         same = same && fineOf(cpu) == fineOf(gpu);
         fine = std::max(fine, fineOf(gpu));
@@ -112,17 +139,25 @@ bool compare(MetalContext& ctx, const char* name, const CaseDef& cd,
         for (int i = NG; i < NG + N; ++i) {
             const Prim w = toPrim(b.at(i, j));
             mass += double(w.rho);
+            massG += double(gpu.coarseRef().at(i, j).rho);
             umax = std::max(umax, std::hypot(double(w.u), double(w.v)));
             Tmax = std::max(Tmax, std::fabs(double(w.p / w.rho) - 1));
         }
     std::printf("  %s: %d steps, up to %zu fine patches, largest speed %.3f "
                 "and |T - 1| %.3f at t = 1", name, steps, fine, umax, Tmax);
-    if (kind == 0) std::printf(", mass drift %+.1e", mass / mass0 - 1);
+    if (kind == 0)
+        std::printf(", mass drift %+.1e (GPU %+.1e)", mass / mass0 - 1,
+                    massG / mass0 - 1);
+    if (cfg.species)
+        std::printf(gases ? " (gas 2 and Gamma compared too)"
+                          : " (TWO-GAS FIELDS NOT COMPARED)");
     std::printf("\n    state %.2e (gate 1e-4), same hierarchy: %s\n", gap,
                 same ? "yes" : "NO");
     // with a body the sum above runs over its cells too: no mass gate
     return gap < 1e-4 && same && fine > 0 && umax > 0.1 && Tmax > 0.05 &&
-           (kind != 0 || std::fabs(mass / mass0 - 1) < 1e-4);
+           (!cfg.species || gases) &&
+           (kind != 0 || (std::fabs(mass / mass0 - 1) < 1e-6 &&
+                          std::fabs(massG / mass0 - 1) < 1e-6));
 }
 
 } // namespace
@@ -163,6 +198,10 @@ int main() {
     w.weno = true;
     ok = compare<AmrML, AmrGpuML>(ctx, "WENO5, AmrGpuML against AmrML", cd,
                                   w) && ok;
+    AmrConfig y = cfg;
+    y.species = true;
+    ok = compare<AmrML, AmrGpuML>(ctx, "two gases, AmrGpuML against AmrML", cd,
+                                  y) && ok;
     AmrConfig c = cfg;
     c.cutCell = c.cutCellO2 = true;
     c.tightSides = cdB.tightSides();

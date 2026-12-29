@@ -680,13 +680,52 @@ inline void predictorYBody(device const float4* q, device const float2* sc,
     fY[id] = fyv;
 }
 
+// wallPressure for a gas of ratio `gam` (mirrors the CPU wallPressureG).
+inline float wallPressureG(float4 W, float un, float gam) {
+    const float c = sqrt(gam * W.w / W.x);
+    const float A = 2.0f / ((gam + 1.0f) * W.x);
+    const float B = (gam - 1.0f) / (gam + 1.0f) * W.w;
+    const float m = (gam - 1.0f) / (2.0f * gam);
+    float p = max(P_FLOOR, W.w + un * W.x * c);
+    for (int it = 0; it < 30; ++it) {
+        float f, df;
+        if (p > W.w) {
+            const float s = sqrt(A / (p + B));
+            f = (p - W.w) * s;
+            df = s * (1.0f - 0.5f * (p - W.w) / (p + B));
+        } else {
+            f = 2.0f * c / (gam - 1.0f) * (pow(p / W.w, m) - 1.0f);
+            df = 1.0f / (W.x * c) * pow(p / W.w, -(gam + 1.0f) / (2.0f * gam));
+        }
+        const float step = (f - un) / df;
+        p = max(P_FLOOR, p - step);
+        if (fabs(step) < 1e-6f * (p + P_FLOOR)) break;
+    }
+    return p;
+}
+
+// `wall`: mask whose value 2 marks the ghost cells of a tight wall of the
+// domain; their faces get the wall flux of the interior face state (no
+// mass, species or energy; contact at rest), as in the CPU step2DY.
 inline void fluxXYBody(device const float4* xL, device const float4* xR,
                        device const float4* fX, device const float4* q,
                        device float4* Fx, device float4* sFx,
+                       device const uchar* wall,
                        constant Params& P, int base, int i, int j) {
     const int id = base + j * P.tx + i;
     const int idp = id + 1;
     const float GL = fX[id].w, GR = fX[idp].z;
+    const bool wl = wall[id] == 2, wr = wall[idp] == 2;
+    if (wl != wr) {
+        const float G = wr ? GL : GR;
+        const float4 w = toPrimG(wr ? xR[id] : xL[idp], G);
+        float4 F = float4(0.0f, wallPressureG(w, wr ? w.y : -w.y,
+                                              1.0f + 1.0f / G), 0.0f, 0.0f);
+        if (P.mu > 0.0f) F += viscFluxXFree(q, P, id);
+        Fx[id] = F;
+        sFx[id] = float4(0.0f);
+        return;
+    }
     float ss = 0.0f;
     float4 F = hllcFluxXG(toPrimG(xR[id], GL), 1.0f + 1.0f / GL,
                           toPrimG(xL[idp], GR), 1.0f + 1.0f / GR, ss);
@@ -699,10 +738,22 @@ inline void fluxXYBody(device const float4* xL, device const float4* xR,
 inline void fluxYYBody(device const float4* yB, device const float4* yT,
                        device const float4* fY, device const float4* q,
                        device float4* Fy, device float4* sFy,
+                       device const uchar* wall,
                        constant Params& P, int base, int i, int j) {
     const int id = base + j * P.tx + i;
     const int idp = id + P.tx;
     const float GB = fY[id].w, GT = fY[idp].z;
+    const bool wl = wall[id] == 2, wr = wall[idp] == 2;
+    if (wl != wr) {
+        const float G = wr ? GB : GT;
+        const float4 w = toPrimG(wr ? yT[id] : yB[idp], G);
+        float4 F = float4(0.0f, 0.0f, wallPressureG(w, wr ? w.z : -w.z,
+                                                    1.0f + 1.0f / G), 0.0f);
+        if (P.mu > 0.0f) F += viscFluxYFree(q, P, id);
+        Fy[id] = F;
+        sFy[id] = float4(0.0f);
+        return;
+    }
     const float4 L = toPrimG(yT[id], GB);
     const float4 R = toPrimG(yB[idp], GT);
     float ss = 0.0f;
@@ -782,10 +833,11 @@ kernel void flux_x_y(device const float4* xL [[buffer(0)]],
                      device const float4* q [[buffer(3)]],
                      device float4* Fx [[buffer(4)]],
                      device float4* sFx [[buffer(5)]],
-                     constant Params& P [[buffer(6)]],
+                     device const uchar* wall [[buffer(6)]],
+                     constant Params& P [[buffer(7)]],
                      uint2 g [[thread_position_in_grid]])
 {
-    fluxXYBody(xL, xR, fX, q, Fx, sFx, P, 0, int(g.x) + NG - 1,
+    fluxXYBody(xL, xR, fX, q, Fx, sFx, wall, P, 0, int(g.x) + NG - 1,
                int(g.y) + NG);
 }
 
@@ -795,10 +847,11 @@ kernel void flux_y_y(device const float4* yB [[buffer(0)]],
                      device const float4* q [[buffer(3)]],
                      device float4* Fy [[buffer(4)]],
                      device float4* sFy [[buffer(5)]],
-                     constant Params& P [[buffer(6)]],
+                     device const uchar* wall [[buffer(6)]],
+                     constant Params& P [[buffer(7)]],
                      uint2 g [[thread_position_in_grid]])
 {
-    fluxYYBody(yB, yT, fY, q, Fy, sFy, P, 0, int(g.x) + NG,
+    fluxYYBody(yB, yT, fY, q, Fy, sFy, wall, P, 0, int(g.x) + NG,
                int(g.y) + NG - 1);
 }
 
@@ -848,11 +901,12 @@ kernel void flux_x_y_pool(device const float4* xL [[buffer(0)]],
                           device const float4* q [[buffer(3)]],
                           device float4* Fx [[buffer(4)]],
                           device float4* sFx [[buffer(5)]],
-                          constant Params& P [[buffer(6)]],
-                          device const uint* slots [[buffer(7)]],
+                          device const uchar* wall [[buffer(6)]],
+                          constant Params& P [[buffer(7)]],
+                          device const uint* slots [[buffer(8)]],
                           uint3 g [[thread_position_in_grid]])
 {
-    fluxXYBody(xL, xR, fX, q, Fx, sFx, P, int(slots[g.z]) * P.stride,
+    fluxXYBody(xL, xR, fX, q, Fx, sFx, wall, P, int(slots[g.z]) * P.stride,
                int(g.x) + NG - 1, int(g.y) + NG);
 }
 
@@ -862,11 +916,12 @@ kernel void flux_y_y_pool(device const float4* yB [[buffer(0)]],
                           device const float4* q [[buffer(3)]],
                           device float4* Fy [[buffer(4)]],
                           device float4* sFy [[buffer(5)]],
-                          constant Params& P [[buffer(6)]],
-                          device const uint* slots [[buffer(7)]],
+                          device const uchar* wall [[buffer(6)]],
+                          constant Params& P [[buffer(7)]],
+                          device const uint* slots [[buffer(8)]],
                           uint3 g [[thread_position_in_grid]])
 {
-    fluxYYBody(yB, yT, fY, q, Fy, sFy, P, int(slots[g.z]) * P.stride,
+    fluxYYBody(yB, yT, fY, q, Fy, sFy, wall, P, int(slots[g.z]) * P.stride,
                int(g.x) + NG, int(g.y) + NG - 1);
 }
 

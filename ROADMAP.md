@@ -1795,7 +1795,8 @@ normal velocity, slip). First brick laid:
   - Also fixed: `AmrGpuCut` never told its patches which of their edges
     are physical sides (constant reconstruction there, as `Amr2` does);
     it does now.
-  - Limits. Not with two gases (the runner prints a note). With cut cells
+  - Limits. Not with two gases (the runner prints a note; MUSCL done
+    since, cf. "Tight walls with two gases"). With cut cells
     a side with two conditions of which only one is such a wall stays a
     ghost-cell wall (note printed). Not the walls: with cut cells on 3
     levels the same cavity drifts by 7e-5 on CPU (5e-5 without the tight
@@ -1962,11 +1963,41 @@ normal velocity, slip). First brick laid:
     wall (lying on cell faces) is not seen as cut by its cell and stays
     adiabatic there.
 
+- **Tight walls with two gases** ✅ (`feature/tight-walls-two-gas`; gates
+  `bc_wall` test 6 and `bc_wall_gpu`, two-gas pair; case
+  `cases/cavity_two_gas.ini`).
+  - How. The two-gas MUSCL step (`step2DY`, kernels `flux_x_y` /
+    `flux_y_y` and their pool versions) reads the mask of the class: on
+    the faces of a ghost cell of value 2 the flux is the wall pressure of
+    the interior face state with its own gamma (`wallPressureG`, moved to
+    `physics/TwoGas.hpp`), so no mass, no gas 2, no energy, and a contact
+    at rest for Gamma; the viscous flux still reads the ghost. `AmrML` and
+    `AmrGpuML`; the runner wires `wallAt` with `[species]` under MUSCL.
+  - Measured. Couette flow, 16 cells, t = 40 (CPU): mass +2.0e-6 for
+    +8.4e-3 as ghost-cell walls, errors unchanged (2.2e-5 on u, 2.3e-4 on
+    T); on 2 levels +4.6e-6. Cavity with two gases, t = 20, 2 levels: 1.6e-7
+    on CPU, 7.9e-7 on GPU (2.2e-4 before). GPU lock-step in the square
+    with the four kinds of wall: 7.2e-6, gas 2 and Gamma compared too.
+  - Bug found on the way: the two-gas `init` of `AmrGpuML` never built the
+    mask of the base level (nothing read it with two gases). The lock-step
+    gate missed the effect when fine patches covered every wall; it now
+    also gates the mass drift of the GPU class (1e-6).
+  - Mass of gas 2: −1.4e-4 at t = 40 in the Couette flow (1.4e-8 per
+    step, 3.0e-8 on 2 levels), +1.1e-2 as ghost-cell walls. It is the fp32
+    rounding of the smeared interface, not the walls: the same run built
+    once in double precision gives 3e-15 (and 7e-16 on the mass).
+  - Limits. MUSCL only: with two gases WENO and cut cells keep ghost-cell
+    walls (note printed). With `mu > 0` both gases need the same gamma =
+    1.4 (the viscous flux and the wall ghosts use the single-gas law);
+    older than this lot and not checked by the runner.
+
 ## Backlog (pulled into a milestone when it serves, never in the abstract)
 
 Steady-state mode (local time stepping — would give the log residuals their
 full meaning **and unblock the internal nozzle regimes**; cf. nozzle lesson);
-tight walls with options with two gases; a compensated update (the bits
+tight walls with options with two gases under WENO and cut cells, and a
+viscous flux that knows the gamma of each gas (today `mu > 0` with two
+gases needs gamma1 = gamma2 = 1.4, unchecked); a compensated update (the bits
 lost by each fp32 update carried to the next step) if the rounding drift of
 the mass ever matters, cf. the entry on 3 levels below; walls of bodies
 with a tangential speed (rotating cylinder); the rounding amplification of a

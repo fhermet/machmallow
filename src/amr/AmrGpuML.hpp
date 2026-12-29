@@ -364,6 +364,7 @@ public:
         for (int j = NG; j < NG + b.ny; ++j)
             for (int i = NG; i < NG + b.nx; ++i)
                 b.at(i, j) = ic(b.xc(i), b.yc(j));
+        buildCoarseSolid_(); // tight walls of the domain (mask value 2)
         fillPhysicalGhosts(b, 0);
         for (int j = 0; j < b.toty(); ++j)
             for (int i = 0; i < b.totx(); ++i) setS(bs, b, i, j);
@@ -658,10 +659,10 @@ private:
                         {qP_, sP_, xLP_, xRP_, yBP_, yTP_, fXP_, fYP_},
                         dt, pTot_ - 2, pTot_ - 2);
             encodePool_(cmd, l, fluxXYP_,
-                        {xLP_, xRP_, fXP_, qP_, FxP_, sFxP_},
+                        {xLP_, xRP_, fXP_, qP_, FxP_, sFxP_, smaskP_},
                         dt, nf_ + 1, nf_);
             encodePool_(cmd, l, fluxYYP_,
-                        {yBP_, yTP_, fYP_, qP_, FyP_, sFyP_},
+                        {yBP_, yTP_, fYP_, qP_, FyP_, sFyP_, smaskP_},
                         dt, nf_, nf_ + 1);
             encodePool_(cmd, l, updateYP_,
                         {qP_, sP_, FxP_, FyP_, sFxP_, sFyP_}, dt, nf_,

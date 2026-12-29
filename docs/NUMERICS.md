@@ -188,8 +188,12 @@ same flow: 2e-6, constant in time. Same arithmetic in the Metal kernels
 reconstructed interior state); the cut-cell schemes take the tight walls
 side by side (bits of the side mask their fluxes already receive, `MV_WALL*`
 flags for moving bodies). Without a predictor these two only leaked while
-the flow settles (−1.3e-5 on the same flow; 4e-7 and 5e-7 once tight). Not
-done for two gases.
+the flow settles (−1.3e-5 on the same flow; 4e-7 and 5e-7 once tight). The
+two-gas MUSCL step takes the mask too: the wall pressure is solved with the
+$\gamma = 1 + 1/\Gamma$ of the interior face state, and the fluxes of the mass
+of gas 2 and of $\Gamma$ are zero there (contact at rest); 2e-6 on the same
+flow for 8e-3 as ghost-cell walls. Not done for two gases under WENO or cut
+cells.
 
 The (convective) wall flux is *not* the HLLC of the mirror state: for a flow
 that is **normal-supersonic** (un > c), HLLC's PVRS wave-speed estimate keeps
