@@ -281,7 +281,8 @@ inline void wenoFluxesY(const Grid& g, const std::vector<Real>& phi,
     faces(g.totx(), false, s.Fy, s.Fpy, s.Fgy, s.Ssy, NG, NG + g.nx,
           NG - 1, NG + g.ny);
 
-    if (mu > 0) addViscousFluxes(g, s.Fx, s.Fy, mu);
+    if (mu > 0)
+        addViscousFluxes(g, s.Fx, s.Fy, mu, nullptr, 0, nullptr, Gm.data());
 }
 
 // SSP-RK3 two-gas step on a uniform grid; fill(g) refreshes ALL ghosts

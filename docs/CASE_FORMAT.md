@@ -48,7 +48,18 @@ line**. Unknown keys are flagged by `./build/run --check`.
 ## `[species]` — two-gas (optional)
 
 Enables the two-gas model (mass-fraction `Y` transport via `phi = rho·Y`,
-quasi-conservative `Gamma` closure). Incompatible with `mu > 0`.
+quasi-conservative `Gamma` closure).
+
+With `mu > 0` (MUSCL and WENO5, no bodies; CPU and GPU) the two gases share
+μ and Pr = 0.72 and the temperature is T = p/ρ (same gas constant). The
+viscous flux takes the pressure of each cell from its own Γ = 1/(γ − 1)
+and the conductivity of a face is κ = μ (1 + Γ)/Pr = μ γ/((γ − 1) Pr) at
+the mean Γ of its two cells, so γ1 ≠ γ2 is fine. The ghosts of the `noslip`
+walls are built in the gas of their mirror cell. Gate `bc_wall` test 7
+(γ = 1.4 under γ = 5/3, 32 cells across): Couette flow, 9e-5 on T (order
+2.0; 1.2e-2 with the one-gas formulas); a heat flux through both layers,
+1e-3 (order 1 at most: the interface lies inside a cell). No diffusion of
+one gas into the other. See `cases/cavity_two_gas.ini`.
 
 With bodies: `solid_method = cutcell` (not the staircase mask), `rect`,
 `triangle` and `polygon` regions, fixed or moving (`velocity.N`, `spin.N`,
@@ -496,9 +507,9 @@ over 61000 steps (rounding). Limits:
   scheme itself is conservative: the same case in double precision drifts
   by 3e-15;
 - constant μ and Pr; the wall velocity and temperature are constants (no
-  law in time, no profile); with two gases both need the same γ = 1.4 (the
-  viscous flux and these ghosts take the temperature from the single-gas
-  law; the runner does not check it);
+  law in time, no profile); with two gases μ and Pr are those of both, the
+  temperature is p/ρ (same gas constant) and the conductivity that of the
+  gas next to the wall, cf. `[species]`;
 - on `backend = hybrid` these ghosts are filled on the CPU.
 
 **A blast that is still leaving: put the sides far away.** Once the front

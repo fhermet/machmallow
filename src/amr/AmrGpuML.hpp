@@ -368,6 +368,7 @@ public:
         fillPhysicalGhosts(b, 0);
         for (int j = 0; j < b.toty(); ++j)
             for (int i = 0; i < b.totx(); ++i) setS(bs, b, i, j);
+        baseScalarGhosts_(0); // as AmrML: ghosts of the sides, state included
         for (int pass = 1; pass < cfg_.maxLevels; ++pass) {
             regrid();
             for (int l = 1; l < cfg_.maxLevels; ++l)
@@ -430,7 +431,7 @@ public:
             // subcycled (its dt only halves per level).
             Real dtV = Euler2DGpu::viscousDtLimit(
                 cfl, b.dx / Real(1 << D), b.dy / Real(1 << D),
-                cfg_.mu / rhoMin);
+                cfg_.mu / rhoMin, coarse_.gammaMax());
             if (cfg_.subcycle) dtV *= Real(1 << D);
             dt = std::min(dt, dtV);
         }
@@ -659,10 +660,10 @@ private:
                         {qP_, sP_, xLP_, xRP_, yBP_, yTP_, fXP_, fYP_},
                         dt, pTot_ - 2, pTot_ - 2);
             encodePool_(cmd, l, fluxXYP_,
-                        {xLP_, xRP_, fXP_, qP_, FxP_, sFxP_, smaskP_},
+                        {xLP_, xRP_, fXP_, qP_, FxP_, sFxP_, smaskP_, sP_},
                         dt, nf_ + 1, nf_);
             encodePool_(cmd, l, fluxYYP_,
-                        {yBP_, yTP_, fYP_, qP_, FyP_, sFyP_, smaskP_},
+                        {yBP_, yTP_, fYP_, qP_, FyP_, sFyP_, smaskP_, sP_},
                         dt, nf_, nf_ + 1);
             encodePool_(cmd, l, updateYP_,
                         {qP_, sP_, FxP_, FyP_, sFxP_, sFyP_}, dt, nf_,

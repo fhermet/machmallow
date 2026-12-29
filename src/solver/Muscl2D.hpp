@@ -8,6 +8,7 @@
 #include "core/Grid.hpp"
 #include "numerics/Hllc.hpp"
 #include "numerics/Limiter.hpp"
+#include "physics/TwoGas.hpp" // toPrimG (viscous flux with two gases)
 
 #include <algorithm>
 #include <cmath>
@@ -32,6 +33,14 @@ inline Cons hllcFluxY(const Prim& L, const Prim& R) {
 
 inline Real heatConductivity(Real mu) {
     return mu * GAMMA / ((GAMMA - 1) * PRANDTL);
+}
+// The same for a gas of Gamma = 1 / (gamma - 1): k = mu cp / Pr with
+// cp = gamma / (gamma - 1) = 1 + Gamma (T = p / rho). Written from
+// heatConductivity so that the Metal kernels, which receive that value,
+// do the same arithmetic.
+inline constexpr Real KT_PER_CP = (GAMMA - 1) / GAMMA;
+inline Real heatConductivityG(Real mu, Real G) {
+    return heatConductivity(mu) * KT_PER_CP * (1 + G);
 }
 
 inline Real maxStableDt(const Grid& g, Real cfl, Real mu = 0) {
@@ -84,6 +93,11 @@ struct Scratch2D {
 // the face then carries the temperature that gives the wall its value:
 // 2 TW - T (isothermal, the mean is TW) or T + Q h / k (the difference
 // carries the flux Q into the gas). Only its temperature is read.
+// `Gm` (optional, size g.q.size()): two gases, Gamma = 1 / (gamma - 1) of
+// every cell, ghosts included. The temperature p / rho then takes the
+// pressure of each cell's own Gamma and the conductivity of a face is
+// mu (1 + Gamma) / Pr at the mean Gamma of its two cells (mu and Pr are
+// those of both gases). Not with bodies.
 // `ext` widens the face range by that many cells around the interior
 // (ext = 1: the faces of the 1-cell ghost ring, which the Hancock
 // predictor needs; the stencil then reaches 2 ghost layers, corners
@@ -91,8 +105,21 @@ struct Scratch2D {
 inline void addViscousFluxes(const Grid& g, std::vector<Cons>& Fx,
                              std::vector<Cons>& Fy, Real mu,
                              const std::uint8_t* solid = nullptr,
-                             int ext = 0, const WallHeat* walls = nullptr) {
+                             int ext = 0, const WallHeat* walls = nullptr,
+                             const Real* Gm = nullptr) {
     const Real kT = heatConductivity(mu);
+    // two gases: pressure from the Gamma of each cell, conductivity of the
+    // face from the mean Gamma of its two cells
+    const auto P = [&](int ii, int jj) {
+        const std::size_t id = g.idx(ii, jj);
+        return Gm != nullptr ? toPrimG(g.q[id], Gm[id]) : toPrim(g.q[id]);
+    };
+    const auto kF = [&](int ia, int ja, int ib, int jb) {
+        return Gm != nullptr
+                   ? heatConductivityG(mu, Real(0.5) * (Gm[g.idx(ia, ja)] +
+                                                        Gm[g.idx(ib, jb)]))
+                   : kT;
+    };
     const Real c23 = Real(2.0 / 3.0), c43 = Real(4.0 / 3.0);
     // mask 1 = body (no-slip ghost of the fluid cell); mask 2 = ghost cell
     // of a tight wall of the domain: its own values are the wall's (velocity,
@@ -120,17 +147,17 @@ inline void addViscousFluxes(const Grid& g, std::vector<Cons>& Fx,
         for (int i = NG - 1 - ext; i < NG + g.nx + ext; ++i) {
             const bool sl = sol(i, j), sr = sol(i + 1, j);
             if (sl && sr) continue; // no viscous flux across a solid wall
-            const Prim f00 = toPrim(g.at(i, j));
-            const Prim f10 = toPrim(g.at(i + 1, j));
+            const Prim f00 = P(i, j);
+            const Prim f10 = P(i + 1, j);
             const Prim refF = sl ? f10 : f00; // fluid cell at this face
             const Prim w00 = sl ? GH(i, j, f10, g.dx) : f00;
             const Prim w10 = sr ? GH(i + 1, j, f00, g.dx) : f10;
-            const Prim w0p = sol(i, j + 1) ? NS(refF) : toPrim(g.at(i, j + 1));
-            const Prim w0m = sol(i, j - 1) ? NS(refF) : toPrim(g.at(i, j - 1));
+            const Prim w0p = sol(i, j + 1) ? NS(refF) : P(i, j + 1);
+            const Prim w0m = sol(i, j - 1) ? NS(refF) : P(i, j - 1);
             const Prim w1p =
-                sol(i + 1, j + 1) ? NS(refF) : toPrim(g.at(i + 1, j + 1));
+                sol(i + 1, j + 1) ? NS(refF) : P(i + 1, j + 1);
             const Prim w1m =
-                sol(i + 1, j - 1) ? NS(refF) : toPrim(g.at(i + 1, j - 1));
+                sol(i + 1, j - 1) ? NS(refF) : P(i + 1, j - 1);
             const Real ux = (w10.u - w00.u) / g.dx;
             const Real vx = (w10.v - w00.v) / g.dx;
             const Real Tx =
@@ -146,24 +173,24 @@ inline void addViscousFluxes(const Grid& g, std::vector<Cons>& Fx,
             Cons& F = Fx[g.idx(i, j)];
             F.mx -= txx;
             F.my -= txy;
-            F.E -= ub * txx + vb * txy + kT * Tx;
+            F.E -= ub * txx + vb * txy + kF(i, j, i + 1, j) * Tx;
         }
 
     for (int j = NG - 1 - ext; j < NG + g.ny + ext; ++j) // y faces (i, j+1/2)
         for (int i = NG - ext; i < NG + g.nx + ext; ++i) {
             const bool sb = sol(i, j), st = sol(i, j + 1);
             if (sb && st) continue;
-            const Prim f00 = toPrim(g.at(i, j));
-            const Prim f01 = toPrim(g.at(i, j + 1));
+            const Prim f00 = P(i, j);
+            const Prim f01 = P(i, j + 1);
             const Prim refF = sb ? f01 : f00;
             const Prim w00 = sb ? GH(i, j, f01, g.dy) : f00;
             const Prim w01 = st ? GH(i, j + 1, f00, g.dy) : f01;
-            const Prim wp0 = sol(i + 1, j) ? NS(refF) : toPrim(g.at(i + 1, j));
-            const Prim wm0 = sol(i - 1, j) ? NS(refF) : toPrim(g.at(i - 1, j));
+            const Prim wp0 = sol(i + 1, j) ? NS(refF) : P(i + 1, j);
+            const Prim wm0 = sol(i - 1, j) ? NS(refF) : P(i - 1, j);
             const Prim wp1 =
-                sol(i + 1, j + 1) ? NS(refF) : toPrim(g.at(i + 1, j + 1));
+                sol(i + 1, j + 1) ? NS(refF) : P(i + 1, j + 1);
             const Prim wm1 =
-                sol(i - 1, j + 1) ? NS(refF) : toPrim(g.at(i - 1, j + 1));
+                sol(i - 1, j + 1) ? NS(refF) : P(i - 1, j + 1);
             const Real uy = (w01.u - w00.u) / g.dy;
             const Real vy = (w01.v - w00.v) / g.dy;
             const Real Ty =
@@ -179,7 +206,7 @@ inline void addViscousFluxes(const Grid& g, std::vector<Cons>& Fx,
             Cons& F = Fy[g.idx(i, j)];
             F.mx -= txy;
             F.my -= tyy;
-            F.E -= ub * txy + vb * tyy + kT * Ty;
+            F.E -= ub * txy + vb * tyy + kF(i, j, i, j + 1) * Ty;
         }
 }
 

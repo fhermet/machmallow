@@ -37,8 +37,10 @@ struct ScratchY {
     }
 };
 
+// `gamMax`: the larger gamma of the two gases (thermal diffusivity
+// mu gamma / (Pr rho) in the viscous limit).
 inline Real maxStableDtY(const Grid& g, const std::vector<Real>& Gm,
-                         Real cfl, Real mu = 0) {
+                         Real cfl, Real mu = 0, Real gamMax = GAMMA) {
     Real sx = 0, sy = 0, rhoMin = Real(1e30);
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i) {
@@ -52,7 +54,7 @@ inline Real maxStableDtY(const Grid& g, const std::vector<Real>& Gm,
     Real dt = cfl * std::min(g.dx / sx, g.dy / sy);
     if (mu > 0) {
         const Real nuEff = (mu / rhoMin) *
-                           std::max(Real(4.0 / 3.0), GAMMA / PRANDTL);
+                           std::max(Real(4.0 / 3.0), gamMax / PRANDTL);
         dt = std::min(dt, cfl * Real(0.5) /
                               (nuEff * (1 / (g.dx * g.dx) +
                                         1 / (g.dy * g.dy))));
@@ -93,7 +95,7 @@ inline void step2DY(Grid& g, std::vector<Real>& phi,
     if (mu > 0) {
         s.Vx.assign(g.q.size(), Cons{0, 0, 0, 0});
         s.Vy.assign(g.q.size(), Cons{0, 0, 0, 0});
-        addViscousFluxes(g, s.Vx, s.Vy, mu, nullptr, 1);
+        addViscousFluxes(g, s.Vx, s.Vy, mu, nullptr, 1, nullptr, Gm.data());
     }
     const Real idx = Real(1) / g.dx, idy = Real(1) / g.dy;
 
