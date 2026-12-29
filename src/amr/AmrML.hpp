@@ -925,7 +925,8 @@ private:
                                       o2 ? u.grad : nullptr,
                                       withTightSides(u.sides,
                                                      cfg_.tightSides),
-                                      u.Fx, u.Fy, u.Fpx, u.Fpy, dS, pw);
+                                      u.Fx, u.Fy, u.Fpx, u.Fpy, dS, pw,
+                                      cfg_.mu);
                     moving::injectG(*u.g, *u.phi, *u.Gm, gas_, u.s->M, geo,
                                     o2 ? u.grad : nullptr, u.s->inj,
                                     injectState, injectY, d, dS);

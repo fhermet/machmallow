@@ -1,6 +1,7 @@
 // Two gases with moving cut cells — the two-gas model of Muscl2DSpecies.hpp
 // (phi = rho*Y conserved, EOS closed on an ADVECTED Gamma = 1/(gamma-1))
-// written on the moving cut-cell balance of CutCellMoving.hpp. Euler only.
+// written on the moving cut-cell balance of CutCellMoving.hpp, viscous terms
+// included (mu > 0: cf. rateG).
 //
 //   phi   : a conserved quantity like the mass. Its face flux is the HLLC
 //           mass flux times the upwinded face Y, nothing crosses a wall, an
@@ -181,8 +182,14 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
                                unsigned physSides, std::vector<Cons>* Fx,
                                std::vector<Cons>* Fy, std::vector<Real>* Fpx,
                                std::vector<Real>* Fpy, std::vector<Cons>& dS,
-                               double& power) {
+                               double& power, Real mu = 0) {
     const bool o2 = gradIn != nullptr;
+    // mu > 0 (needs the gradients): the viscous terms of moving::rate, with
+    // the pressure of each cell's own Gamma and the conductivity
+    // mu (1 + Gamma) / Pr of the gas (mean Gamma of the two cells of a face,
+    // Gamma of the cell at the wall); nothing for phi and Gamma
+    const bool visc = mu > 0 && o2;
+    const Real c23 = Real(2.0 / 3.0), c43 = Real(4.0 / 3.0);
     const Real dx = g.dx, dy = g.dy, tiny = Real(1e-9);
     const Real hx = Real(0.5) * dx, hy = Real(0.5) * dy;
     const ScalarBounds B(gas);
@@ -260,6 +267,35 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
         }
         const Real fp = f.rho * (f.rho > 0 ? YL : YR);
         const Real s = al * ss, Gf = ss > 0 ? GL : GR;
+        if (visc) { // Stokes + Fourier (as moving::rate)
+            const Prim a0 = toPrimG(g.q[a], Gm[a]), a1 = toPrimG(g.q[b], Gm[b]);
+            const PrimGrad& ga = (*gradIn)[a];
+            const PrimGrad& gb = (*gradIn)[b];
+            const Real kT = heatConductivityG(mu, Real(0.5) * (Gm[a] + Gm[b]));
+            const Real ub = Real(0.5) * (a0.u + a1.u);
+            const Real vb = Real(0.5) * (a0.v + a1.v);
+            if (di) {
+                const Real ux = (a1.u - a0.u) / dx, vx = (a1.v - a0.v) / dx;
+                const Real uy = Real(0.5) * (ga.dy.u + gb.dy.u);
+                const Real vy = Real(0.5) * (ga.dy.v + gb.dy.v);
+                const Real txx = mu * (c43 * ux - c23 * vy);
+                const Real txy = mu * (uy + vx);
+                const Real Tx = (a1.p / a1.rho - a0.p / a0.rho) / dx;
+                f.mx -= al * txx;
+                f.my -= al * txy;
+                f.E -= al * (ub * txx + vb * txy + kT * Tx);
+            } else {
+                const Real uy = (a1.u - a0.u) / dy, vy = (a1.v - a0.v) / dy;
+                const Real ux = Real(0.5) * (ga.dx.u + gb.dx.u);
+                const Real vx = Real(0.5) * (ga.dx.v + gb.dx.v);
+                const Real txy = mu * (uy + vx);
+                const Real tyy = mu * (c43 * vy - c23 * ux);
+                const Real Ty = (a1.p / a1.rho - a0.p / a0.rho) / dy;
+                f.mx -= al * txy;
+                f.my -= al * tyy;
+                f.E -= al * (ub * txy + vb * tyy + kT * Ty);
+            }
+        }
         if (F) (*F)[a] = f;
         if (Fp) (*Fp)[a] = fp;
         dU[a] = dU[a] - f;
@@ -307,11 +343,35 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
             const Prim w = cut ? state(i, j, m.eb.cx - g.xc(i),
                                        m.eb.cy - g.yc(j))
                                : toPrimG(g.q[id], Gm[id]);
-            const Cons f = Real(A) * ebMovingWallFluxG(w, nox, noy, M.wx[id],
-                                                       M.wy[id],
-                                                       1 + 1 / Gm[id]);
+            const Real wx = M.wx[id], wy = M.wy[id];
+            Cons fw = ebMovingWallFluxG(w, nox, noy, wx, wy, 1 + 1 / Gm[id]);
+            Real heat = 0; // heat flux from the gas to the wall
+            if (visc) { // no-slip traction, its work, thermal option
+                const Real ox = m.eb.cx - g.xc(i), oy = m.eb.cy - g.yc(j);
+                const Real dn = cut ? wallProbeDistance(ox, oy, -nox, -noy, dx)
+                                    : Real(0.5) * dx;
+                const Prim wp = cut ? state(i, j, ox - dn * nox, oy - dn * noy)
+                                    : w;
+                const Real ru = wp.u - wx, rv = wp.v - wy;
+                const Real rn = ru * nox + rv * noy;
+                const Real tx = mu * (ru - rn * nox) / dn;
+                const Real ty = mu * (rv - rn * noy) / dn;
+                fw.mx += tx;
+                fw.my += ty;
+                fw.E += tx * wx + ty * wy;
+                if (!M.wall.empty()) {
+                    const WallHeat& h = M.wall[id];
+                    if (h.kind == 1)
+                        heat = heatConductivityG(mu, Gm[id]) *
+                               (wp.p / wp.rho - h.value) / dn;
+                    else if (h.kind == 2)
+                        heat = -h.value;
+                }
+            }
+            const Cons f = Real(A) * fw;
             dU[id] = dU[id] - f;
             power -= double(f.E);
+            dU[id].E -= Real(A) * heat;
             // Gamma times the volume the wall frees (see the header)
             dS[id].mx += Gm[id] * Real(A) * (M.wx[id] * nox + M.wy[id] * noy);
         }

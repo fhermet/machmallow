@@ -29,6 +29,11 @@
 //        u = U (1 - eta),  T = T1 + (T2 - T1) eta + mu U^2 eta (1 - eta) / 2k
 //      and with the flux Q on the sliding wall:
 //        T = T2 + (Q L (1 - eta) + mu U^2 (1 - eta^2) / 2) / k.
+//   8. test 7 with TWO GASES (the two-gas cut cells are the moving path):
+//      gas 2 (gamma 5/3) alone, same solution with its conductivity
+//      mu (1 + Gamma) / Pr; then gas 1 (gamma 1.4) under gas 2: the heat
+//      flux k T' is continuous across the interface, which settles where
+//      both layers keep their mass (cf. twoLayers).
 //
 // Witness: the same bodies left adiabatic.
 
@@ -161,8 +166,12 @@ Flat flat(const std::string& walls, int ny, double tEnd, int levels,
 struct Slide {
     double eT = 0, eU = 0, vmax = 0;
 };
+// `gam2` > 0: two gases, gas 1 (gamma 1.4) below `ym` and gas 2 (gamma
+// `gam2`) above, both at rest at p = 1 and T = 1 (ym < 0: gas 2 only).
+constexpr double YM = 0.5625; // on a cell face at ny = 16 and 32
 Slide slide(const std::string& walls, int ny, double tEnd, double U,
-            const std::function<double(double)>& exactT, int levels = 1) {
+            const std::function<double(double)>& exactT, int levels = 1,
+            double gam2 = 0, double ym = YM) {
     const int nx = 8;
     const CaseDef cd = parse(
         "mu = " + std::to_string(MU) + "\n[domain]\nx0 = 0\nx1 = " +
@@ -182,6 +191,8 @@ Slide slide(const std::string& walls, int ny, double tEnd, double U,
     a.periodicX = true;
     a.mu = Real(MU);
     a.cutCell = a.cutCellO2 = true;
+    a.species = gam2 > 0;
+    if (gam2 > 0) a.gamma2 = Real(gam2);
     AmrML amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, a);
     amr.fillPhysicalGhosts = [&cd](Grid& g, double t) { cd.fillGhosts(g, t); };
     amr.fillPatchPhysical = [&cd](Grid& g, double t, unsigned s) {
@@ -189,7 +200,17 @@ Slide slide(const std::string& walls, int ny, double tEnd, double U,
     };
     amr.bodiesAt = [&cd](double t) { return cd.bodiesAt(t); };
     amr.bodyWalls = cd.wallOfBodies();
-    amr.init([](Real, Real) { return toCons(Prim{1, 0, 0, 1}); });
+    if (gam2 > 0) {
+        const GasPair gp{Real(1.4), Real(gam2)};
+        const auto icY = [ym](Real, Real y) {
+            return y > Real(ym) ? Real(1) : Real(0);
+        };
+        amr.init([&](Real x, Real y) {
+                     return toConsG(Prim{1, 0, 0, 1}, gp.Gamma(icY(x, y)));
+                 }, icY);
+    } else {
+        amr.init([](Real, Real) { return toCons(Prim{1, 0, 0, 1}); });
+    }
     double t = 0;
     while (t < tEnd * (1 - 1e-9)) {
         const Real dt =
@@ -204,7 +225,9 @@ Slide slide(const std::string& walls, int ny, double tEnd, double U,
         const double y = double(b.yc(j));
         if (y - dy / 2 < YA || y + dy / 2 > YB) continue; // full cells only
         for (int i = NG; i < NG + nx; ++i) {
-            const Prim w = toPrim(b.at(i, j));
+            const Prim w = gam2 > 0 ? toPrimG(b.at(i, j),
+                                              amr.baseGm()[b.idx(i, j)])
+                                    : toPrim(b.at(i, j));
             o.eT = std::max(o.eT,
                             std::fabs(double(w.p) / double(w.rho) - exactT(y)));
             o.eU = std::max(o.eU, std::fabs(double(w.u) - U * (YB - y) /
@@ -213,6 +236,57 @@ Slide slide(const std::string& walls, int ny, double tEnd, double U,
         }
     }
     return o;
+}
+
+// Test 8: steady temperature between the sliding wall (YA, speed U) and the
+// wall at rest (YB, temperature TB) through two layers of conductivities k1
+// (below the interface yi) and k2. The heat flux is k T' = c - s (y - YA),
+// s = mu U^2 / L^2. `TA` >= 0: temperature of the sliding wall (it gives c);
+// < 0: the flux Q = -TA enters there (c = -Q). yi is where the two layers
+// keep the mass they had at rest (thicknesses YM - YA and YB - YM at the
+// same density) under one pressure: found by bisection.
+std::function<double(double)> twoLayers(double k1, double k2, double U,
+                                        double TA, double TB, double* yiOut) {
+    const double L = YB - YA, s = MU * U * U / (L * L);
+    const auto solve = [=](double yi, double& c) {
+        // I(a, b) = int_a^b (c - s (y - YA)) dy = c (b - a) - s J(a, b)
+        const auto J = [=](double a, double b) {
+            return ((b - YA) * (b - YA) - (a - YA) * (a - YA)) / 2;
+        };
+        if (TA >= 0)
+            c = (TB - TA + s * (J(yi, YB) / k2 + J(YA, yi) / k1)) /
+                ((YB - yi) / k2 + (yi - YA) / k1);
+        else
+            c = TA;
+        const double cc = c;
+        return [=](double y) {
+            const auto I = [=](double a, double b) {
+                return cc * (b - a) - s * J(a, b);
+            };
+            return y > yi ? TB - I(y, YB) / k2
+                          : TB - I(yi, YB) / k2 - I(y, yi) / k1;
+        };
+    };
+    const auto ratio = [&](double yi) { // mass below / mass above
+        double c = 0;
+        const auto T = solve(yi, c);
+        const auto mass = [&](double a, double b) {
+            const int n = 400;
+            double m = 0;
+            for (int k = 0; k < n; ++k)
+                m += (b - a) / n / T(a + (k + 0.5) * (b - a) / n);
+            return m;
+        };
+        return mass(YA, yi) / mass(yi, YB);
+    };
+    double lo = YA + 0.01, hi = YB - 0.01;
+    for (int it = 0; it < 60; ++it) {
+        const double m = 0.5 * (lo + hi);
+        (ratio(m) < (YM - YA) / (YB - YM) ? lo : hi) = m;
+    }
+    double c = 0;
+    if (yiOut) *yiOut = 0.5 * (lo + hi);
+    return solve(0.5 * (lo + hi), c);
 }
 
 // A disk of diameter 0.4 at T = 1.5 in a unit square with sides at T = 1.
@@ -401,12 +475,55 @@ int main() {
     ok = ok && m2.eT < 5e-4 && mq.eT < 5e-4 && m2.eU < 5e-4 && ord7 > 1.5 &&
          m0.eT > 20 * m2.eT && ml.eT < m1.eT;
 
+    // ---- 8. two gases --------------------------------------------------------
+    {
+        const double G2 = 5.0 / 3.0;
+        const double k2 = MU * G2 / ((G2 - 1) * double(PRANDTL));
+        double yiT = 0, yiQ = 0;
+        const auto T8 = twoLayers(KT, k2, U, 1.5, 1, &yiT);
+        const auto T8q = twoLayers(KT, k2, U, -Q, 1, &yiQ);
+        const Slide a1 = slide(w1, 16, 10, U, T8, 1, G2);
+        const Slide a2 = slide(w1, 32, 10, U, T8, 1, G2);
+        const Slide aq = slide("wall.1 = flux 0.05\nwall.2 = T 1\n", 32, 25,
+                               U, T8q, 1, G2);
+        const Slide al = slide(w1, 16, 10, U, T8, 2, G2);
+        // the one-gas solution, for the record
+        const Slide a0 = slide(w1, 32, 10, U, T7, 1, G2);
+        // gas 2 alone: the solution of test 7 with its conductivity, and no
+        // interface to limit the order
+        const auto T8u = [&](double y) {
+            return 1.5 - 0.5 * eta(y) +
+                   MU * U * U * eta(y) * (1 - eta(y)) / (2 * k2);
+        };
+        const Slide u1 = slide(w1, 16, 10, U, T8u, 1, G2, -1);
+        const Slide u2 = slide(w1, 32, 10, U, T8u, 1, G2, -1);
+        const double ord8 = std::log2(u1.eT / u2.eT);
+        std::printf("8. test 7 with two gases (gamma 1.4 and 5/3: k = %.4f "
+                    "and %.4f)\n   gas 2 alone, T 1.5 / T 1: error on T "
+                    "%.2e (ny = 16), %.2e (ny = 32), order %.2f; on u "
+                    "%.2e\n   gas 1 below y = %.4f, gas 2 above (the "
+                    "interface settles at %.4f, inside a cell: order 1 at "
+                    "most): error on T %.2e (ny = 16), %.2e (ny = 32); on u "
+                    "%.2e; largest |v| %.1e; against the one-gas solution "
+                    "%.2e\n   flux %.2f on the sliding body / T 1 "
+                    "(interface at %.4f), ny = 32, t = 25: error on T "
+                    "%.2e, on u %.2e\n   2 subcycled levels, ny = 16: "
+                    "error on T %.2e\n", KT, k2, u1.eT, u2.eT, ord8, u2.eU,
+                    YM, yiT, a1.eT, a2.eT, a2.eU, a2.vmax, a0.eT, Q, yiQ,
+                    aq.eT, aq.eU, al.eT);
+        ok = ok && u2.eT < 5e-4 && ord8 > 1.5 && u2.eU < 5e-4 &&
+             a2.eT < 4e-3 && a2.eT < a1.eT && aq.eT < 2e-3 &&
+             a2.eU < 5e-4 && a0.eT > 5 * a2.eT && al.eT < a1.eT;
+    }
+
     std::printf("gates: error on T 3e-4 at ny = 32 (tests 1 and 2), order > "
                 "1.5, gas at rest to 1e-3, the option matters (20 times), "
                 "better on 2 levels than on one, shape factor to 2%%, steady "
                 "to 1e-6; staircase: error on T 1e-4 on one level, 4e-4 on "
                 "two with order > 1.5, disk within 5%% of the cut cells; "
                 "moving: error on T and u 5e-4 at ny = 32, order > 1.5, "
-                "better on 2 levels\n%s\n", ok ? "PASS" : "FAIL");
+                "better on 2 levels; two gases: the same for gas 2 alone, "
+                "layers: T 4e-3 (2e-3 with the flux), 5 times better than "
+                "the one-gas solution, better on 2 levels\n%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

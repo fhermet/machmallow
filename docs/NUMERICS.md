@@ -139,7 +139,7 @@ with conductivity $\kappa = \dfrac{\mu\,\gamma}{(\gamma-1)\,\mathrm{Pr}}$
 (Pr = 0.72). With two gases (same $\mu$, Pr and gas constant, $T = p/\rho$)
 the pressure of each cell comes from its own $\Gamma = 1/(\gamma-1)$ and a
 face takes $\kappa = \mu\,(1+\Gamma_f)/\mathrm{Pr}$ at the mean $\Gamma_f$
-of its two cells; the viscous time-step limit uses the larger $\gamma$. Face gradients use **2nd-order central differences** (2-point
+of its two cells; the viscous time-step limit uses the larger $\gamma$. The two-gas cut-cell balance does the same on its faces, and its no-slip walls take the conductivity of the gas of the cell for their thermal option. Face gradients use **2nd-order central differences** (2-point
 normal, 4-point average for transverse) — hence a viscous operator of **order
 2** regardless of the inviscid scheme (verified by MMS, see §11). In the
 MUSCL-Hancock steps the t^n viscous divergence also enters the predictor
