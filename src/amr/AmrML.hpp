@@ -1588,10 +1588,16 @@ private:
     void stepLevel_(int l, Real dt) {
         if (cutCellOn_()) { advanceCutLevel_(l, dt); return; }
         if (l == 0) {
-            if (cfg_.species)
+            if (cfg_.species) {
                 step2DY(base, basePhi_, baseGm_, dt, scratchYB_, gas_,
                         cfg_.mu, coarseSolid_(), tr_());
-            else
+                if (cfg_.reflux && cfg_.maxLevels > 1) { // Gamma registers
+                    baseFg_.sgx = scratchYB_.Fgx;
+                    baseFg_.sgy = scratchYB_.Fgy;
+                    baseFg_.sx = scratchYB_.Ssx;
+                    baseFg_.sy = scratchYB_.Ssy;
+                }
+            } else
                 step2D(base, dt, scratchB_, cfg_.mu, cfg_.gx, cfg_.gy,
                        coarseSolid_(), nullptr,
                        cfg_.bodyWalls);
@@ -1605,6 +1611,12 @@ private:
                 p.Fy = scratchY_.Fy;
                 p.Fpx = scratchY_.Fpx;
                 p.Fpy = scratchY_.Fpy;
+                if (cfg_.reflux) { // Gamma registers
+                    p.Fg.sgx = scratchY_.Fgx;
+                    p.Fg.sgy = scratchY_.Fgy;
+                    p.Fg.sx = scratchY_.Ssx;
+                    p.Fg.sy = scratchY_.Ssy;
+                }
             } else {
                 step2D(p.grid, dt, scratch_, cfg_.mu, cfg_.gx, cfg_.gy,
                        psolid_(p), nullptr,
@@ -1673,8 +1685,8 @@ private:
                 std::vector<Cons>& u0, std::vector<Real>& phi0,
                 std::vector<Real>& Gm0, std::vector<Cons>& Fxa,
                 std::vector<Cons>& Fya, std::vector<Real>& Fpxa,
-                std::vector<Real>& Fpya, const St& st, bool first,
-                const std::uint8_t* wall) {
+                std::vector<Real>& Fpya, moving::GammaFaces& Fga,
+                const St& st, bool first, const std::uint8_t* wall) {
                 if (first) {
                     u0 = g.q;
                     phi0 = phi;
@@ -1683,6 +1695,10 @@ private:
                     Fya.assign(g.q.size(), Cons{});
                     Fpxa.assign(g.q.size(), Real(0));
                     Fpya.assign(g.q.size(), Real(0));
+                    Fga.sgx.assign(g.q.size(), Real(0));
+                    Fga.sgy.assign(g.q.size(), Real(0));
+                    Fga.sx.assign(g.q.size(), Real(0));
+                    Fga.sy.assign(g.q.size(), Real(0));
                 }
                 wenoFluxesY(g, phi, Gm, scratchWY_, gas_, cfg_.mu, wall,
                             tr_());
@@ -1695,6 +1711,10 @@ private:
                         Fya[id] += st.w * w.Fy[id];
                         Fpxa[id] += st.w * w.Fpx[id];
                         Fpya[id] += st.w * w.Fpy[id];
+                        Fga.sgx[id] += st.w * w.Fgx[id];
+                        Fga.sgy[id] += st.w * w.Fgy[id];
+                        Fga.sx[id] += st.w * w.Ssx[id];
+                        Fga.sy[id] += st.w * w.Ssy[id];
                     }
                 for (int j = NG; j < NG + g.ny; ++j)
                     for (int i = NG; i < NG + g.nx; ++i) {
@@ -1736,13 +1756,13 @@ private:
             if (cfg_.species) {
                 if (l == 0)
                     stageGridY(base, basePhi_, baseGm_, rkB0_, rkPhiB0_,
-                               rkGmB0_, wFxB_, wFyB_, wFpxB_, wFpyB_, st,
-                               s == 0, coarseSolid_());
+                               rkGmB0_, wFxB_, wFyB_, wFpxB_, wFpyB_,
+                               baseFg_, st, s == 0, coarseSolid_());
                 else
                     for (Patch& p : lvls_[l - 1].patches)
                         stageGridY(p.grid, p.phi, p.Gmf, p.rk0, p.rkPhi0,
-                                   p.rkGm0, p.Fx, p.Fy, p.Fpx, p.Fpy, st,
-                                   s == 0, psolid_(p));
+                                   p.rkGm0, p.Fx, p.Fy, p.Fpx, p.Fpy, p.Fg,
+                                   st, s == 0, psolid_(p));
             } else if (l == 0) {
                 stageGrid(base, rkB0_, wFxB_, wFyB_, st, s == 0,
                           coarseSolid_());
@@ -1926,6 +1946,16 @@ private:
         }
         cutRefluxCorrScal_(pc, *pc.Gm, geo, sg - G * s, dt);
     }
+    // The same without bodies (step2DY, WENO5 + RK3): `sg`, `s` are the
+    // s Gf and s per unit length of the face(s), `lam` = dt / dx signed as
+    // the correction of the species mass is.
+    void refluxGm_(ParentCell& pc, Real sg, Real s, Real lam) {
+        if (!pc.Fg || pc.Fg->sx.empty()) return;
+        const std::size_t id = pc.g->idx(pc.li, pc.lj);
+        Real G = (*pc.Gm)[id];
+        if (pc.Gm0 && pc.Gm0->size() == pc.Gm->size()) G = (*pc.Gm0)[id];
+        (*pc.Gm)[id] += lam * (sg - G * s);
+    }
     void cutRefluxCorrScal_(ParentCell& pc, std::vector<Real>& phi,
                             const cutcell::Geometry& geo, Real dflux,
                             Real dt) {
@@ -2085,6 +2115,17 @@ private:
                                 lam *
                                 (*pc.Fpy)[pc.g->idx(pc.li, pc.lj - 1)];
                     }
+                    if (pc.phi && pc.Fg && !pc.Fg->sx.empty()) {
+                        const moving::GammaFaces& R = *pc.Fg;
+                        const std::size_t k =
+                            dir == 0   ? pc.g->idx(pc.li, pc.lj)
+                            : dir == 1 ? pc.g->idx(pc.li - 1, pc.lj)
+                            : dir == 2 ? pc.g->idx(pc.li, pc.lj)
+                                       : pc.g->idx(pc.li, pc.lj - 1);
+                        refluxGm_(pc, dir < 2 ? R.sgx[k] : R.sgy[k],
+                                  dir < 2 ? R.sx[k] : R.sy[k],
+                                  (dir == 0 || dir == 2) ? lam : -lam);
+                    }
                 }
             }
     }
@@ -2174,6 +2215,23 @@ private:
                              p.grid.idx(NG + 2 * r + 1, NG + nf_ - 1));
                     const std::size_t pid =
                         std::size_t(pc.lj) * pc.g->totx() + pc.li;
+                    if (cfg_.species && !p.Fg.sx.empty()) {
+                        const std::size_t a =
+                            dir == 0   ? p.grid.idx(NG - 1, NG + 2 * r)
+                            : dir == 1 ? p.grid.idx(NG + nf_ - 1, NG + 2 * r)
+                            : dir == 2 ? p.grid.idx(NG + 2 * r, NG - 1)
+                                       : p.grid.idx(NG + 2 * r, NG + nf_ - 1);
+                        const std::size_t b =
+                            a + (dir < 2 ? std::size_t(p.grid.totx()) : 1);
+                        const Real sg =
+                            Real(0.5) * (dir < 2 ? p.Fg.sgx[a] + p.Fg.sgx[b]
+                                                 : p.Fg.sgy[a] + p.Fg.sgy[b]);
+                        const Real ss =
+                            Real(0.5) * (dir < 2 ? p.Fg.sx[a] + p.Fg.sx[b]
+                                                 : p.Fg.sy[a] + p.Fg.sy[b]);
+                        refluxGm_(pc, sg, ss,
+                                  (dir == 0 || dir == 2) ? -lam : lam);
+                    }
                     if (dir == 0 || dir == 2) {
                         pc.g->at(pc.li, pc.lj) -= lam * ff;
                         if (pc.phi) (*pc.phi)[pid] -= lam * fp;

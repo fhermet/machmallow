@@ -9,6 +9,8 @@
 //      over/undershoot beyond the exact extrema
 //   3. isentropic vortex transport: L1 order at fixed CFL and the
 //      head-to-head dissipation ratio vs MUSCL at the same resolution
+//   9. reflux of Gamma (two gases, AMR): an interface in a uniform flow
+//      keeps on 3 subcycled levels the pressure it has on one level
 
 #include "amr/AmrML.hpp"
 #include "core/Boundary.hpp"
@@ -574,6 +576,82 @@ bool gate5_sodAmr() {
     return eW < 2 * eM && driftW < 2e-5;
 }
 
+// Reflux of Gamma at the coarse-fine interfaces (AmrML::refluxGm_): a slab
+// of gas 2 carried in a uniform diagonal flow, doubly periodic. Gamma is
+// advected, not conserved: with the energy of the uncovered coarse cells
+// refluxed and Gamma not, the pressure is off where the tails of the WENO
+// profile reach the edge of the refined band (8.3e-5 on 3 subcycled
+// levels, against 2.0e-5 on one level). Returns max |p - 1| over the run.
+double interfaceRun(int levels, std::size_t& fine) {
+    const int N = 32, BC = 4;
+    const double T = 0.5, wx = 0.4, wy = 0.25;
+    const GasPair gas{Real(1.4), Real(1.2)};
+    AmrConfig cfg;
+    cfg.blockC = BC;
+    cfg.maxLevels = levels;
+    cfg.reflux = true;
+    cfg.subcycle = true;
+    cfg.regridEvery = 2;
+    cfg.tagThreshold = Real(0.05);
+    cfg.weno = true;
+    cfg.species = true;
+    cfg.gamma1 = Real(1.4);
+    cfg.gamma2 = Real(1.2);
+    cfg.periodicX = cfg.periodicY = true;
+    AmrML amr(N, N, 0, 0, 1, 1, cfg);
+    amr.fillPhysicalGhosts = [](Grid& g, double) { fillPeriodic(g); };
+    amr.fillPatchPhysical = [](Grid&, double, unsigned) {};
+    const auto Yat = [](Real x, Real) {
+        return x > Real(0.5) && x < Real(0.9) ? Real(1) : Real(0);
+    };
+    amr.init(
+        [&](Real x, Real y) {
+            const Real Y = Yat(x, y);
+            return toConsG({Y > 0 ? Real(0.5) : Real(1), Real(wx), Real(wy), 1},
+                           gas.Gamma(Y));
+        },
+        Yat);
+    double t = 0, pErr = 0;
+    fine = 0;
+    while (t < T - 1e-12) {
+        Real dt = amr.maxStableDtAll(CFL);
+        if (t + double(dt) > T) dt = Real(T - t);
+        amr.step(dt, t);
+        t += double(dt);
+        const int nf = amr.fineCells(), L = amr.numLevels();
+        const auto see = [&](const Grid& g, const std::vector<Real>& Gm,
+                             int i, int j) {
+            const Prim q = toPrimG(g.at(i, j), Gm[g.idx(i, j)]);
+            pErr = std::max(pErr, std::fabs(double(q.p) - 1));
+        };
+        for (int j = 0; j < N; ++j)
+            for (int i = 0; i < N; ++i)
+                if (L < 2 || !amr.covered(1, i / BC, j / BC))
+                    see(amr.base, amr.baseGm(), NG + i, NG + j);
+        for (int l = 1; l < L; ++l)
+            for (const AmrML::Patch& p : amr.level(l).patches)
+                for (int j = 0; j < nf; ++j)
+                    for (int i = 0; i < nf; ++i) {
+                        const int gi = 2 * p.ci0 + i, gj = 2 * p.cj0 + j;
+                        if (l < L - 1 && amr.covered(l + 1, gi / BC, gj / BC))
+                            continue;
+                        see(p.grid, p.Gmf, NG + i, NG + j);
+                    }
+        if (levels > 1) fine = std::max(fine, amr.patchCount(levels - 1));
+    }
+    return pErr;
+}
+bool gate9_gammaReflux() {
+    std::size_t f1 = 0, f3 = 0;
+    const double p1 = interfaceRun(1, f1), p3 = interfaceRun(3, f3);
+    std::printf("gate 9 — two-gas interface in a uniform flow, WENO5: max "
+                "|p - 1| %.2e on one level, %.2e on 3 subcycled levels "
+                "(gates: < 1.5 times the one-level figure, < 4e-5), up to "
+                "%zu finest patches\n",
+                p1, p3, f3);
+    return p3 < 1.5 * p1 && p3 < 4e-5 && f3 > 0;
+}
+
 } // namespace
 
 int main() {
@@ -586,6 +664,7 @@ int main() {
     ok = gate6_viscousShear() && ok;
     ok = gate7_twoGasUniform() && ok;
     ok = gate8_twoGasAmr() && ok;
+    ok = gate9_gammaReflux() && ok;
     std::printf(ok ? "PASS\n" : "FAIL\n");
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -1255,10 +1255,23 @@ private:
         const Cons *Fx, *Fy;
         int totx, li, lj;
         // two-gas fields (null when species disabled); the scalar flux
-        // arrays are packed (Fp, Ss, Fg, 0) and only .rho is refluxed
+        // arrays are packed (Fp, Ss, Fg, 0): .rho refluxes the species
+        // mass, .mx and .my the advected Gamma (AmrML::refluxGm_)
         PhiG* sc = nullptr;
         const Cons *sFx = nullptr, *sFy = nullptr;
+        const PhiG* sc0 = nullptr; // scalars at the start of the step
     };
+    // Reflux of Gamma, advected and not conserved: a face of contact speed
+    // Ss and of Gamma flux Fg gives -+ lam (Fg - Gamma Ss) to its cells.
+    // The energy of the uncovered coarse cell being refluxed, its Gamma
+    // must be as well, or the pressure is off where the fine faces do not
+    // carry the Gamma of the coarse face. `r`: the register of the face (or
+    // the mean of the fine ones); Gamma of the start of the coarse step.
+    static void refluxGm_(ParentCell& pc, const Cons& r, Real lam) {
+        const std::size_t id = std::size_t(pc.lj) * pc.totx + pc.li;
+        const Real G = pc.sc0 ? pc.sc0[id].G : pc.sc[id].G;
+        pc.sc[id].G += lam * (r.my - G * r.mx);
+    }
     ParentCell parentCell_(int lp, int cg, int cgj) {
         if (lp == 0) {
             const GridRef b = coarseRef();
@@ -1270,6 +1283,9 @@ private:
                 pc.sc = baseS();
                 pc.sFx = cfg_.weno ? coarse_.sfxA() : coarse_.sfx();
                 pc.sFy = cfg_.weno ? coarse_.sfyA() : coarse_.sfy();
+                if (baseOldS_.size() ==
+                    std::size_t(b.totx()) * std::size_t(b.toty()))
+                    pc.sc0 = baseOldS_.data();
             }
             return pc;
         }
@@ -1285,6 +1301,8 @@ private:
             pc.sc = sOf(*Q);
             pc.sFx = sfxOf_(*Q);
             pc.sFy = sfyOf_(*Q);
+            if (Q->sold.size() == std::size_t(stride_))
+                pc.sc0 = Q->sold.data();
         }
         return pc;
     }
@@ -1356,20 +1374,30 @@ private:
                         : nullptr;
                     if (dir == 0) {
                         cell += lam * pc.Fx[fid(pc.li, pc.lj)];
-                        if (ph)
+                        if (ph) {
                             *ph += lam * pc.sFx[fid(pc.li, pc.lj)].rho;
+                            refluxGm_(pc, pc.sFx[fid(pc.li, pc.lj)], lam);
+                        }
                     } else if (dir == 1) {
                         cell -= lam * pc.Fx[fid(pc.li - 1, pc.lj)];
-                        if (ph)
+                        if (ph) {
                             *ph -= lam * pc.sFx[fid(pc.li - 1, pc.lj)].rho;
+                            refluxGm_(pc, pc.sFx[fid(pc.li - 1, pc.lj)],
+                                      -lam);
+                        }
                     } else if (dir == 2) {
                         cell += lam * pc.Fy[fid(pc.li, pc.lj)];
-                        if (ph)
+                        if (ph) {
                             *ph += lam * pc.sFy[fid(pc.li, pc.lj)].rho;
+                            refluxGm_(pc, pc.sFy[fid(pc.li, pc.lj)], lam);
+                        }
                     } else {
                         cell -= lam * pc.Fy[fid(pc.li, pc.lj - 1)];
-                        if (ph)
+                        if (ph) {
                             *ph -= lam * pc.sFy[fid(pc.li, pc.lj - 1)].rho;
+                            refluxGm_(pc, pc.sFy[fid(pc.li, pc.lj - 1)],
+                                      -lam);
+                        }
                     }
                 }
             }
@@ -1399,6 +1427,17 @@ private:
                     const Real lam = dtChild / (dir < 2 ? dxp : dyp);
                     Cons ff;
                     Real fp = 0;
+                    Cons sr{}; // mean scalar register of the two fine faces
+                    if (cfg_.species) {
+                        const Cons* F = dir < 2 ? sfxF : sfyF;
+                        const std::size_t a =
+                            dir == 0   ? pid(NG - 1, NG + 2 * r)
+                            : dir == 1 ? pid(NG + nf_ - 1, NG + 2 * r)
+                            : dir == 2 ? pid(NG + 2 * r, NG - 1)
+                                       : pid(NG + 2 * r, NG + nf_ - 1);
+                        sr = Real(0.5) *
+                             (F[a] + F[a + (dir < 2 ? std::size_t(pTot_) : 1)]);
+                    }
                     if (dir == 0) {
                         ff = Real(0.5) * (fxF[pid(NG - 1, NG + 2 * r)] +
                                           fxF[pid(NG - 1, NG + 2 * r + 1)]);
@@ -1439,10 +1478,16 @@ private:
                         : nullptr;
                     if (dir == 0 || dir == 2) {
                         cell -= lam * ff;
-                        if (ph) *ph -= lam * fp;
+                        if (ph) {
+                            *ph -= lam * fp;
+                            refluxGm_(pc, sr, -lam);
+                        }
                     } else {
                         cell += lam * ff;
-                        if (ph) *ph += lam * fp;
+                        if (ph) {
+                            *ph += lam * fp;
+                            refluxGm_(pc, sr, lam);
+                        }
                     }
                 }
             }
