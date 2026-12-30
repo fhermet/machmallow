@@ -1095,6 +1095,28 @@ normal velocity, slip). First brick laid:
   the first in place. `rocket_exhaust.ini`: output files and trajectory log
   byte for byte the same (1725 files up to t = 1.5), 208.0 s → **192.5 s**.
 
+  **Rocket at Reynolds 1300** (`feature/rocket-re1300-case`; case
+  `cases/rocket_exhaust_re1300.ini`, checked by `run --check` in CI).
+  `rocket_exhaust.ini` with the viscosities divided by 4, one more level
+  (1280 x 1600 at the finest, cell Reynolds number 20 instead of 10) and
+  `scheme = weno5`. Run in both schemes to t = 3:
+  - cost: WENO5 4592 base steps in 897 s, up to 3170 patches; MUSCL 797 s,
+    up to 2473 patches. WENO5 is 12.5 % dearer, through the 28 % more
+    patches its finer structures tag (0 to 3 % on the cases where both
+    schemes refine alike). Profile of the 3-level run (sampled): the GPU
+    kernels are about 42 % of the wall time, the CPU side is spread
+    (geometry of the patches 8 %, ghosts 8 %, regrid 5 %), no single lever;
+  - global figures identical: thrust 2.4886 against 2.4881, y 1.0908
+    against 1.0909 and vy 0.7834 against 0.7831 at t = 3;
+  - the plume differs, unlike at Reynolds 320 where both schemes give the
+    same field: at t = 3 the interface of the exhaust is 41 % longer and
+    9 % thinner with WENO5, the mean schlieren 23 % higher; pressure peak
+    under the nozzle 1.12 against 1.03 at t = 2.4; the correlation of the
+    two exhaust fields falls from 0.95 at t = 1.6 to 0.87 at t = 3;
+  - NOT established: which scheme is closer to the converged flow. The
+    flow is unsteady at that Reynolds number and no 4-level reference was
+    run (about an hour or more).
+
   **Rocket with an over-expanded jet** (`feature/rocket-overexpanded-case`;
   case `cases/rocket_overexpanded.ini`, checked by `run --check` in CI).
   `rocket_exhaust.ini` with the exhaust leaving at half the ambient pressure,
