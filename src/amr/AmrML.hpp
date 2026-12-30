@@ -1678,8 +1678,7 @@ private:
         // two-gas variant: advance q, phi (conservative) and Gamma
         // (quasi-conservative) per stage; accumulate the RK-weighted
         // conserved and species fluxes for refluxing
-        const Real Gmin = std::min(gas_.Gamma(0), gas_.Gamma(1));
-        const Real Gmax = std::max(gas_.Gamma(0), gas_.Gamma(1));
+        const GammaBounds GB(gas_); // wider than the two gases (TwoGas.hpp)
         const auto stageGridY =
             [&](Grid& g, std::vector<Real>& phi, std::vector<Real>& Gm,
                 std::vector<Cons>& u0, std::vector<Real>& phi0,
@@ -1736,7 +1735,7 @@ private:
                             ly * (w.Fgy[id] - w.Fgy[js] -
                                   Gm[id] * (w.Ssy[id] - w.Ssy[js]));
                         Gm[id] = std::clamp(
-                            GmAdv + st.a * (Gm0[id] - GmAdv), Gmin, Gmax);
+                            GmAdv + st.a * (Gm0[id] - GmAdv), GB.lo, GB.hi);
                     }
             };
 

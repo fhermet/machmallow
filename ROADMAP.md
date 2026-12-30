@@ -1133,6 +1133,32 @@ normal velocity, slip). First brick laid:
     cells do not form. The adapted jet stays within 5 % of the ambient
     pressure on the same line.
 
+  **Bounds of Gamma in WENO5 with two gases** (`fix/weno-gamma-clamp`; gates
+  `weno_suite` gate 9 CI CPU, `mlgpu_amr` gate 7 CI GPU). The RK stages of
+  the two-gas WENO5 scheme without bodies (`stepWenoY`, `stepLevelWeno_`,
+  kernel `rkUpdateY`) clamped the Gamma of a cell to the range of the two
+  gases. The WENO profile of an interface overshoots that range by 1e-4:
+  the clamp cut Gamma and not the energy, so p = (E - ke) / Gamma was off.
+  The bounds are now those of the moving cut cells (`GammaBounds` in
+  `TwoGas.hpp`, half the range on each side, which `ScalarBounds` takes
+  too): they only stop a runaway value. The face values of the fluxes keep
+  the range of the two gases (the same Gamma goes to the energy flux there).
+  - interface in a uniform flow, max |p - 1|: 2.0e-5 -> 7.2e-7 on one
+    level, 1.9e-5 -> 1.0e-6 on 3 subcycled levels (CPU), 1.2e-6 on the GPU;
+    the gates go from 4e-5 to 5e-6;
+  - shocks: two-gas Sod on 3 levels L1 2.0506e-3 -> 2.0499e-3, CPU/GPU
+    lock-step still 0; `bubble_hero.ini` in WENO5 (Mach 2.5 shock on a
+    helium bubble, 3 levels, to t = 0.45) runs 1146 steps against 1145,
+    same extrema (rho 0.554 to 6.05, p up to 9.75), and differs from the
+    run before by 2.1e-4 on average on the density, which is the CPU/GPU
+    scatter of that unstable interface (1.8e-4);
+  - with one gamma (reaction cases) the bounds are the same as before.
+  Not touched: MUSCL-Hancock with two gases keeps its own 1.4e-2 on the
+  same test (the pressure wiggle of `species_suite` gate 1).
+  Noticed, not changed: `cases/bubble.ini` declares `[species]` but its
+  `bubble` state has no `gas = 2`, so the bubble is light air (Y = 0
+  everywhere) and `gamma2` is not used; `bubble_hero.ini` has the key.
+
   **Reflux of Gamma without bodies** (`fix/gamma-reflux-plain`; gates
   `weno_suite` gate 9 CI CPU, `mlgpu_amr` gate 7 CI GPU). The two-gas
   classes without bodies (`step2DY`, WENO5 + RK3; `AmrML`, `AmrGpuML`)
@@ -1151,14 +1177,8 @@ normal velocity, slip). First brick laid:
     1), far above what the reflux of Gamma moves;
   - CPU/GPU lock-step unchanged: two-gas Sod on 3 levels still 0 in MUSCL
     and in WENO5.
-  Found on the way, NOT fixed: the 2.0e-5 that remains in WENO5 on one level
-  comes from the clamp of Gamma to the range of the two gases at each RK
-  stage (`stepLevelWeno_`, `Weno2D.hpp`, kernel `rkUpdateY`): the WENO
-  profile overshoots that range by 1e-4, the clamp cuts Gamma and not the
-  energy. Without the clamp: 7.2e-7 on one level, 1.0e-6 on 3 subcycled
-  levels. The moving cut cells use wider bounds (`ScalarBounds`, half the
-  range on each side) and stay at 1.3e-6. To do: the same bounds here,
-  CPU and GPU, with the shock cases checked.
+  The 2.0e-5 that remained in WENO5 on one level came from the clamp of
+  Gamma at each RK stage: fixed in the entry above.
 
   **Reflux of Gamma at the coarse-fine interfaces** (`fix/weno-interface-amr`;
   gates `weno_bodies` CI CPU, `body_species_gpu` CI GPU). With two gases on

@@ -91,10 +91,9 @@ namespace moving {
 struct ScalarBounds {
     Real Glo, Ghi, Ylo = Real(-0.5), Yhi = Real(1.5);
     explicit ScalarBounds(const GasPair& gas) {
-        const Real a = std::min(gas.Gamma(0), gas.Gamma(1));
-        const Real b = std::max(gas.Gamma(0), gas.Gamma(1));
-        Glo = std::max(a - Real(0.5) * (b - a), Real(0.5) * a);
-        Ghi = b + Real(0.5) * (b - a);
+        const GammaBounds B(gas);
+        Glo = B.lo;
+        Ghi = B.hi;
     }
 };
 

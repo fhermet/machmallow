@@ -13,8 +13,9 @@
 //      refluxing and conservation on the GPU
 //   7. reflux of Gamma (AmrGpuML::refluxGm_): a two-gas interface in a
 //      uniform flow on 3 subcycled levels, WENO5 and MUSCL, in lock-step
-//      with AmrML; in WENO5 the pressure stays at the one-level figure
-//      (8.3e-5 without the reflux of Gamma)
+//      with AmrML; in WENO5 the pressure stays uniform to rounding
+//      (8.3e-5 without the reflux of Gamma, 1.9e-5 with Gamma clamped to
+//      the range of the two gases at each RK stage)
 // Then: 3-level DMR (base 1/64 -> finest 1/256) with timing, frames out.
 
 #include "amr/AmrGpuML.hpp"
@@ -621,7 +622,7 @@ bool gate7_gammaReflux(MetalContext& ctx) {
         }
         // MUSCL-Hancock does not keep the pressure of a two-gas interface
         // to better than 1.4e-2 (one level too): lock-step only there
-        const double tolP = weno ? 4e-5 : 3e-2;
+        const double tolP = weno ? 5e-6 : 3e-2;
         std::printf("gate 7 — two-gas interface in a uniform flow, 3 "
                     "subcycled levels, %s (GPU): max |p - 1| %.2e (gate "
                     "%.0e), CPU/GPU state %.2e, Gamma %.2e over uncovered "
