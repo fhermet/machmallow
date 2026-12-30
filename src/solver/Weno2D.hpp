@@ -295,8 +295,7 @@ inline void stepWeno2DY(Grid& g, std::vector<Real>& phi,
                         const GasPair& gas, Fill&& fill) {
     s.resize(g.q.size());
     const Real lx = dt / g.dx, ly = dt / g.dy;
-    const Real Gmin = std::min(gas.Gamma(0), gas.Gamma(1));
-    const Real Gmax = std::max(gas.Gamma(0), gas.Gamma(1));
+    const GammaBounds GB(gas); // wider than the two gases (cf. TwoGas.hpp)
     const auto applyRhs = [&](Real a) {
         for (int j = NG; j < NG + g.ny; ++j)
             for (int i = NG; i < NG + g.nx; ++i) {
@@ -316,8 +315,8 @@ inline void stepWeno2DY(Grid& g, std::vector<Real>& phi,
                           Gm[id] * (s.Ssx[id] - s.Ssx[iw])) -
                     ly * (s.Fgy[id] - s.Fgy[js] -
                           Gm[id] * (s.Ssy[id] - s.Ssy[js]));
-                Gm[id] =
-                    std::clamp(GmAdv + a * (s.Gm0[id] - GmAdv), Gmin, Gmax);
+                Gm[id] = std::clamp(GmAdv + a * (s.Gm0[id] - GmAdv), GB.lo,
+                                    GB.hi);
             }
     };
     s.u0 = g.q;

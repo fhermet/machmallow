@@ -26,6 +26,23 @@ struct GasPair {
     Real gammaOf(Real Y) const { return 1 + 1 / Gamma(Y); }
 };
 
+// Bounds of the advected Gamma of a cell: the range of the two gases,
+// widened by half its width on each side (and never below half the smaller
+// Gamma). The update of a cell must NOT clamp Gamma to the range of the two
+// gases itself: a high-order profile overshoots it by a little (1e-4 with
+// WENO5 at an interface), the clamp then cuts Gamma and not the energy, and
+// p = (E - ke) / Gamma is off (2.0e-5 on an interface in a uniform flow,
+// 7e-7 with these bounds). They only stop a runaway value.
+struct GammaBounds {
+    Real lo, hi;
+    explicit GammaBounds(const GasPair& gas) {
+        const Real a = std::min(gas.Gamma(0), gas.Gamma(1));
+        const Real b = std::max(gas.Gamma(0), gas.Gamma(1));
+        lo = std::max(a - Real(0.5) * (b - a), Real(0.5) * a);
+        hi = b + Real(0.5) * (b - a);
+    }
+};
+
 // Transport properties and gas constants of the two gases (`[species] mu1,
 // mu2, pr1, pr2, r1, r2`). The temperature is T = p / (rho R) with the gas
 // constant of the mixture, mass-weighted: R(Y) = (1 - Y) r1 + Y r2 (exact).

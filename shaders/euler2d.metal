@@ -1321,8 +1321,13 @@ inline void rkUpdateYBody(device float4* q, device float2* sc,
     const int id = base + j * P.tx + i;
     const int iw = id - 1, js = id - P.tx;
     const float lx = P.dt / P.dx, ly = P.dt / P.dy;
-    const float Gmin = min(1.0f / (P.g1 - 1.0f), 1.0f / (P.g2 - 1.0f));
-    const float Gmax = max(1.0f / (P.g1 - 1.0f), 1.0f / (P.g2 - 1.0f));
+    // bounds of Gamma wider than the two gases (GammaBounds, TwoGas.hpp):
+    // clamping a cell to their range cuts the small overshoot of the WENO
+    // profile, Gamma and not the energy, and the pressure is off
+    const float Ga = min(1.0f / (P.g1 - 1.0f), 1.0f / (P.g2 - 1.0f));
+    const float Gb = max(1.0f / (P.g1 - 1.0f), 1.0f / (P.g2 - 1.0f));
+    const float Gmin = max(Ga - 0.5f * (Gb - Ga), 0.5f * Ga);
+    const float Gmax = Gb + 0.5f * (Gb - Ga);
     if (P.rks == 0) { u0[id] = q[id]; s0[id] = sc[id]; }
     const float4 adv = q[id] + lx * (Fx[iw] - Fx[id]) +
                        ly * (Fy[js] - Fy[id]);

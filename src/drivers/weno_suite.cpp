@@ -581,7 +581,10 @@ bool gate5_sodAmr() {
 // advected, not conserved: with the energy of the uncovered coarse cells
 // refluxed and Gamma not, the pressure is off where the tails of the WENO
 // profile reach the edge of the refined band (8.3e-5 on 3 subcycled
-// levels, against 2.0e-5 on one level). Returns max |p - 1| over the run.
+// levels). The one-level run holds the bounds of Gamma of the RK stages
+// (GammaBounds): clamped to the range of the two gases, Gamma lost the
+// small overshoot of the WENO profile and the energy did not (2.0e-5).
+// Returns max |p - 1| over the run.
 double interfaceRun(int levels, std::size_t& fine) {
     const int N = 32, BC = 4;
     const double T = 0.5, wx = 0.4, wy = 0.25;
@@ -646,10 +649,9 @@ bool gate9_gammaReflux() {
     const double p1 = interfaceRun(1, f1), p3 = interfaceRun(3, f3);
     std::printf("gate 9 — two-gas interface in a uniform flow, WENO5: max "
                 "|p - 1| %.2e on one level, %.2e on 3 subcycled levels "
-                "(gates: < 1.5 times the one-level figure, < 4e-5), up to "
-                "%zu finest patches\n",
+                "(gates 5e-6), up to %zu finest patches\n",
                 p1, p3, f3);
-    return p3 < 1.5 * p1 && p3 < 4e-5 && f3 > 0;
+    return p1 < 5e-6 && p3 < 5e-6 && f3 > 0;
 }
 
 } // namespace
