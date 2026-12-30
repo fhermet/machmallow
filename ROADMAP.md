@@ -1111,6 +1111,33 @@ normal velocity, slip). First brick laid:
     cells do not form. The adapted jet stays within 5 % of the ambient
     pressure on the same line.
 
+  **Reflux of Gamma without bodies** (`fix/gamma-reflux-plain`; gates
+  `weno_suite` gate 9 CI CPU, `mlgpu_amr` gate 7 CI GPU). The two-gas
+  classes without bodies (`step2DY`, WENO5 + RK3; `AmrML`, `AmrGpuML`)
+  refluxed the state and the species mass of the uncovered coarse cells,
+  not Gamma: same omission as on the moving cut cells (entry below), same
+  fix (`refluxGm_`: -+ lam (Fg - Gamma Ss), Gamma of the start of the coarse
+  step; registers Fg and Ss of the schemes, RK-weighted sums in WENO5).
+  On the GPU the WENO5 kernel only accumulated the species flux over the
+  stages: it now accumulates Ss and Fg as well.
+  Measured on a slab of gas 2 in a uniform diagonal flow, max |p - 1|:
+  - WENO5: 2.0e-5 on one level; 2.3e-5 / 2.7e-5 / 8.3e-5 on 2 levels, 2
+    subcycled levels, 3 subcycled levels before; 1.9e-5 on all three after
+    (CPU), 1.9e-5 on the GPU (8.4e-5 before);
+  - MUSCL-Hancock: 1.4e-2 on one level and on three, before and after. That
+    figure is the scheme's own (the pressure wiggle of `species_suite` gate
+    1), far above what the reflux of Gamma moves;
+  - CPU/GPU lock-step unchanged: two-gas Sod on 3 levels still 0 in MUSCL
+    and in WENO5.
+  Found on the way, NOT fixed: the 2.0e-5 that remains in WENO5 on one level
+  comes from the clamp of Gamma to the range of the two gases at each RK
+  stage (`stepLevelWeno_`, `Weno2D.hpp`, kernel `rkUpdateY`): the WENO
+  profile overshoots that range by 1e-4, the clamp cuts Gamma and not the
+  energy. Without the clamp: 7.2e-7 on one level, 1.0e-6 on 3 subcycled
+  levels. The moving cut cells use wider bounds (`ScalarBounds`, half the
+  range on each side) and stay at 1.3e-6. To do: the same bounds here,
+  CPU and GPU, with the shock cases checked.
+
   **Reflux of Gamma at the coarse-fine interfaces** (`fix/weno-interface-amr`;
   gates `weno_bodies` CI CPU, `body_species_gpu` CI GPU). With two gases on
   the moving cut cells, an interface carried in a uniform flow lost its
@@ -1141,8 +1168,7 @@ normal velocity, slip). First brick laid:
     subcycled) to t = 0.4 gives the same 315 files byte for byte;
     `rocket_twogas_weno5.ini` to t = 3: y 1.09114 against 1.09114, thrust
     2.4855 against 2.4855;
-  - left as it is: the two-gas classes WITHOUT bodies (`step2DY`, WENO5 +
-    RK3) do not reflux Gamma either. Not measured here.
+  - the two-gas classes without bodies had the same omission: entry above.
 
   **WENO5 around bodies** (`feature/weno-bodies`; gates `weno_bodies` CI
   CPU, `cutcell_moving_gpu` and `body_species_gpu` CI GPU; case

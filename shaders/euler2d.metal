@@ -1307,8 +1307,9 @@ inline void wenoFluxYBody(device const float4* q, device const float2* sc,
     F[id] = f;
     sF[id] = float4(Fp, ss, Fg, 0.0f);
     FA[id] = (P.rks == 0 ? float4(0.0f) : FA[id]) + P.rkw * f;
+    // (.y, .z: contact speed and Gamma flux, for the reflux of Gamma)
     sFA[id] = (P.rks == 0 ? float4(0.0f) : sFA[id]) +
-              P.rkw * float4(Fp, 0.0f, 0.0f, 0.0f);
+              P.rkw * float4(Fp, ss, Fg, 0.0f);
 }
 
 inline void rkUpdateYBody(device float4* q, device float2* sc,

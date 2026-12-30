@@ -11,6 +11,10 @@
 //   4. WENO5+RK3 Sod on the same hierarchy, full run in lock-step with
 //      the CPU AmrML WENO path: per-stage ghosts, RK-weighted
 //      refluxing and conservation on the GPU
+//   7. reflux of Gamma (AmrGpuML::refluxGm_): a two-gas interface in a
+//      uniform flow on 3 subcycled levels, WENO5 and MUSCL, in lock-step
+//      with AmrML; in WENO5 the pressure stays at the one-level figure
+//      (8.3e-5 without the reflux of Gamma)
 // Then: 3-level DMR (base 1/64 -> finest 1/256) with timing, frames out.
 
 #include "amr/AmrGpuML.hpp"
@@ -527,6 +531,110 @@ bool gate6_wenoSpeciesGpu(MetalContext& ctx) {
 
 } // namespace
 
+bool gate7_gammaReflux(MetalContext& ctx) {
+    const int N = 32, BC = 4, levels = 3;
+    const double T = 0.5, wx = 0.4, wy = 0.25;
+    const GasPair gas{Real(1.4), Real(1.2)};
+    bool ok = true;
+    for (int weno = 1; weno >= 0; --weno) {
+        AmrConfig cfg;
+        cfg.blockC = BC;
+        cfg.maxLevels = levels;
+        cfg.reflux = true;
+        cfg.subcycle = true;
+        cfg.regridEvery = 2;
+        cfg.tagThreshold = Real(0.05);
+        cfg.weno = weno;
+        cfg.species = true;
+        cfg.gamma1 = Real(1.4);
+        cfg.gamma2 = Real(1.2);
+        cfg.periodicX = cfg.periodicY = true;
+        AmrML cpu(N, N, 0, 0, 1, 1, cfg);
+        AmrGpuML gpu(ctx, N, N, 0, 0, 1, 1, cfg);
+        const auto wire = [](auto& amr) {
+            amr.fillPhysicalGhosts = [](auto& g, double) {
+                fillPeriodicX(g);
+                fillPeriodicY(g);
+            };
+            amr.fillPatchPhysical = [](auto&, double, unsigned) {};
+        };
+        wire(cpu);
+        wire(gpu);
+        const auto Yat = [](Real x, Real) {
+            return x > Real(0.5) && x < Real(0.9) ? Real(1) : Real(0);
+        };
+        const auto ic = [&](Real x, Real y) {
+            const Real Y = Yat(x, y);
+            return toConsG({Y > 0 ? Real(0.5) : Real(1), Real(wx), Real(wy), 1},
+                           gas.Gamma(Y));
+        };
+        cpu.init(ic, Yat);
+        gpu.init(ic, Yat);
+        double t = 0, pErr = 0, gap = 0, gapG = 0;
+        bool same = true;
+        std::size_t fine = 0;
+        while (t < T - 1e-12) {
+            Real dt = cpu.maxStableDtAll(CFL);
+            if (t + double(dt) > T) dt = Real(T - t);
+            cpu.step(dt, t);
+            gpu.step(dt, t);
+            t += double(dt);
+            const int nf = gpu.fineCells();
+            const GridRef b = gpu.coarseRef();
+            const auto* bs = gpu.baseS();
+            for (int j = 0; j < N; ++j)
+                for (int i = 0; i < N; ++i) {
+                    if (gpu.covered(1, i / BC, j / BC)) continue;
+                    const std::size_t id = b.idx(NG + i, NG + j);
+                    const Cons& qg = b.q[id];
+                    const Cons& qc = cpu.base.q[id];
+                    pErr = std::max(
+                        pErr, std::fabs(double(toPrimG(qg, bs[id].G).p) - 1));
+                    gap = std::max({gap,
+                                    std::fabs(double(qg.rho) - qc.rho) / qc.rho,
+                                    std::fabs(double(qg.E) - qc.E) / qc.E});
+                    gapG = std::max(gapG, std::fabs(double(bs[id].G) -
+                                                    cpu.baseGm()[id]));
+                }
+            for (int l = 1; l < levels; ++l) {
+                same = same &&
+                       gpu.level(l).patches.size() ==
+                           cpu.level(l).patches.size();
+                for (const auto& p : gpu.level(l).patches) {
+                    const GridRef g = gpu.patchRef(l, p);
+                    const auto* ps = gpu.sOf(p);
+                    for (int j = 0; j < nf; ++j)
+                        for (int i = 0; i < nf; ++i) {
+                            const int gi = 2 * p.ci0 + i, gj = 2 * p.cj0 + j;
+                            if (l < levels - 1 &&
+                                gpu.covered(l + 1, gi / BC, gj / BC))
+                                continue;
+                            const std::size_t id = g.idx(NG + i, NG + j);
+                            pErr = std::max(
+                                pErr,
+                                std::fabs(
+                                    double(toPrimG(g.q[id], ps[id].G).p) - 1));
+                        }
+                }
+            }
+            fine = std::max(fine, gpu.patchCount(levels - 1));
+        }
+        // MUSCL-Hancock does not keep the pressure of a two-gas interface
+        // to better than 1.4e-2 (one level too): lock-step only there
+        const double tolP = weno ? 4e-5 : 3e-2;
+        std::printf("gate 7 — two-gas interface in a uniform flow, 3 "
+                    "subcycled levels, %s (GPU): max |p - 1| %.2e (gate "
+                    "%.0e), CPU/GPU state %.2e, Gamma %.2e over uncovered "
+                    "base cells (gates 1e-5), same patch counts: %s, up to "
+                    "%zu finest patches\n",
+                    weno ? "WENO5" : "MUSCL", pErr, tolP, gap, gapG,
+                    same ? "yes" : "NO", fine);
+        ok = ok && pErr < tolP && gap < 1e-5 && gapG < 1e-5 && same &&
+             fine > 0;
+    }
+    return ok;
+}
+
 int main(int argc, char** argv) {
     const int ny = (argc > 1) ? std::atoi(argv[1]) : 64;
     MetalContext ctx;
@@ -534,7 +642,8 @@ int main(int argc, char** argv) {
 
     if (!gate1_lockstep(ctx) || !gate2_periodic(ctx) ||
         !gate3_speciesGpu(ctx) || !gate4_wenoGpu(ctx) ||
-        !gate5_wenoViscousGpu(ctx) || !gate6_wenoSpeciesGpu(ctx)) {
+        !gate5_wenoViscousGpu(ctx) || !gate6_wenoSpeciesGpu(ctx) ||
+        !gate7_gammaReflux(ctx)) {
         std::fprintf(stderr, "FAIL\n");
         return EXIT_FAILURE;
     }
