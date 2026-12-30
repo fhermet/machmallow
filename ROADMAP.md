@@ -1113,9 +1113,23 @@ normal velocity, slip). First brick laid:
     9 % thinner with WENO5, the mean schlieren 23 % higher; pressure peak
     under the nozzle 1.12 against 1.03 at t = 2.4; the correlation of the
     two exhaust fields falls from 0.95 at t = 1.6 to 0.87 at t = 3;
-  - NOT established: which scheme is closer to the converged flow. The
-    flow is unsteady at that Reynolds number and no 4-level reference was
-    run (about an hour or more).
+  - reference on 4 levels (`chore/rocket-re1300-reference`; the case with
+    `amr.levels = 4`, WENO5, 2560 x 3200 at the finest): 7578 base steps
+    in 8546 s (2 h 22), up to 10553 patches; y 1.0912 at t = 3, thrust
+    2.488. Mean gap to it of the two 3-level runs, WENO5 against MUSCL:
+    exhaust fraction 0.012 / 0.021 at t = 1.6, 0.030 / 0.037 at t = 2.4,
+    0.050 / 0.061 at t = 3; pressure 0.013 / 0.027, 0.030 / 0.053, 0.053 /
+    0.086; correlation of the plume at t = 3: 0.88 / 0.84; pressure peak
+    under the nozzle at t = 2.4: 1.14 for the reference, 1.12 and 1.03.
+    WENO5 on 3 levels is the closer at every time, by 1.2 to 2.2;
+  - limits of that conclusion: neither run is converged (unsteady flow,
+    the gap to the reference grows with time); the reference is itself
+    WENO5 (no MUSCL run on 4 levels); the thickness of the interfaces
+    halves with each level (4.9 cells of the 3-level grid against 9.0 at
+    t = 1.6), as the model has no diffusion of one gas into the other;
+  - seen, not explained: exhaust mass left in the domain at t = 3 (sampled
+    integral): 0.79 with MUSCL, 0.90 with WENO5, 0.93 for the reference,
+    for the same mass blown. To be confirmed before reading anything in it.
 
   **Rocket with an over-expanded jet** (`feature/rocket-overexpanded-case`;
   case `cases/rocket_overexpanded.ini`, checked by `run --check` in CI).
