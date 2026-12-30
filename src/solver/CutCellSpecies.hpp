@@ -170,6 +170,22 @@ inline bool extendG(Grid& g, std::vector<Real>& phi, std::vector<Real>& Gm,
         [&](std::size_t id) -> Real& { return Gm[id]; });
 }
 
+// Face registers of Gamma for the coarse-fine coupling. Gamma is advected,
+// not conserved: a face of contact flux s = aperture * length * contact
+// speed and of upwinded face value Gf gives -s (Gf - Gamma) to its lower
+// cell and +s (Gf - Gamma) to the upper one. `sgx/sgy` hold s Gf and
+// `sx/sy` hold s, indexed by the lower cell as the fluxes are.
+struct GammaFaces {
+    std::vector<Real> sgx, sgy, sx, sy;
+    void average(const GammaFaces& o) {
+        const auto avg = [](std::vector<Real>& a, const std::vector<Real>& b) {
+            for (std::size_t i = 0; i < a.size(); ++i)
+                a[i] = Real(0.5) * (a[i] + b[i]);
+        };
+        avg(sgx, o.sgx); avg(sgy, o.sgy); avg(sx, o.sx); avg(sy, o.sy);
+    }
+};
+
 // rate (CutCellMoving.hpp) for two gases, Euler. Returns the extensive rate
 // of the state; `dS` gets the one of the scalars, {phi, Gamma (the advective
 // sum R above), 0, 0}. Fpx/Fpy (optional): extensive species face fluxes,
@@ -184,7 +200,8 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
                                std::vector<Real>* Fpy, std::vector<Cons>& dS,
                                double& power, Real mu = 0,
                                const GasTransport* tr = nullptr,
-                               bool weno = false) {
+                               bool weno = false,
+                               GammaFaces* Fg = nullptr) {
     const bool o2 = gradIn != nullptr;
     // `tr`: the gases have their own viscosity, Prandtl number and gas
     // constant (cf. GasTransport and addViscousFluxes): T = p / (rho R(Y)),
@@ -239,6 +256,10 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
     if (Fy) Fy->assign(g.q.size(), Cons{0, 0, 0, 0});
     if (Fpx) Fpx->assign(g.q.size(), 0);
     if (Fpy) Fpy->assign(g.q.size(), 0);
+    if (Fg) {
+        Fg->sgx.assign(g.q.size(), 0); Fg->sgy.assign(g.q.size(), 0);
+        Fg->sx.assign(g.q.size(), 0); Fg->sy.assign(g.q.size(), 0);
+    }
     dS.assign(g.q.size(), Cons{0, 0, 0, 0});
 
     std::vector<Cons> dU(g.q.size(), Cons{0, 0, 0, 0});
@@ -345,6 +366,10 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
         }
         if (F) (*F)[a] = f;
         if (Fp) (*Fp)[a] = fp;
+        if (Fg) {
+            (di ? Fg->sgx : Fg->sgy)[a] = s * Gf;
+            (di ? Fg->sx : Fg->sy)[a] = s;
+        }
         dU[a] = dU[a] - f;
         dU[b] = dU[b] + f;
         dS[a].rho -= fp;

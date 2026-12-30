@@ -72,6 +72,7 @@ public:
         std::vector<Real> nwPhi, nwGm; // end-of-step copies (see nw)
         std::vector<Real> rkPhi0, rkGm0; // RK start (WENO two-gas)
         std::vector<Cons> cutDcS, cutDS; // moving cut cells, two gases
+        moving::GammaFaces Fg;           // Gamma face registers (reflux)
     };
 
     struct Level { // level l >= 1; stored at lvls_[l-1]
@@ -834,6 +835,7 @@ private:
             // two gases
             std::vector<Real>*phi, *Gm, *Fpx, *Fpy;
             std::vector<Cons>*DcS, *DS;
+            moving::GammaFaces* Fg;
         };
         const bool sp = cfg_.species;
         std::vector<Unit> us;
@@ -842,13 +844,13 @@ private:
                           &baseDc_, &baseD_, &baseGrad_,
                           SideLeft | SideRight | SideBottom | SideTop,
                           nullptr, &basePhi_, &baseGm_, &baseFpx_, &baseFpy_,
-                          &baseDcS_, &baseDS_});
+                          &baseDcS_, &baseDS_, &baseFg_});
         } else {
             for (Patch& p : lvls_[l - 1].patches)
                 us.push_back({&p.grid, &p.mv, &p.geo, &p.Fx, &p.Fy, &p.cutDc,
                               &p.cutD, &p.cutGrad, domainSides_(l, p), &p,
                               &p.phi, &p.Gmf, &p.Fpx, &p.Fpy, &p.cutDcS,
-                              &p.cutDS});
+                              &p.cutDS, &p.Fg});
         }
         if (us.empty()) return;
 
@@ -937,7 +939,7 @@ private:
                                       withTightSides(u.sides,
                                                      cfg_.tightSides),
                                       u.Fx, u.Fy, u.Fpx, u.Fpy, dS, pw,
-                                      cfg_.mu, tr_(), cfg_.weno && o2);
+                                      cfg_.mu, tr_(), cfg_.weno && o2, u.Fg);
                     moving::injectG(*u.g, *u.phi, *u.Gm, gas_, u.s->M, geo,
                                     o2 ? u.grad : nullptr, u.s->inj,
                                     injectState, injectY, d, dS);
@@ -1042,6 +1044,7 @@ private:
         if (o2) {
             std::vector<std::vector<Cons>> F1x(us.size()), F1y(us.size());
             std::vector<std::vector<Real>> F1px(us.size()), F1py(us.size());
+            std::vector<moving::GammaFaces> F1g(us.size());
             for (std::size_t k = 0; k < us.size(); ++k) {
                 F1x[k] = *us[k].Fx;
                 F1y[k] = *us[k].Fy;
@@ -1049,6 +1052,7 @@ private:
                 if (sp) {
                     F1px[k] = *us[k].Fpx;
                     F1py[k] = *us[k].Fpy;
+                    F1g[k] = *us[k].Fg;
                     us[k].s->refPhi = *us[k].phi;
                     us[k].s->refGm = *us[k].Gm;
                 }
@@ -1068,6 +1072,7 @@ private:
                         (*us[k].Fpy)[n] =
                             Real(0.5) * ((*us[k].Fpy)[n] + F1py[k][n]);
                     }
+                    us[k].Fg->average(F1g[k]);
                     *us[k].phi = us[k].s->refPhi;
                     *us[k].Gm = us[k].s->refGm;
                 }
@@ -1810,6 +1815,8 @@ private:
         // two-gas fields (null when species disabled)
         std::vector<Real>*phi = nullptr, *Gm = nullptr;
         const std::vector<Real>*Fpx = nullptr, *Fpy = nullptr;
+        const moving::GammaFaces* Fg = nullptr; // moving cut cells only
+        const std::vector<Real>* Gm0 = nullptr; // Gamma at the step start
     };
     ParentCell parentCell_(int lp, int cg, int cgj) {
         if (lp == 0) {
@@ -1833,6 +1840,8 @@ private:
                          : cfg_.weno  ? &wFpxB_ : &scratchYB_.Fpx;
                 pc.Fpy = cutCellOn_() ? &baseFpy_
                          : cfg_.weno  ? &wFpyB_ : &scratchYB_.Fpy;
+                pc.Fg = &baseFg_;
+                pc.Gm0 = &baseOldGm_;
             }
             return pc;
         }
@@ -1845,6 +1854,8 @@ private:
             pc.Gm = &Q->Gmf;
             pc.Fpx = &Q->Fpx;
             pc.Fpy = &Q->Fpy;
+            pc.Fg = &Q->Fg;
+            pc.Gm0 = &Q->oldGm;
         }
         return pc;
     }
@@ -1889,8 +1900,36 @@ private:
     // the mass is.
     void cutRefluxCorrPhi_(ParentCell& pc, const cutcell::Geometry& geo,
                            Real dflux, Real dt) {
+        cutRefluxCorrScal_(pc, *pc.phi, geo, dflux, dt);
+    }
+    // Gamma is advected, not conserved: a face of contact flux s and of
+    // face value Gf gives -s (Gf - Gamma) to its lower cell. The energy of
+    // the uncovered coarse cell being refluxed, its Gamma must be as well,
+    // or E = p Gamma + ... leaves a pressure error where the fine faces do
+    // not carry the Gamma the coarse face did. `sg`, `s`: the s Gf and s of
+    // the face(s), signed as the flux increment of the cell. The Gamma
+    // that multiplies s is the one of the start of the step of the coarse
+    // level, the same for the back-out and for every fine substep: with
+    // the live value, which each correction moves, the s of the coarse face
+    // and those of the fine ones no longer cancel in a uniform flow
+    // (measured: 3.5e-6 on the pressure instead of 1.1e-6, 2 subcycled
+    // levels).
+    void cutRefluxCorrGm_(ParentCell& pc, const cutcell::Geometry& geo,
+                          Real sg, Real s, Real dt) {
+        if (!pc.Fg || pc.Fg->sx.empty()) return;
+        const std::size_t id = pc.g->idx(pc.li, pc.lj);
+        const moving::ScalarBounds B(gas_);
+        Real G = (*pc.Gm)[id];
+        if (pc.Gm0 && pc.Gm0->size() == pc.Gm->size()) {
+            const Real G0 = (*pc.Gm0)[id]; // (a cell the body just freed
+            if (G0 >= B.Glo && G0 <= B.Ghi) G = G0; // has no start value)
+        }
+        cutRefluxCorrScal_(pc, *pc.Gm, geo, sg - G * s, dt);
+    }
+    void cutRefluxCorrScal_(ParentCell& pc, std::vector<Real>& phi,
+                            const cutcell::Geometry& geo, Real dflux,
+                            Real dt) {
         const Grid& g = *pc.g;
-        std::vector<Real>& phi = *pc.phi;
         const int i = pc.li, j = pc.lj;
         const double V = double(g.dx) * double(g.dy);
         const double kc = double(geo.at(i, j).vol);
@@ -1994,6 +2033,21 @@ private:
                                 : dir == 2 ? (*pc.Fpy)[pc.g->idx(pc.li, pc.lj)]
                                     : -(*pc.Fpy)[pc.g->idx(pc.li, pc.lj - 1)];
                             cutRefluxCorrPhi_(pc, geo, dp, dtParent);
+                            if (pc.Fg && !pc.Fg->sx.empty()) {
+                                const moving::GammaFaces& R = *pc.Fg;
+                                const std::size_t k =
+                                    dir == 0   ? pc.g->idx(pc.li, pc.lj)
+                                    : dir == 1 ? pc.g->idx(pc.li - 1, pc.lj)
+                                    : dir == 2 ? pc.g->idx(pc.li, pc.lj)
+                                               : pc.g->idx(pc.li, pc.lj - 1);
+                                const Real sgn =
+                                    (dir == 0 || dir == 2) ? Real(1) : Real(-1);
+                                cutRefluxCorrGm_(
+                                    pc, geo,
+                                    sgn * (dir < 2 ? R.sgx[k] : R.sgy[k]),
+                                    sgn * (dir < 2 ? R.sx[k] : R.sy[k]),
+                                    dtParent);
+                            }
                         }
                         continue;
                     }
@@ -2075,6 +2129,18 @@ private:
                             cutRefluxCorrPhi_(
                                 pc, geo, (dir == 0 || dir == 2) ? -sp : sp,
                                 dtChild);
+                            if (!p.Fg.sx.empty()) {
+                                const Real sgn =
+                                    (dir == 0 || dir == 2) ? Real(-1) : Real(1);
+                                const Real sg = dir < 2
+                                                    ? p.Fg.sgx[a] + p.Fg.sgx[b]
+                                                    : p.Fg.sgy[a] + p.Fg.sgy[b];
+                                const Real s = dir < 2
+                                                   ? p.Fg.sx[a] + p.Fg.sx[b]
+                                                   : p.Fg.sy[a] + p.Fg.sy[b];
+                                cutRefluxCorrGm_(pc, geo, sgn * sg, sgn * s,
+                                                 dtChild);
+                            }
                         }
                         continue;
                     }
@@ -2349,6 +2415,7 @@ private:
     std::vector<Cons> baseDc_, baseD_;
     std::vector<Cons> baseDcS_, baseDS_;     // two gases: {phi, Gamma, 0, 0}
     std::vector<Real> baseFpx_, baseFpy_;    // base extensive species fluxes
+    moving::GammaFaces baseFg_;              // base Gamma face registers
     std::vector<PrimGrad> baseGrad_;
     double tGeo_ = 0;    // time of the stored geometry outside a level step
     double horizon_ = 0; // time to the next regrid (tagging look-ahead)

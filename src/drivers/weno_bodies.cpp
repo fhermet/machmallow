@@ -18,15 +18,13 @@
 //   3. closed box, body moving through a pressure pulse, 3 subcycled levels:
 //      composite mass conserved to rounding;
 //   4. two gases — an interface carried with a box: species mass and mass
-//      conserved, pressure and velocity uniform. On one level (N = 128) to
-//      rounding, as the 2nd-order scheme (1.3e-6 against 9.5e-7). On 3
-//      subcycled levels 8e-5, where the 2nd-order scheme stays at 2e-6: the
-//      scheme near the body is not the cause (one level is clean, and the
-//      figure is the same without the body), the coarse-fine coupling is.
-//      Probable cause, not demonstrated: the tails of the WENO profile of
-//      the interface (Y within 1.7e-4 of 0 and 1) reach the edge of the
-//      refined band, where the state and Gamma are prolonged with
-//      independent limited slopes. Gate 2e-4 there.
+//      conserved, pressure and velocity uniform to rounding, on one level
+//      (N = 128) and on 3 subcycled levels. The second run holds the
+//      reflux of Gamma (AmrML::cutRefluxCorrGm_): the WENO profile of the
+//      interface has tails (Y within 1.7e-4 of 0 and 1) that reach the edge
+//      of the refined band, so the fine faces do not carry the Gamma of
+//      the coarse face; with the energy refluxed and Gamma not, the
+//      pressure was off by 7.8e-5 there (1.3e-6 now).
 //
 // Usage: ./weno_bodies
 
@@ -341,7 +339,7 @@ int main() {
         ok = ok && d < 2e-7 && hi > 0;
     }
     ok = interfaceGate(128, 1, 2e-5) && ok;
-    ok = interfaceGate(32, 3, 2e-4) && ok;
+    ok = interfaceGate(32, 3, 2e-5) && ok;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

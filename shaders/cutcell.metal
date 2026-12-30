@@ -1389,7 +1389,11 @@ inline void mvFaceG(device const float4* q, device const MVMom* M,
         }
     }
     F[id] = f;
-    FS[id] = float4(fp, al * ss, ss > 0.0f ? GL : GR, 0.0f);
+    // .w: s Gf, which the reflux of Gamma takes from the registers (the
+    // average over the two stages of a product is not the product of the
+    // averages of .y and .z)
+    const float Gf = ss > 0.0f ? GL : GR;
+    FS[id] = float4(fp, al * ss, Gf, al * ss * Gf);
 }
 inline void mvFluxXGBody(device const float4* q, device const MVMom* M,
                          device const float4* Gdx, device const float4* Gdy,

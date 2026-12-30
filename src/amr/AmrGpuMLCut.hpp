@@ -1957,6 +1957,8 @@ private:
         // flux of the registers)
         Cons* S = nullptr;
         const Cons *FSx = nullptr, *FSy = nullptr;
+        // scalars at the start of the step of the level (null if not kept)
+        const Cons* S0 = nullptr;
     };
     ParentCell parentCell_(int lp, int cg, int cgj) {
         const bool sp = cfg_.species;
@@ -1965,7 +1967,9 @@ private:
                               NG + cg, NG + cgj, &baseGeo_,
                               sp ? coarse_.mvS(-1) : nullptr,
                               sp ? coarse_.mvFSx(-1) : nullptr,
-                              sp ? coarse_.mvFSy(-1) : nullptr};
+                              sp ? coarse_.mvFSy(-1) : nullptr,
+                              sp && baseOldS_.size() == coarseN_()
+                                  ? baseOldS_.data() : nullptr};
         Patch* Q = ownerAt_(lp, cg, cgj);
         assert(Q != nullptr);
         Level& L = lvls_[lp - 1];
@@ -1974,12 +1978,14 @@ private:
                           NG + cgj - 2 * Q->cj0, &Q->geo,
                           sp ? L.pool->mvS(Q->slot) : nullptr,
                           sp ? L.pool->mvFSx(Q->slot) : nullptr,
-                          sp ? L.pool->mvFSy(Q->slot) : nullptr};
+                          sp ? L.pool->mvFSy(Q->slot) : nullptr,
+                          sp && Q->oldS.size() == poolN_() ? Q->oldS.data()
+                                                           : nullptr};
     }
     // The same for the species mass phi (two gases): redistributed as the
     // mass is (AmrML::cutRefluxCorrPhi_).
     void cutRefluxCorrS_(ParentCell& pc, const cutcell::Geometry& geo,
-                         Real dflux, Real dt) {
+                         Real dflux, Real dt, Real Cons::*c = &Cons::rho) {
         const GridRef& g = pc.g;
         const int i = pc.li, j = pc.lj;
         const double V = double(g.dx) * double(g.dy);
@@ -1987,7 +1993,7 @@ private:
         if (kc <= 1e-9) return;
         const Real Dc = Real(1.0 / (kc * V)) * dflux;
         if (kc >= 1.0 - 1e-9) {
-            pc.S[g.idx(i, j)].rho += dt * Dc;
+            pc.S[g.idx(i, j)].*c += dt * Dc;
             return;
         }
         double S = 0;
@@ -1998,13 +2004,28 @@ private:
             }
         const Real Dnc = Real(kc / S) * Dc;
         const Real dD = Real(kc * (1 - kc) / S) * (Dc - Dnc);
-        pc.S[g.idx(i, j)].rho += dt * (Real(kc) * Dc + Real(1 - kc) * Dnc);
+        pc.S[g.idx(i, j)].*c += dt * (Real(kc) * Dc + Real(1 - kc) * Dnc);
         for (int dj = -1; dj <= 1; ++dj)
             for (int di = -1; di <= 1; ++di)
                 if (double(geo.at(i + di, j + dj).vol) > 1e-9)
-                    pc.S[g.idx(i + di, j + dj)].rho += dt * dD;
+                    pc.S[g.idx(i + di, j + dj)].*c += dt * dD;
     }
 
+    // Gamma (S.mx) is advected, not conserved: the reflux of the energy
+    // needs the one of Gamma (AmrML::cutRefluxCorrGm_). `sg`, `s`: the
+    // s Gf (.E) and s (.mx) of the face registers, signed as the flux
+    // increment; multiplied by the Gamma of the start of the step.
+    void cutRefluxCorrGm_(ParentCell& pc, const cutcell::Geometry& geo,
+                          Real sg, Real s, Real dt) {
+        const std::size_t id = pc.g.idx(pc.li, pc.lj);
+        const moving::ScalarBounds B(gas_);
+        Real G = pc.S[id].mx;
+        if (pc.S0) {
+            const Real G0 = pc.S0[id].mx;
+            if (G0 >= B.Glo && G0 <= B.Ghi) G = G0;
+        }
+        cutRefluxCorrS_(pc, geo, sg - G * s, dt, &Cons::mx);
+    }
     // Cut-aware reflux correction: pass the extensive increment through the
     // SAME hybrid flux redistribution as the advance (kappa D^c + (1-kappa)
     // D^nc, shedding the rest over the 3x3 fluid neighbourhood).
@@ -2111,6 +2132,17 @@ private:
                                 : -pc.FSy[parentIdx_(pc, pc.li, pc.lj - 1)]
                                        .rho;
                         cutRefluxCorrS_(pc, geo, dp, dtParent);
+                        const Cons& R =
+                            dir == 0 ? pc.FSx[parentIdx_(pc, pc.li, pc.lj)]
+                            : dir == 1
+                                ? pc.FSx[parentIdx_(pc, pc.li - 1, pc.lj)]
+                            : dir == 2
+                                ? pc.FSy[parentIdx_(pc, pc.li, pc.lj)]
+                                : pc.FSy[parentIdx_(pc, pc.li, pc.lj - 1)];
+                        const Real sgn =
+                            (dir == 0 || dir == 2) ? Real(1) : Real(-1);
+                        cutRefluxCorrGm_(pc, geo, sgn * R.E, sgn * R.mx,
+                                         dtParent);
                     }
                 }
             }
@@ -2155,6 +2187,11 @@ private:
                         cutRefluxCorrS_(pc, geo,
                                         (dir == 0 || dir == 2) ? -fp : fp,
                                         dtChild);
+                        const Real sgn =
+                            (dir == 0 || dir == 2) ? Real(-1) : Real(1);
+                        cutRefluxCorrGm_(pc, geo, sgn * (FS[a].E + FS[b].E),
+                                         sgn * (FS[a].mx + FS[b].mx),
+                                         dtChild);
                     }
                 }
             }
