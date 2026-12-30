@@ -1111,6 +1111,39 @@ normal velocity, slip). First brick laid:
     cells do not form. The adapted jet stays within 5 % of the ambient
     pressure on the same line.
 
+  **Reflux of Gamma at the coarse-fine interfaces** (`fix/weno-interface-amr`;
+  gates `weno_bodies` CI CPU, `body_species_gpu` CI GPU). With two gases on
+  the moving cut cells, an interface carried in a uniform flow lost its
+  pressure equilibrium on several levels in WENO5: 2.7e-5 on 2 levels,
+  7.8e-5 on 3 subcycled levels, against 1.3e-6 on one level.
+  - cause, traced step by step: the error is born in the first coarse cell
+    outside the refined band, in pure gas. The reflux corrected the state
+    of that cell (energy included) and its species mass, but not its Gamma,
+    which is advected and not conserved and had no register. Where the fine
+    faces carry a Gamma that differs from the one the coarse face used, E
+    changes and Gamma does not: p = (E - kinetic) / Gamma is off. The
+    2nd-order scheme hid it (its limiter leaves Gamma exactly uniform at
+    the edge of the band); the WENO profile has tails of 1.7e-4 on Y there;
+  - fix: face registers of Gamma (s Gf and s, s = aperture x length x
+    contact speed; `moving::GammaFaces` on the CPU, FS.w on the GPU),
+    averaged over the two stages as the fluxes, and the correction
+    -+ (s Gf - Gamma s) of the uncovered coarse cell at the back-out and at
+    every fine substep (`cutRefluxCorrGm_`, both classes), through the same
+    redistribution as the species mass on a cut cell. The Gamma that
+    multiplies s is the one of the start of the coarse step: with the live
+    value the pressure stayed at 3.5e-6 on 2 subcycled levels and 1.1e-5
+    on 3 (each correction moves it, so the s of the coarse face and of the
+    fine ones no longer cancel);
+  - measured after: 1.0e-6 on 2 levels, 1.1e-6 on 2 subcycled levels,
+    1.3e-6 on 3 subcycled levels with the box (CPU), 9.5e-7 on the GPU;
+    the gates go back from 2e-4 to 2e-5 (CPU) and 5e-6 (GPU);
+  - nothing else moves: `rocket_overexpanded.ini` (2nd order, two gases,
+    subcycled) to t = 0.4 gives the same 315 files byte for byte;
+    `rocket_twogas_weno5.ini` to t = 3: y 1.09114 against 1.09114, thrust
+    2.4855 against 2.4855;
+  - left as it is: the two-gas classes WITHOUT bodies (`step2DY`, WENO5 +
+    RK3) do not reflux Gamma either. Not measured here.
+
   **WENO5 around bodies** (`feature/weno-bodies`; gates `weno_bodies` CI
   CPU, `cutcell_moving_gpu` and `body_species_gpu` CI GPU; case
   `cases/rocket_twogas_weno5.ini`, checked by `run --check` in CI).
@@ -1132,14 +1165,8 @@ normal velocity, slip). First brick laid:
     through a pressure pulse: mass drift 6.9e-9 over 116 steps;
   - two gases, interface carried with a box: on one level (N = 128)
     pressure and velocity uniform to 1.3e-6, as the 2nd-order scheme
-    (9.5e-7). On 3 subcycled levels 7.8e-5, where the 2nd-order scheme stays
-    at 1.7e-6 (2.5e-5 on 2 levels). Measured, not fixed: the figure is the
-    same without the body and nil on one level, so it comes from the
-    coarse-fine coupling and not from the scheme near the body. Probable
-    cause, not demonstrated: the WENO profile of the interface has tails (Y
-    within 1.7e-4 of 0 and 1) that reach the edge of the refined band,
-    where the state and Gamma are prolonged with independent slopes. The
-    gate is 2e-4 there; to be taken up again;
+    (9.5e-7). On 3 subcycled levels it was 7.8e-5: fixed by the reflux of
+    Gamma (entry below), 1.3e-6 since;
   - GPU: the flux kernels of that scheme are compiled as a second library
     from the same source (`MV_WENO`), so that the 2nd-order kernels are not
     recompiled differently: `rocket_overexpanded.ini` to t = 0.4 gives the

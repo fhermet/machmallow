@@ -20,8 +20,9 @@
 //      and a box crossing the domain, the CPU filling the ghosts of both
 //      classes;
 //   5. WENO5 away from the bodies (cfg.weno, cf. weno_bodies): gate 2 again
-//      on 3 levels, the two-gas kernel against moving::rateG. The pressure
-//      gate is the one of the CPU class there (2e-4: coarse-fine coupling).
+//      on 3 levels, the two-gas kernel against moving::rateG, and the
+//      reflux of Gamma from the face registers of the GPU (FS.w = s Gf):
+//      without it the pressure is off by 2.2e-5 there.
 //
 // Usage: ./body_species_gpu
 #include "amr/AmrGpuMLCut.hpp"
@@ -404,11 +405,11 @@ bool wenoGate(MetalContext& ctx) {
                 "a box, 3 subcycled levels, %d steps, up to %zu finest "
                 "patches: CPU/GPU state %.2e, scalars %.2e (gates 1e-4), "
                 "same hierarchy: %s; on the GPU max |p - 1| %.2e (gate "
-                "2e-4), species mass drift %.2e (gate 5e-6)\n",
+                "5e-6), species mass drift %.2e (gate 5e-6)\n",
                 a.steps, a.fine, a.worst.state, a.worst.scal,
                 a.worst.same ? "yes" : "NO", a.worst.pErr, a.drift);
     return a.worst.state < 1e-4 && a.worst.scal < 1e-4 && a.worst.same &&
-           a.worst.pErr < 2e-4 && a.drift < 5e-6 && a.fine > 0;
+           a.worst.pErr < 5e-6 && a.drift < 5e-6 && a.fine > 0;
 }
 
 // ---- gate 3: free body driven by a jet of gas 2 ----------------------------

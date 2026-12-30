@@ -140,6 +140,16 @@ of that scheme come from a second library, compiled from the same source
 with `MV_WENO`: the kernels of the 2nd-order scheme stay bit for bit what
 they were.
 
+At a coarse-fine interface the uncovered coarse cell is refluxed for the
+state and the species mass, and for $\Gamma$ too: $\Gamma$ is advected (a
+face of contact flux $s$ and face value $\Gamma_f$ gives
+$\mp s\,(\Gamma_f - \Gamma)$ to its two cells), so the registers hold
+$s\,\Gamma_f$ and $s$, and the coarse face is replaced by the fine ones
+with the $\Gamma$ of the start of the coarse step. Without it the energy
+is corrected and $\Gamma$ is not, and the pressure of an interface in a
+uniform flow is off wherever its profile reaches the edge of the refined
+band (7.8e-5 on 3 levels in WENO5, 1.3e-6 with it).
+
 ---
 
 ## 6. Viscous terms (`addViscousFluxes`)
