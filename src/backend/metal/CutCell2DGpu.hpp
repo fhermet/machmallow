@@ -66,8 +66,7 @@ public:
             };
             swap(mv_[k].fluxX, "mv_flux_x");
             swap(mv_[k].fluxY, "mv_flux_y");
-            swap(sp_[k].fluxX, "mv_flux_x_g");
-            swap(sp_[k].fluxY, "mv_flux_y_g");
+            swap(sp_[k].flux, "mv_flux_g");
         }
     }
     // Sides of the plain grid (mm::Side bits) that are tight walls: their
@@ -131,8 +130,8 @@ public:
                   sp_[k].f1Sx, sp_[k].f1Sy})
                 if (b) b->release();
             for (MTL::ComputePipelineState* p :
-                 {sp_[k].grad, sp_[k].fluxX, sp_[k].fluxY, sp_[k].du,
-                  sp_[k].apply})
+                 {sp_[k].grad, sp_[k].flux, sp_[k].du, sp_[k].apply,
+                  sp_[k].dc})
                 if (p) p->release();
         }
         if (libW_) libW_->release();
@@ -893,6 +892,17 @@ public:
     // stage-1 fluxes of the registers (written by mvRatePhase(keep))
     const Cons* mvF1x(int slot = -1) { return at_<Cons>(f1x_[slot < 0 ? 0 : 1], slot); }
     const Cons* mvF1y(int slot = -1) { return at_<Cons>(f1y_[slot < 0 ? 0 : 1], slot); }
+    // The state and U^n trade their buffers (plain grid or pool; the scalars
+    // too). With the predictor written beside U^n (mvUpdatePhase(toRef)),
+    // one swap makes it the state and a second one brings U^n back: neither
+    // the copy of mvSaveRef nor the one of mvRestoreRefGpu. The commands
+    // already encoded keep the buffers they were given; every address taken
+    // from the state before the swap is stale after it.
+    void mvSwapRef(bool pool) {
+        std::swap(pool ? qP_ : q_, pool ? qnP_ : qn_);
+        Sp& sp = sp_[pool ? 1 : 0];
+        if (sp.S) std::swap(sp.S, sp.Sn);
+    }
     // q <- U^n (saved by mvSaveRef), on the GPU so it can sit in a batch
     void mvRestoreRefGpu(const std::vector<int>* active = nullptr) {
         MTL::CommandBuffer* cmd = mvCmd_();
@@ -929,14 +939,10 @@ public:
         if (sp.S) { // two gases: + face scalars and the rate of the scalars
             MTL::Buffer* FSx = keep ? sp.f1Sx : sp.FSx;
             MTL::Buffer* FSy = keep ? sp.f1Sy : sp.FSy;
-            mvEncode_(cmd, sp.fluxX,
+            mvEncode_(cmd, sp.flux, // both families of faces in one pass
                       {q(active), m.M, gx(active), gy(active), sp.S, F,
-                       FSx},
-                      p, nx_ + 1, ny_, active);
-            mvEncode_(cmd, sp.fluxY,
-                      {q(active), m.M, gx(active), gy(active), sp.S, H,
-                       FSy},
-                      p, nx_, ny_ + 1, active);
+                       FSx, H, FSy},
+                      p, nx_ + 1, ny_ + 1, active);
             mvEncode_(cmd, sp.du,
                       {q(active), m.M, gx(active), gy(active), sp.S, F, H,
                        FSx, FSy, second ? m.dUb : m.dUa,
@@ -983,8 +989,12 @@ public:
     }
     // Hybrid divergence + gathered redistribution, then the update
     // q <- floor(q + dt D + extra). D^c ghosts and `extra` set by the caller.
-    void mvUpdatePhase(Real dt, const std::vector<int>* active = nullptr) {
+    // `toRef`: the new state goes to the buffers of U^n instead (cf.
+    // mvSwapRef), the state is left untouched.
+    void mvUpdatePhase(Real dt, const std::vector<int>* active = nullptr,
+                       bool toRef = false) {
         const Mv& m = mvOf_(active);
+        MTL::Buffer* qo = toRef ? (active ? qnP_ : qn_) : q(active);
         const MVParams p = mvParams_(active, dt, 0, 0);
         MTL::Buffer* Dc = active ? DcP_ : Dc_;
         MTL::Buffer* D = active ? DP_ : D_;
@@ -993,11 +1003,11 @@ public:
         if (sp.S) { // both redistributions and the update in one pass
             mvEncode_(cmd, sp.apply,
                       {q(active), sp.S, m.M, Dc, m.extra, sp.DcS, sp.extraS},
-                      p, nx_, ny_, active);
+                      p, nx_, ny_, active, qo, toRef ? sp.Sn : sp.S);
         } else {
             mvEncode_(cmd, m.hybrid, {m.M, Dc, D}, p, nx_, ny_, active);
             mvEncode_(cmd, m.apply, {q(active), m.M, D, m.extra}, p, nx_, ny_,
-                      active);
+                      active, qo);
         }
         mvDone_(cmd);
     }
@@ -1017,9 +1027,9 @@ private:
                     *dSb = nullptr, *DcS = nullptr, *DS = nullptr,
                     *extraS = nullptr, *FSx = nullptr, *FSy = nullptr,
                     *f1Sx = nullptr, *f1Sy = nullptr;
-        MTL::ComputePipelineState *grad = nullptr, *fluxX = nullptr,
-                                  *fluxY = nullptr, *du = nullptr,
-                                  *apply = nullptr, *dc = nullptr;
+        MTL::ComputePipelineState *grad = nullptr, *flux = nullptr,
+                                  *du = nullptr, *apply = nullptr,
+                                  *dc = nullptr;
     };
     Sp sp_[2];
     Real gLo_ = 0, gHi_ = 0, sHalf_ = 0;
@@ -1034,8 +1044,7 @@ private:
             return ctx_.makePipeline(lib_, (std::string(name) + sfx).c_str());
         };
         sp.grad = pso("mv_grad_g");
-        sp.fluxX = pso("mv_flux_x_g");
-        sp.fluxY = pso("mv_flux_y_g");
+        sp.flux = pso("mv_flux_g");
         sp.du = pso("mv_du_g");
         sp.apply = pso("mv_happly_g");
         sp.dc = pso("mv_dc_g");
@@ -1110,13 +1119,17 @@ private:
     }
     void mvEncode_(MTL::CommandBuffer* cmd, MTL::ComputePipelineState* pso,
                    std::initializer_list<MTL::Buffer*> bufs, const MVParams& p,
-                   int w, int h, const std::vector<int>* active) {
+                   int w, int h, const std::vector<int>* active,
+                   MTL::Buffer* out12 = nullptr,
+                   MTL::Buffer* out13 = nullptr) {
         MTL::ComputeCommandEncoder* enc = cmd->computeCommandEncoder();
         enc->setComputePipelineState(pso);
         int slot = 0;
         for (MTL::Buffer* b : bufs) enc->setBuffer(b, 0, slot++);
         enc->setBytes(&p, sizeof(p), slot++);
         enc->setBuffer(mvOf_(active).Mf, 0, 14); // flags (fixed index)
+        if (out12) enc->setBuffer(out12, 0, 12); // outputs of the update
+        if (out13) enc->setBuffer(out13, 0, 13);
         int z = 1;
         if (active) {
             setSlots_(*active);
