@@ -132,7 +132,10 @@ everything; just add the execution line to the right suite:
   the same bytes as the GPU, without a copy. Any layout change must stay
   consistent on both sides (and with the renderer).
 - The pool has a **capacity** (`amr.max_patches`, default ~1/8 of the working
-  set); its exhaustion raises an actionable error, not a crash.
+  set); its exhaustion raises an actionable error, not a crash. `AmrGpuMLCut`
+  has one pool per level instead, which starts small and grows with the
+  patches of the level (`growSlots_`, `CutCell2DGpu::growPool`): the
+  addresses taken from a pool are stale after a patch is made.
 
 The four AMR classes and their automatic selection: `Amr2`/`AmrGpu` (fast 2
 levels); `AmrML`/`AmrGpuML` (arbitrary depth, two-gas, WENO5, reaction). A

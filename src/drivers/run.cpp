@@ -367,6 +367,11 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
     std::printf("%d steps in %.2f s -> %.1f Mcell-steps/s, max %zu "
                 "patches\n",
                 steps, wall, cellSteps / wall / 1e6, maxPatches);
+    if constexpr (requires { amr.poolBytes(); }) // pools that grow
+        std::printf("GPU pools: %zu slots for a peak of %zu patches, "
+                    "%.0f MB\n",
+                    amr.slotsHeld(), amr.slotsPeak(),
+                    double(amr.poolBytes()) / 1048576.0);
     std::printf("rho in [%.4f, %.4f] | mass drift %.2e%s\n",
                 double(rhoMin), double(rhoMax),
                 std::fabs(amr.totalMass() - m0) / m0,
@@ -570,7 +575,8 @@ int list() {
         "             refine_box = x0 x1 y0 y1 (no gradient tagging outside:\n"
         "             the rest of the domain is a coarse buffer)\n"
         "             regrid_every subcycle max_patches (GPU pool cap ;\n"
-        "             0 = auto from device memory)\n"
+        "             0 = auto from device memory ; cut cells: pools grow\n"
+        "             with the patches, 0 = no cap)\n"
         "  [output]   frames prefix checkpoint checkpoint_every max_steps\n"
         "             every (1 frame every K steps ; overrides frames,\n"
         "             e.g. every = 1 = every iteration)\n"

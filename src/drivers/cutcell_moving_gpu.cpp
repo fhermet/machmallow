@@ -311,6 +311,72 @@ bool blob(MetalContext& ctx, bool o2) {
     return std::fabs(eG - eC) < 0.02 * eC && d < 1e-4 && same;
 }
 
+// ---- 3b. pools that grow with the patches --------------------------------------
+// The pool of a level starts with cfg.poolChunk slots and grows when it runs
+// out. The blob on 3 levels, with pools that grow at every patch or so
+// (chunk 1) and with pools that hold the whole domain from the start (the
+// former layout): the same states bit for bit, and far fewer slots held.
+// amr.max_patches below the need stops the run with a message.
+bool pools(MetalContext& ctx) {
+    const Blob B;
+    const int N = 32, levels = 3;
+    const auto wire = [&](auto& amr) {
+        amr.bodiesAt = [&](double t) {
+            return std::vector<Polygon>{
+                cutcell::translated(B.poly, B.ux * t, B.uy * t)};
+        };
+        amr.fillPhysicalGhosts = [&](auto& g, double t) {
+            B.fillOutside(g, t);
+        };
+        amr.fillPatchPhysical = [&](auto& g, double t, unsigned) {
+            B.fillOutside(g, t);
+        };
+        amr.ghostsCopyOrData = true;
+        amr.init([&](Real x, Real y) { return toCons(B.exact(x, y, 0)); });
+    };
+    AmrConfig small = config(levels, true, Real(0.02));
+    AmrConfig whole = small;
+    small.poolChunk = 1;
+    whole.poolChunk = 1 << 30;
+    AmrGpuMLCut a(ctx, N, N, 0, 0, 1, 1, small);
+    AmrGpuMLCut b(ctx, N, N, 0, 0, 1, 1, whole);
+    const std::size_t held0 = a.slotsHeld();
+    wire(a);
+    wire(b);
+    double t = 0;
+    while (t < B.tEnd - 1e-12) {
+        Real dt = Real(2) * Real(0.4) * Real(0.5 / N) /
+                  Real(1.0 + std::hypot(B.ux, B.uy));
+        if (t + double(dt) > B.tEnd) dt = Real(B.tEnd - t);
+        a.step(dt, t);
+        b.step(dt, t);
+        t += double(dt);
+    }
+    bool same = true;
+    const double d = gap(a, b, levels, same);
+    const std::size_t peak = a.slotsPeak();
+    const std::size_t ha = a.slotsHeld(), hb = b.slotsHeld();
+    AmrConfig tight = config(levels, true, Real(0.02));
+    tight.maxPatches = int(peak / 2);
+    bool stopped = false;
+    try {
+        AmrGpuMLCut c(ctx, N, N, 0, 0, 1, 1, tight);
+        wire(c);
+    } catch (const std::runtime_error& e) {
+        stopped = std::string(e.what()).find("amr.max_patches") !=
+                  std::string::npos;
+    }
+    std::printf("pools that grow, blob on 3 levels: gap with the pools of "
+                "the whole domain %.3e, same hierarchy: %s | slots held %zu "
+                "at start, %zu at the end for a peak of %zu in use (whole "
+                "domain: %zu) | max_patches = %d stops the run: %s\n",
+                d, same ? "yes" : "no", held0, ha, peak, hb, tight.maxPatches,
+                stopped ? "yes" : "no");
+    return d == 0.0 && same && a.slotsUsed() == b.slotsUsed() &&
+           peak == b.slotsPeak() && ha > held0 &&
+           ha <= peak + peak / 8 + std::size_t(levels) && ha < hb && stopped;
+}
+
 // ---- 4. shock piston ----------------------------------------------------------
 bool piston(MetalContext& ctx) {
     const double w = 0.25, c0 = 1.0, p0 = 1.0, rho0 = 1.4;
@@ -479,6 +545,7 @@ int main() {
     ok = closedBox(ctx) && ok;
     ok = blob(ctx, false) && ok;
     ok = blob(ctx, true) && ok;
+    ok = pools(ctx) && ok;
     ok = piston(ctx) && ok;
     ok = rayleigh(ctx) && ok;
     WENO = true;
