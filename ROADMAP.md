@@ -1147,6 +1147,49 @@ normal velocity, slip). First brick laid:
     cells do not form. The adapted jet stays within 5 % of the ambient
     pressure on the same line.
 
+  **Cost of the moving path on many patches** (`perf/moving-path-cost`; no
+  new gate: results bit for bit unchanged, covered by the lock-step gates of
+  the moving path). Profile of `rocket_exhaust_re1300.ini` (3 levels,
+  WENO5, two gases, 2431 patches) over 150 base steps from t = 2, 37.1 s:
+  45 % waiting for the GPU; 15 % in the hand-over of the cells the bodies
+  cover, of which 11 % sweeping the ghosts of EVERY patch for what a few
+  patches near the body hold; 6 % coarse-fine ghost values of the stage and
+  3 % copies of U^n, both on one core. On the GPU every kernel costs the
+  same whatever it computes (the redistribution as much as the WENO5
+  fluxes): the passes are bound by the memory they read, and the 64-byte
+  record of the moments is half of it (a kernel without it: 1.35 → 0.68 s).
+  Changes:
+  - **Hand-over**: only the units where a cell was handed over are swept
+    for their ghosts (the others hold zeros); zeroing in parallel.
+  - **Stage ghosts and copies of U^n in parallel** (the prolonged values
+    read the parent level only).
+  - **Fewer GPU passes with two gases**: `mv_dc_g` gives D^c of the state
+    and of the scalars in one pass (two before); `mv_happly_g` does both
+    redistributions and the update in one pass (three before), the same
+    operations in the same order. The fluxes of the first stage are written
+    straight into their own buffers (`mvRatePhase(keep)`) instead of being
+    copied there.
+  - **Flags of the cells in a buffer of their own** (`mvFlags`, 4 bytes),
+    with `MV_UNIT` where the record is exactly the one of a whole fluid cell
+    that nothing touches: the kernels take its values without reading the
+    record (`mvK0`, `mvLoad`, ... in `cutcell.metal`). The record stays
+    complete and is read wherever the bit is not set.
+  Measured, output files and trajectory log compared byte for byte with
+  `main`: the 150 steps 37.1 → **22.4 s**, in order 29.7 (CPU side), 28.0
+  (update in one pass), 27.0 (D^c in one pass, no copy of the fluxes), 22.4
+  (flags). The whole case to t = 3: 897 → **565 s** (3.1 → 5.0
+  Mcell-steps/s), same 4592 steps and 3170 patches, same trajectory file.
+  Also compared byte for byte over 60 steps: `piston_moving`,
+  `hot_moving_body` (one gas, two gases, two fluids), `rocket_tilt`,
+  `rocket_liftoff`, `rocket_twogas` (MUSCL and WENO5), `rocket_overexpanded`,
+  `train_tunnel_entry`, `rocket_exhaust`; restart of `rocket_twogas.ini`
+  and of `rocket_exhaust_re1300.ini` identical.
+  What is left of the 22.4 s: 38 % GPU time (plus 8 % in its 2700
+  synchronisations), geometry of the step 8 %, average of the fluxes of the
+  registers 6 %, restriction 5.5 %, regrid 5 %. Not done: the one-gas
+  kernels keep their separate passes and the one-gas gradient still reads
+  the record; the blit of U^n back before the second stage.
+
   **Bounds of Gamma in WENO5 with two gases** (`fix/weno-gamma-clamp`; gates
   `weno_suite` gate 9 CI CPU, `mlgpu_amr` gate 7 CI GPU). The RK stages of
   the two-gas WENO5 scheme without bodies (`stepWenoY`, `stepLevelWeno_`,
