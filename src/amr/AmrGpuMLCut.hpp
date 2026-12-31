@@ -751,6 +751,7 @@ private:
             cutcell::MovingGeometry M;
             std::vector<std::uint8_t> own;
             bool skip = false; // nothing moves here, pack still valid
+            bool handed = false; // a covered cell handed its content over
             std::vector<cutcell::InjCell> inj; // injecting cells of the step
         };
         std::vector<Unit> us;
@@ -882,11 +883,12 @@ private:
                         u.own[g.idx(i, j)] = 1;
                 }
             dev->packMoving(u.M, g.x0, g.y0, u.own.data(), u.sides,
-                            dev->mvMom(u.slot), pk.i0, pk.i1, pk.j0, pk.j1);
+                            dev->mvMom(u.slot), dev->mvFlags(u.slot), pk.i0,
+                            pk.i1, pk.j0, pk.j1);
             // injecting cells: no slope (mv_grad reads the mark; the cells
             // that stop blowing are in the window just packed, mark cleared)
             for (const cutcell::InjCell& c : u.inj)
-                dev->mvMom(u.slot)[g.idx(c.i, c.j)].pad0 = 1.0f;
+                dev->mvMarkInject(u.slot, g.idx(c.i, c.j));
         });
         bool anyInj = false;
         for (const Unit& u : us) anyInj = anyInj || !u.inj.empty();
@@ -1006,13 +1008,15 @@ private:
                 dev->mvFlush(); // (also: the update before read `extra`)
                 const std::size_t n =
                     std::size_t(us[0].g.totx()) * us[0].g.toty();
-                for (Unit& u : us) {
+                parallelFor(us.size(), [&](std::size_t ku) {
+                    const Unit& u = us[ku];
                     std::memset(dev->mvExtra(u.slot), 0, n * sizeof(Cons));
                     if (sp)
                         std::memset(dev->mvExtraS(u.slot), 0,
                                     n * sizeof(Cons));
-                }
+                });
                 for (Unit& u : us) {
+                    u.handed = false;
                     if (u.skip) continue;
                     const GridRef& g = u.g;
                     const Real V = g.dx * g.dy;
@@ -1031,6 +1035,7 @@ private:
                                 continue;
                             const std::size_t id = g.idx(i, j);
                             const double k0 = double(u.M.g0.at(i, j).vol);
+                            u.handed = true;
                             Cons M1 =
                                 dt * (second ? Real(0.5) * (dUa[id] + dUb[id])
                                              : dUa[id]);
@@ -1051,8 +1056,10 @@ private:
                                              dev->mvExtraS(u.slot));
                         }
                 }
-                for (Unit& u : us) { // extra in ghosts -> owning sibling
-                    if (!u.p) continue;
+                // extra in ghosts -> owning sibling. Only the units where a
+                // cell was handed over hold anything (the others are zero).
+                for (Unit& u : us) {
+                    if (!u.p || !u.handed) continue;
                     const Cons* ex = dev->mvExtra(u.slot);
                     for (int j = 0; j < ptx_; ++j)
                         for (int i = 0; i < ptx_; ++i) {
@@ -1147,12 +1154,12 @@ private:
         prepare(0, t, thBase); // caller filled the ghosts
         if (o2) {
             const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
-            for (const Unit& u : us)
-                dev->mvSaveRef(u.slot); // U^n (extended, with ghosts)
-            dev->mvRatePhase(0, false, act);
+            parallelFor(us.size(), [&](std::size_t ku) {
+                dev->mvSaveRef(us[ku].slot); // U^n (extended, with ghosts)
+            });
+            dev->mvRatePhase(0, false, act, true); // fluxes kept aside
             injectStage(0, false);
             composite(false); // predictor U*
-            dev->mvSaveFluxGpu(act); // stage-1 fluxes, for the registers
             if (gpuGhosts) {
                 dev->mvGhostPhase(act);
             } else {
@@ -1451,44 +1458,47 @@ private:
         Level& L = lvls_[l - 1];
         refreshBases_();
         Cons* out = L.pool->mvStage();
+        // The prolonged cells read the parent level only: in parallel, by
+        // chunks of the list. The physical ones share a scratch patch.
+        const auto prolonged = [&](const std::vector<MvStageCell>& cells,
+                                   Cons* dst, bool sc) {
+            const std::size_t chunk = 1024;
+            parallelFor((cells.size() + chunk - 1) / chunk,
+                        [&](std::size_t kc) {
+                const std::size_t k1 =
+                    std::min(cells.size(), (kc + 1) * chunk);
+                for (std::size_t k = kc * chunk; k < k1; ++k) {
+                    const MvStageCell& c = cells[k];
+                    if (c.phys) continue;
+                    const Patch& p = L.patches[std::size_t(c.patch)];
+                    const Patch* home =
+                        l >= 2 ? ownerAt_(l - 1, p.ci0, p.cj0) : nullptr;
+                    const int gfi = 2 * p.ci0 + (c.i - NG);
+                    const int gfj = 2 * p.cj0 + (c.j - NG);
+                    const int cg = (gfi >= 0) ? gfi / 2 : (gfi - 1) / 2;
+                    const int cgj = (gfj >= 0) ? gfj / 2 : (gfj - 1) / 2;
+                    dst[k] = prolong_(l, home, cg, cgj, gfi - 2 * cg,
+                                      gfj - 2 * cgj, theta, sc);
+                }
+            });
+        };
+        prolonged(L.mvStageCells, out, false);
         int scratchOf = -1;
         for (std::size_t k = 0; k < L.mvStageCells.size(); ++k) {
             const MvStageCell& c = L.mvStageCells[k];
+            if (!c.phys) continue;
             const Patch& p = L.patches[std::size_t(c.patch)];
-            if (c.phys) {
-                GridRef s = patchRef(l, p);
-                if (scratchOf != c.patch) {
-                    mvScratch_.assign(poolN_(), Cons{1, 0, 0, Real(2.5)});
-                    s.q = mvScratch_.data();
-                    fillPatchPhysical(s, t1, domainSides_(l, p));
-                    scratchOf = c.patch;
-                }
-                out[k] = mvScratch_[pidx_(c.i, c.j)];
-                continue;
+            GridRef s = patchRef(l, p);
+            if (scratchOf != c.patch) {
+                mvScratch_.assign(poolN_(), Cons{1, 0, 0, Real(2.5)});
+                s.q = mvScratch_.data();
+                fillPatchPhysical(s, t1, domainSides_(l, p));
+                scratchOf = c.patch;
             }
-            const Patch* home =
-                l >= 2 ? ownerAt_(l - 1, p.ci0, p.cj0) : nullptr;
-            const int gfi = 2 * p.ci0 + (c.i - NG);
-            const int gfj = 2 * p.cj0 + (c.j - NG);
-            const int cg = (gfi >= 0) ? gfi / 2 : (gfi - 1) / 2;
-            const int cgj = (gfj >= 0) ? gfj / 2 : (gfj - 1) / 2;
-            out[k] = prolong_(l, home, cg, cgj, gfi - 2 * cg, gfj - 2 * cgj,
-                              theta);
+            out[k] = mvScratch_[pidx_(c.i, c.j)];
         }
         if (!cfg_.species) return;
-        Cons* outS = L.pool->mvStageS();
-        for (std::size_t k = 0; k < L.mvStageCellsS.size(); ++k) {
-            const MvStageCell& c = L.mvStageCellsS[k];
-            const Patch& p = L.patches[std::size_t(c.patch)];
-            const Patch* home =
-                l >= 2 ? ownerAt_(l - 1, p.ci0, p.cj0) : nullptr;
-            const int gfi = 2 * p.ci0 + (c.i - NG);
-            const int gfj = 2 * p.cj0 + (c.j - NG);
-            const int cg = (gfi >= 0) ? gfi / 2 : (gfi - 1) / 2;
-            const int cgj = (gfj >= 0) ? gfj / 2 : (gfj - 1) / 2;
-            outS[k] = prolong_(l, home, cg, cgj, gfi - 2 * cg, gfj - 2 * cgj,
-                               theta, true);
-        }
+        prolonged(L.mvStageCellsS, L.pool->mvStageS(), true);
     }
 
     // Tagging band of a moving body: where the boundary is, and where it will

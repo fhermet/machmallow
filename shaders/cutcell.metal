@@ -650,6 +650,39 @@ constant int MV_WALLX = 64;  // hi x-face on a tight wall of the domain
 constant int MV_WALLY = 128; // hi y-face on a tight wall of the domain
 constant int MV_HEATT = 256; // wall held at the temperature pad1
 constant int MV_HEATQ = 512; // wall giving the heat flux pad1
+// Flags of each cell in a buffer of their own (4 bytes against the 64 of the
+// record), with MV_UNIT where the record is the one of a whole fluid cell
+// that nothing touches: k0 = k1 = ax = ay = 1 and every other field 0. The
+// kernels then take these values without reading the record (most cells of
+// a run; the record is what they read most), bit for bit the same.
+constant int MV_UNIT = 1 << 20;
+inline float mvK0(device const MVMom* M, device const uint* Mf, int c) {
+    return (Mf[c] & uint(MV_UNIT)) ? 1.0f : M[c].k0;
+}
+inline float mvK1(device const MVMom* M, device const uint* Mf, int c) {
+    return (Mf[c] & uint(MV_UNIT)) ? 1.0f : M[c].k1;
+}
+inline float mvAx(device const MVMom* M, device const uint* Mf, int c) {
+    return (Mf[c] & uint(MV_UNIT)) ? 1.0f : M[c].ax;
+}
+inline float mvAy(device const MVMom* M, device const uint* Mf, int c) {
+    return (Mf[c] & uint(MV_UNIT)) ? 1.0f : M[c].ay;
+}
+inline MVMom mvLoad(device const MVMom* M, device const uint* Mf, int c) {
+    const int f = int(Mf[c]);
+    if (!(f & MV_UNIT)) return M[c];
+    MVMom m;
+    m.k0 = 1.0f; m.k1 = 1.0f; m.ax = 1.0f; m.ay = 1.0f;
+    m.ebA = 0.0f; m.nox = 0.0f; m.noy = 0.0f; m.wx = 0.0f; m.wy = 0.0f;
+    m.cx0 = 0.0f; m.cy0 = 0.0f; m.cx1 = 0.0f; m.cy1 = 0.0f;
+    m.flags = f & ~MV_UNIT; m.pad0 = 0.0f; m.pad1 = 0.0f;
+    return m;
+}
+// (k0 or k1 through the float view of the record, for the gradients)
+inline float mvVol(device const float* M, device const uint* Mf, int c,
+                   int vo) {
+    return (Mf[c] & uint(MV_UNIT)) ? 1.0f : M[c * 16 + vo];
+}
 
 struct MVP {
     int tx, ty, nx, ny;
@@ -717,11 +750,12 @@ inline float mvWeno5(float v0, float v1, float v2, float v3, float v4) {
     const float w2 = 0.3f / ((EPS + b2) * (EPS + b2));
     return (w0 * q0 + w1 * q1 + w2 * q2) / (w0 + w1 + w2);
 }
-inline bool mvWenoFace(device const MVMom* M, int id, int st) {
+inline bool mvWenoFace(device const MVMom* M,
+                       device const uint* Mf, int id, int st) {
     const float full = 1.0f - 1e-6f;
     for (int k = -2; k <= 3; ++k) {
         const int c = id + k * st;
-        if (M[c].k0 < full || M[c].k1 < full) return false;
+        if (mvK0(M, Mf, c) < full || mvK1(M, Mf, c) < full) return false;
     }
     return true;
 }
@@ -736,16 +770,17 @@ inline void mvWenoLR(thread float4* w, thread float4& L, thread float4& R) {
 }
 #endif
 inline void mvFluxXBody(device const float4* q, device const MVMom* M,
+                        device const uint* Mf,
                         device const float4* Gdx, device const float4* Gdy,
                         device float4* Fx, constant MVP& P, int base, int i,
                         int j) {
     const int id = base + j * P.tx + i;
-    const float a = M[id].ax;
+    const float a = mvAx(M, Mf, id);
     if (a <= TINY) { Fx[id] = float4(0.0f); return; }
-    const float ox = (M[id].flags & MV_CONSTX) ? 0.0f : 0.5f * P.dx;
+    const float ox = (int(Mf[id]) & MV_CONSTX) ? 0.0f : 0.5f * P.dx;
 #ifdef MV_WENO
     float4 wL, wR;
-    if (!(M[id].flags & MV_CONSTX) && mvWenoFace(M, id, 1)) {
+    if (!(int(Mf[id]) & MV_CONSTX) && mvWenoFace(M, Mf, id, 1)) {
         float4 w[6];
         for (int k = 0; k < 6; ++k) w[k] = toPrim(q[id + k - 2]);
         mvWenoLR(w, wL, wR);
@@ -759,7 +794,7 @@ inline void mvFluxXBody(device const float4* q, device const MVMom* M,
                             0.0f);
 #endif
     float4 f = (a * P.dy) *
-               ((M[id].flags & MV_WALLX)
+               ((int(Mf[id]) & MV_WALLX)
                     ? (i < NG ? wallFluxX(wR, -wR.y) : wallFluxX(wL, wL.y))
                     : hllcFluxX(wL, wR));
     if (P.mu > 0.0f) { // Stokes + Fourier (as ccFluxXo2Body)
@@ -778,16 +813,17 @@ inline void mvFluxXBody(device const float4* q, device const MVMom* M,
     Fx[id] = f;
 }
 inline void mvFluxYBody(device const float4* q, device const MVMom* M,
+                        device const uint* Mf,
                         device const float4* Gdx, device const float4* Gdy,
                         device float4* Fy, constant MVP& P, int base, int i,
                         int j) {
     const int id = base + j * P.tx + i;
-    const float a = M[id].ay;
+    const float a = mvAy(M, Mf, id);
     if (a <= TINY) { Fy[id] = float4(0.0f); return; }
-    const float oy = (M[id].flags & MV_CONSTY) ? 0.0f : 0.5f * P.dy;
+    const float oy = (int(Mf[id]) & MV_CONSTY) ? 0.0f : 0.5f * P.dy;
 #ifdef MV_WENO
     float4 wB, wT;
-    if (!(M[id].flags & MV_CONSTY) && mvWenoFace(M, id, P.tx)) {
+    if (!(int(Mf[id]) & MV_CONSTY) && mvWenoFace(M, Mf, id, P.tx)) {
         float4 w[6];
         for (int k = 0; k < 6; ++k) w[k] = toPrim(q[id + (k - 2) * P.tx]);
         mvWenoLR(w, wB, wT);
@@ -802,7 +838,7 @@ inline void mvFluxYBody(device const float4* q, device const MVMom* M,
                             Gdy[id + P.tx], 0.0f, -oy);
 #endif
     float4 f = (a * P.dx) *
-               ((M[id].flags & MV_WALLY)
+               ((int(Mf[id]) & MV_WALLY)
                     ? (j < NG ? wallFluxY(wT, -wT.z) : wallFluxY(wB, wB.z))
                     : hllcFluxY(wB, wT));
     if (P.mu > 0.0f) {
@@ -822,12 +858,13 @@ inline void mvFluxYBody(device const float4* q, device const MVMom* M,
 }
 // Extensive rate dU (not divided by the volume): face balance + moving wall.
 inline void mvDuBody(device const float4* q, device const MVMom* M,
+                     device const uint* Mf,
                      device const float4* Gdx, device const float4* Gdy,
                      device const float4* Fx, device const float4* Fy,
                      device float4* dU, constant MVP& P, int base, int i,
                      int j) {
     const int id = base + j * P.tx + i;
-    const MVMom m = M[id];
+    const MVMom m = mvLoad(M, Mf, id);
     if (!(m.flags & MV_ALIVE)) { dU[id] = float4(0.0f); return; }
     float4 d = (Fx[id - 1] - Fx[id]) + (Fy[id - P.tx] - Fy[id]);
     if (m.ebA > 0.0f) {
@@ -864,11 +901,12 @@ inline void mvDuBody(device const float4* q, device const MVMom* M,
 // Conservative rate D^c = (M1 / (kappa1 V) - U_ref) / dt on the cells holding
 // fluid at t^{n+1}; M1 = kappa0 V U_ref + dt dU. Covered cells: 0 (CPU).
 inline void mvDcBody(device const float4* q, device const MVMom* M,
+                     device const uint* Mf,
                      device const float4* dUa, device const float4* dUb,
                      device float4* Dc, constant MVP& P, int base, int i,
                      int j) {
     const int id = base + j * P.tx + i;
-    const MVMom m = M[id];
+    const MVMom m = mvLoad(M, Mf, id);
     if (!(m.flags & MV_ALIVE) || m.k1 <= TINY) { Dc[id] = float4(0.0f); return; }
     const float4 d = P.avg ? 0.5f * (dUa[id] + dUb[id]) : dUa[id];
     // cancellation-free form of (M1/(kappa1 V) - U)/dt (cf. the CPU)
@@ -877,46 +915,49 @@ inline void mvDcBody(device const float4* q, device const MVMom* M,
     Dc[id] = (1.0f / (m.k1 * V)) * d + ((k0e - m.k1) / (m.k1 * P.dt)) * q[id];
 }
 // (S, D^nc) over the owned 3x3 neighbours holding fluid at t^{n+1}.
-inline void mvNeighAvg(device const MVMom* M, device const float4* Dc, int id,
+inline void mvNeighAvg(device const MVMom* M,
+                       device const uint* Mf, device const float4* Dc, int id,
                        int tx, thread float& S, thread float4& Dnc) {
     S = 0.0f;
     float4 w = float4(0.0f);
     for (int dj = -1; dj <= 1; ++dj)
         for (int di = -1; di <= 1; ++di) {
             const int nb = id + dj * tx + di;
-            const float k = M[nb].k1;
-            if ((M[nb].flags & MV_OWN) && k > TINY) { S += k; w += k * Dc[nb]; }
+            const float k = mvK1(M, Mf, nb);
+            if ((int(Mf[nb]) & MV_OWN) && k > TINY) { S += k; w += k * Dc[nb]; }
         }
     Dnc = w / S;
 }
 // Hybrid divergence + redistribution in GATHER form (cf. ccHybridBody): a
 // cell collects what its owned cut neighbours shed to it.
-inline void mvHybridBody(device const MVMom* M, device const float4* Dc,
+inline void mvHybridBody(device const MVMom* M,
+                         device const uint* Mf, device const float4* Dc,
                          device float4* D, constant MVP& P, int base, int i,
                          int j) {
     const int id = base + j * P.tx + i;
-    const float kc = M[id].k1;
+    const float kc = mvK1(M, Mf, id);
     if (kc <= TINY) { D[id] = float4(0.0f); return; }
     float Sc; float4 Dncc;
-    mvNeighAvg(M, Dc, id, P.tx, Sc, Dncc);
+    mvNeighAvg(M, Mf, Dc, id, P.tx, Sc, Dncc);
     float4 Dv = kc * Dc[id] + (1.0f - kc) * Dncc;
     for (int dj = -1; dj <= 1; ++dj)
         for (int di = -1; di <= 1; ++di) {
             const int nb = id + dj * P.tx + di;
-            const float kn = M[nb].k1;
-            if (!(M[nb].flags & MV_OWN) || kn <= TINY || kn >= 1.0f - TINY)
+            const float kn = mvK1(M, Mf, nb);
+            if (!(int(Mf[nb]) & MV_OWN) || kn <= TINY || kn >= 1.0f - TINY)
                 continue;
             float Sn; float4 Dncn;
-            mvNeighAvg(M, Dc, nb, P.tx, Sn, Dncn);
+            mvNeighAvg(M, Mf, Dc, nb, P.tx, Sn, Dncn);
             Dv += (kn * (1.0f - kn) / Sn) * (Dc[nb] - Dncn);
         }
     D[id] = Dv;
 }
 inline void mvApplyBody(device float4* q, device const MVMom* M,
+                        device const uint* Mf,
                         device const float4* D, device const float4* extra,
                         constant MVP& P, int base, int i, int j) {
     const int id = base + j * P.tx + i;
-    if (M[id].k1 <= TINY) return; // covered at t^{n+1}: left as is
+    if (mvK1(M, Mf, id) <= TINY) return; // covered at t^{n+1}: left as is
     q[id] = floorState(q[id] + P.dt * D[id] + extra[id]);
 }
 
@@ -936,24 +977,27 @@ kernel void mv_grad(device const float4* q [[buffer(0)]],
 }
 kernel void mv_flux_x(device const float4* q [[buffer(0)]],
                       device const MVMom* M [[buffer(1)]],
+                      device const uint* Mf [[buffer(14)]],
                       device const float4* Gdx [[buffer(2)]],
                       device const float4* Gdy [[buffer(3)]],
                       device float4* Fx [[buffer(4)]],
                       constant MVP& P [[buffer(5)]],
                       uint2 g [[thread_position_in_grid]]) {
-    mvFluxXBody(q, M, Gdx, Gdy, Fx, P, 0, int(g.x) + NG - 1, int(g.y) + NG);
+    mvFluxXBody(q, M, Mf, Gdx, Gdy, Fx, P, 0, int(g.x) + NG - 1, int(g.y) + NG);
 }
 kernel void mv_flux_y(device const float4* q [[buffer(0)]],
                       device const MVMom* M [[buffer(1)]],
+                      device const uint* Mf [[buffer(14)]],
                       device const float4* Gdx [[buffer(2)]],
                       device const float4* Gdy [[buffer(3)]],
                       device float4* Fy [[buffer(4)]],
                       constant MVP& P [[buffer(5)]],
                       uint2 g [[thread_position_in_grid]]) {
-    mvFluxYBody(q, M, Gdx, Gdy, Fy, P, 0, int(g.x) + NG, int(g.y) + NG - 1);
+    mvFluxYBody(q, M, Mf, Gdx, Gdy, Fy, P, 0, int(g.x) + NG, int(g.y) + NG - 1);
 }
 kernel void mv_du(device const float4* q [[buffer(0)]],
                   device const MVMom* M [[buffer(1)]],
+                  device const uint* Mf [[buffer(14)]],
                   device const float4* Gdx [[buffer(2)]],
                   device const float4* Gdy [[buffer(3)]],
                   device const float4* Fx [[buffer(4)]],
@@ -961,31 +1005,35 @@ kernel void mv_du(device const float4* q [[buffer(0)]],
                   device float4* dU [[buffer(6)]],
                   constant MVP& P [[buffer(7)]],
                   uint2 g [[thread_position_in_grid]]) {
-    mvDuBody(q, M, Gdx, Gdy, Fx, Fy, dU, P, 0, int(g.x) + NG, int(g.y) + NG);
+    mvDuBody(q, M, Mf, Gdx, Gdy, Fx, Fy, dU, P, 0, int(g.x) + NG,
+             int(g.y) + NG);
 }
 kernel void mv_dc(device const float4* q [[buffer(0)]],
                   device const MVMom* M [[buffer(1)]],
+                  device const uint* Mf [[buffer(14)]],
                   device const float4* dUa [[buffer(2)]],
                   device const float4* dUb [[buffer(3)]],
                   device float4* Dc [[buffer(4)]],
                   constant MVP& P [[buffer(5)]],
                   uint2 g [[thread_position_in_grid]]) {
-    mvDcBody(q, M, dUa, dUb, Dc, P, 0, int(g.x) + NG, int(g.y) + NG);
+    mvDcBody(q, M, Mf, dUa, dUb, Dc, P, 0, int(g.x) + NG, int(g.y) + NG);
 }
 kernel void mv_hybrid(device const MVMom* M [[buffer(0)]],
+                      device const uint* Mf [[buffer(14)]],
                       device const float4* Dc [[buffer(1)]],
                       device float4* D [[buffer(2)]],
                       constant MVP& P [[buffer(3)]],
                       uint2 g [[thread_position_in_grid]]) {
-    mvHybridBody(M, Dc, D, P, 0, int(g.x) + NG, int(g.y) + NG);
+    mvHybridBody(M, Mf, Dc, D, P, 0, int(g.x) + NG, int(g.y) + NG);
 }
 kernel void mv_apply(device float4* q [[buffer(0)]],
                      device const MVMom* M [[buffer(1)]],
+                     device const uint* Mf [[buffer(14)]],
                      device const float4* D [[buffer(2)]],
                      device const float4* extra [[buffer(3)]],
                      constant MVP& P [[buffer(4)]],
                      uint2 g [[thread_position_in_grid]]) {
-    mvApplyBody(q, M, D, extra, P, 0, int(g.x) + NG, int(g.y) + NG);
+    mvApplyBody(q, M, Mf, D, extra, P, 0, int(g.x) + NG, int(g.y) + NG);
 }
 
 // Ghost exchange on the GPU: f[dst] = f[src] for a list of (dst, src) cell
@@ -1038,28 +1086,31 @@ kernel void mv_grad_pool(device const float4* q [[buffer(0)]],
 }
 kernel void mv_flux_x_pool(device const float4* q [[buffer(0)]],
                            device const MVMom* M [[buffer(1)]],
+                           device const uint* Mf [[buffer(14)]],
                            device const float4* Gdx [[buffer(2)]],
                            device const float4* Gdy [[buffer(3)]],
                            device float4* Fx [[buffer(4)]],
                            constant MVP& P [[buffer(5)]],
                            device const uint* slots [[buffer(6)]],
                            uint3 g [[thread_position_in_grid]]) {
-    mvFluxXBody(q, M, Gdx, Gdy, Fx, P, int(slots[g.z]) * P.stride,
+    mvFluxXBody(q, M, Mf, Gdx, Gdy, Fx, P, int(slots[g.z]) * P.stride,
                 int(g.x) + NG - 1, int(g.y) + NG);
 }
 kernel void mv_flux_y_pool(device const float4* q [[buffer(0)]],
                            device const MVMom* M [[buffer(1)]],
+                           device const uint* Mf [[buffer(14)]],
                            device const float4* Gdx [[buffer(2)]],
                            device const float4* Gdy [[buffer(3)]],
                            device float4* Fy [[buffer(4)]],
                            constant MVP& P [[buffer(5)]],
                            device const uint* slots [[buffer(6)]],
                            uint3 g [[thread_position_in_grid]]) {
-    mvFluxYBody(q, M, Gdx, Gdy, Fy, P, int(slots[g.z]) * P.stride,
+    mvFluxYBody(q, M, Mf, Gdx, Gdy, Fy, P, int(slots[g.z]) * P.stride,
                 int(g.x) + NG, int(g.y) + NG - 1);
 }
 kernel void mv_du_pool(device const float4* q [[buffer(0)]],
                        device const MVMom* M [[buffer(1)]],
+                       device const uint* Mf [[buffer(14)]],
                        device const float4* Gdx [[buffer(2)]],
                        device const float4* Gdy [[buffer(3)]],
                        device const float4* Fx [[buffer(4)]],
@@ -1068,37 +1119,41 @@ kernel void mv_du_pool(device const float4* q [[buffer(0)]],
                        constant MVP& P [[buffer(7)]],
                        device const uint* slots [[buffer(8)]],
                        uint3 g [[thread_position_in_grid]]) {
-    mvDuBody(q, M, Gdx, Gdy, Fx, Fy, dU, P, int(slots[g.z]) * P.stride,
+    mvDuBody(q, M, Mf, Gdx, Gdy, Fx, Fy, dU, P, int(slots[g.z]) * P.stride,
              int(g.x) + NG, int(g.y) + NG);
 }
 kernel void mv_dc_pool(device const float4* q [[buffer(0)]],
                        device const MVMom* M [[buffer(1)]],
+                       device const uint* Mf [[buffer(14)]],
                        device const float4* dUa [[buffer(2)]],
                        device const float4* dUb [[buffer(3)]],
                        device float4* Dc [[buffer(4)]],
                        constant MVP& P [[buffer(5)]],
                        device const uint* slots [[buffer(6)]],
                        uint3 g [[thread_position_in_grid]]) {
-    mvDcBody(q, M, dUa, dUb, Dc, P, int(slots[g.z]) * P.stride,
+    mvDcBody(q, M, Mf, dUa, dUb, Dc, P, int(slots[g.z]) * P.stride,
              int(g.x) + NG, int(g.y) + NG);
 }
 kernel void mv_hybrid_pool(device const MVMom* M [[buffer(0)]],
+                           device const uint* Mf [[buffer(14)]],
                            device const float4* Dc [[buffer(1)]],
                            device float4* D [[buffer(2)]],
                            constant MVP& P [[buffer(3)]],
                            device const uint* slots [[buffer(4)]],
                            uint3 g [[thread_position_in_grid]]) {
-    mvHybridBody(M, Dc, D, P, int(slots[g.z]) * P.stride, int(g.x) + NG,
+    mvHybridBody(M, Mf, Dc, D, P, int(slots[g.z]) * P.stride, int(g.x) + NG,
                  int(g.y) + NG);
 }
 kernel void mv_apply_pool(device float4* q [[buffer(0)]],
                           device const MVMom* M [[buffer(1)]],
+                          device const uint* Mf [[buffer(14)]],
                           device const float4* D [[buffer(2)]],
                           device const float4* extra [[buffer(3)]],
                           constant MVP& P [[buffer(4)]],
                           device const uint* slots [[buffer(5)]],
                           uint3 g [[thread_position_in_grid]]) {
-    mvApplyBody(q, M, D, extra, P, int(slots[g.z]) * P.stride, int(g.x) + NG,
+    mvApplyBody(q, M, Mf, D, extra, P, int(slots[g.z]) * P.stride,
+                int(g.x) + NG,
                 int(g.y) + NG);
 }
 
@@ -1215,12 +1270,13 @@ inline float4 floorStateG(float4 q, float G) {
 
 // ccGradBody on the primitives of each cell's own Gamma (S[..].y).
 inline void mvGradGBody(device const float4* q, device const float* vol,
+                        device const uint* Mf,
                         int vo, device const float4* S, device float4* Gdx,
                         device float4* Gdy, int tx, float dx, float dy,
                         int base, int i, int j) {
     const int vs = 16;
     const int id = base + j * tx + i;
-    if (vol[id * vs + vo] <= TINY) { Gdx[id] = float4(0.0f);
+    if (mvVol(vol, Mf, id, vo) <= TINY) { Gdx[id] = float4(0.0f);
         Gdy[id] = float4(0.0f); return; }
     const float4 wc = toPrimG(q[id], S[id].y);
     float Sxx = 0.0f, Sxy = 0.0f, Syy = 0.0f;
@@ -1230,7 +1286,7 @@ inline void mvGradGBody(device const float4* q, device const float* vol,
         for (int di = -1; di <= 1; ++di) {
             if (di == 0 && dj == 0) continue;
             const int nb = id + dj * tx + di;
-            if (vol[nb * vs + vo] <= TINY) continue;
+            if (mvVol(vol, Mf, nb, vo) <= TINY) continue;
             const float dxk = float(di) * dx, dyk = float(dj) * dy;
             const float w = 1.0f / (dxk * dxk + dyk * dyk);
             Sxx += w * dxk * dxk; Sxy += w * dxk * dyk; Syy += w * dyk * dyk;
@@ -1255,10 +1311,10 @@ inline void mvGradGBody(device const float4* q, device const float* vol,
                               0.02f * min(whi[c] - wlo[c], 0.25f * scale);
             // direction by direction, then the diagonals (cf. lsqGradients)
             const float up = whi[c] - wc[c] + tol, dn = wlo[c] - wc[c] - tol;
-            const bool xm = vol[(id - 1) * vs + vo] > TINY;
-            const bool xp = vol[(id + 1) * vs + vo] > TINY;
-            const bool ym = vol[(id - tx) * vs + vo] > TINY;
-            const bool yp = vol[(id + tx) * vs + vo] > TINY;
+            const bool xm = mvVol(vol, Mf, (id - 1), vo) > TINY;
+            const bool xp = mvVol(vol, Mf, (id + 1), vo) > TINY;
+            const bool ym = mvVol(vol, Mf, (id - tx), vo) > TINY;
+            const bool yp = mvVol(vol, Mf, (id + tx), vo) > TINY;
             const float ex = gx * dx, ey = gy * dy;
             float px = 1.0f, py = 1.0f;
             if (xp || !xm) px = min(px, bjLim(ex, up, dn, tol));
@@ -1268,7 +1324,7 @@ inline void mvGradGBody(device const float4* q, device const float* vol,
             float pd = 1.0f;
             for (int dj = -1; dj <= 1; dj += 2)
                 for (int di = -1; di <= 1; di += 2)
-                    if (vol[(id + dj * tx + di) * vs + vo] > TINY)
+                    if (mvVol(vol, Mf, (id + dj * tx + di), vo) > TINY)
                         pd = min(pd, bjLim(px * ex * float(di) +
                                            py * ey * float(dj), up, dn, tol));
             gdx[c] = (px * pd) * gx; gdy[c] = (py * pd) * gy;
@@ -1283,10 +1339,11 @@ inline float mvY(device const float4* q, device const float4* S, int id) {
 // MC slopes of (Y, Gamma) along the stride `st`, over the fluid cells of the
 // stage geometry (none next to a wall).
 inline float2 mvSlopeYG(device const float4* q, device const float4* S,
-                        device const MVMom* M, int id, int st, int stage) {
-    const float kc = stage == 0 ? M[id].k0 : M[id].k1;
-    const float km = stage == 0 ? M[id - st].k0 : M[id - st].k1;
-    const float kp = stage == 0 ? M[id + st].k0 : M[id + st].k1;
+                        device const MVMom* M,
+                        device const uint* Mf, int id, int st, int stage) {
+    const float kc = stage == 0 ? mvK0(M, Mf, id) : mvK1(M, Mf, id);
+    const float km = stage == 0 ? mvK0(M, Mf, id - st) : mvK1(M, Mf, id - st);
+    const float kp = stage == 0 ? mvK0(M, Mf, id + st) : mvK1(M, Mf, id + st);
     if (kc <= TINY || km <= TINY || kp <= TINY) return float2(0.0f);
     const float yc = mvY(q, S, id), gc = S[id].y;
     return float2(mcSlope1(yc - mvY(q, S, id - st), mvY(q, S, id + st) - yc),
@@ -1295,6 +1352,7 @@ inline float2 mvSlopeYG(device const float4* q, device const float4* S,
 // One face between the cell `id` and the next along the stride `st`
 // (1: x-face, P.tx: y-face); `al` = aperture * length.
 inline void mvFaceG(device const float4* q, device const MVMom* M,
+                    device const uint* Mf,
                     device const float4* Gdx, device const float4* Gdy,
                     device const float4* S, device float4* F,
                     device float4* FS, constant MVP& P, int id, int st,
@@ -1302,8 +1360,8 @@ inline void mvFaceG(device const float4* q, device const MVMom* M,
     const bool x = st == 1;
     const float o = cst ? 0.0f : 0.5f * (x ? P.dx : P.dy);
     const float h = cst ? 0.0f : P.sHalf;
-    const float2 sL = mvSlopeYG(q, S, M, id, st, P.stage);
-    const float2 sR = mvSlopeYG(q, S, M, id + st, st, P.stage);
+    const float2 sL = mvSlopeYG(q, S, M, Mf, id, st, P.stage);
+    const float2 sR = mvSlopeYG(q, S, M, Mf, id + st, st, P.stage);
 #ifndef MV_WENO
     const float YL = mvY(q, S, id) + h * sL.x;
     const float YR = mvY(q, S, id + st) - h * sR.x;
@@ -1322,7 +1380,7 @@ inline void mvFaceG(device const float4* q, device const MVMom* M,
                       x ? o : 0.0f, x ? 0.0f : o);
     float4 wR = recon(toPrimG(q[id + st], S[id + st].y), Gdx[id + st],
                       Gdy[id + st], x ? -o : 0.0f, x ? 0.0f : -o);
-    if (!cst && tw == 0 && mvWenoFace(M, id, st)) {
+    if (!cst && tw == 0 && mvWenoFace(M, Mf, id, st)) {
         // WENO5 away from the bodies: states, Y and Gamma of the face
         float4 w[6];
         float Yc[6], Gc[6];
@@ -1396,33 +1454,36 @@ inline void mvFaceG(device const float4* q, device const MVMom* M,
     FS[id] = float4(fp, al * ss, Gf, al * ss * Gf);
 }
 inline void mvFluxXGBody(device const float4* q, device const MVMom* M,
+                         device const uint* Mf,
                          device const float4* Gdx, device const float4* Gdy,
                          device const float4* S, device float4* Fx,
                          device float4* FSx, constant MVP& P, int base, int i,
                          int j) {
     const int id = base + j * P.tx + i;
-    const float a = M[id].ax;
+    const float a = mvAx(M, Mf, id);
     if (a <= TINY) { Fx[id] = float4(0.0f); FSx[id] = float4(0.0f); return; }
-    mvFaceG(q, M, Gdx, Gdy, S, Fx, FSx, P, id, 1, a * P.dy,
-            (M[id].flags & MV_CONSTX) != 0,
-            (M[id].flags & MV_WALLX) ? (i < NG ? -1 : 1) : 0);
+    mvFaceG(q, M, Mf, Gdx, Gdy, S, Fx, FSx, P, id, 1, a * P.dy,
+            (int(Mf[id]) & MV_CONSTX) != 0,
+            (int(Mf[id]) & MV_WALLX) ? (i < NG ? -1 : 1) : 0);
 }
 inline void mvFluxYGBody(device const float4* q, device const MVMom* M,
+                         device const uint* Mf,
                          device const float4* Gdx, device const float4* Gdy,
                          device const float4* S, device float4* Fy,
                          device float4* FSy, constant MVP& P, int base, int i,
                          int j) {
     const int id = base + j * P.tx + i;
-    const float a = M[id].ay;
+    const float a = mvAy(M, Mf, id);
     if (a <= TINY) { Fy[id] = float4(0.0f); FSy[id] = float4(0.0f); return; }
-    mvFaceG(q, M, Gdx, Gdy, S, Fy, FSy, P, id, P.tx, a * P.dx,
-            (M[id].flags & MV_CONSTY) != 0,
-            (M[id].flags & MV_WALLY) ? (j < NG ? -1 : 1) : 0);
+    mvFaceG(q, M, Mf, Gdx, Gdy, S, Fy, FSy, P, id, P.tx, a * P.dx,
+            (int(Mf[id]) & MV_CONSTY) != 0,
+            (int(Mf[id]) & MV_WALLY) ? (j < NG ? -1 : 1) : 0);
 }
 // Extensive rates of the state (dU) and of the scalars (dS): face balance,
 // moving wall, and Gamma times the volume the wall frees (the sums are
 // taken in the order of moving::rateG).
 inline void mvDuGBody(device const float4* q, device const MVMom* M,
+                      device const uint* Mf,
                       device const float4* Gdx, device const float4* Gdy,
                       device const float4* S, device const float4* Fx,
                       device const float4* Fy, device const float4* FSx,
@@ -1430,7 +1491,7 @@ inline void mvDuGBody(device const float4* q, device const MVMom* M,
                       device float4* dS, constant MVP& P, int base, int i,
                       int j) {
     const int id = base + j * P.tx + i;
-    const MVMom m = M[id];
+    const MVMom m = mvLoad(M, Mf, id);
     if (!(m.flags & MV_ALIVE)) {
         dU[id] = float4(0.0f); dS[id] = float4(0.0f); return;
     }
@@ -1480,36 +1541,162 @@ inline void mvDuGBody(device const float4* q, device const MVMom* M,
     dU[id] = d;
     dS[id] = float4(dp, dg, 0.0f, 0.0f);
 }
-inline void mvApplyGBody(device float4* q, device float4* S,
-                         device const MVMom* M, device const float4* D,
-                         device const float4* extra, device const float4* DS,
-                         device const float4* extraS, constant MVP& P,
-                         int base, int i, int j) {
+// mvDcBody for the state and for the scalars in ONE pass (one reading of the
+// moments instead of two).
+inline void mvDcGBody(device const float4* q, device const float4* S,
+                      device const MVMom* M,
+                      device const uint* Mf, device const float4* dUa,
+                      device const float4* dUb, device const float4* dSa,
+                      device const float4* dSb, device float4* Dc,
+                      device float4* DcS, constant MVP& P, int base, int i,
+                      int j) {
     const int id = base + j * P.tx + i;
-    if (M[id].k1 <= TINY) return; // covered at t^{n+1}: left as is
+    const MVMom m = mvLoad(M, Mf, id);
+    if (!(m.flags & MV_ALIVE) || m.k1 <= TINY) {
+        Dc[id] = float4(0.0f);
+        DcS[id] = float4(0.0f);
+        return;
+    }
+    const float4 d = P.avg ? 0.5f * (dUa[id] + dUb[id]) : dUa[id];
+    const float4 ds = P.avg ? 0.5f * (dSa[id] + dSb[id]) : dSa[id];
+    const float V = P.dx * P.dy;
+    const float k0e = m.k0 > TINY ? m.k0 : 0.0f;
+    Dc[id] = (1.0f / (m.k1 * V)) * d + ((k0e - m.k1) / (m.k1 * P.dt)) * q[id];
+    DcS[id] =
+        (1.0f / (m.k1 * V)) * ds + ((k0e - m.k1) / (m.k1 * P.dt)) * S[id];
+}
+// mvHybridBody for the state and for the scalars, then mvApplyGBody, in ONE
+// pass: the same operations in the same order, without the two buffers of
+// D in between and with one reading of the moments instead of three.
+inline void mvNeighAvg2(device const MVMom* M,
+                        device const uint* Mf, device const float4* Dc,
+                        device const float4* DcS, int id, int tx,
+                        thread float& S, thread float4& Dnc,
+                        thread float4& DncS) {
+    S = 0.0f;
+    float4 w = float4(0.0f), ws = float4(0.0f);
+    for (int dj = -1; dj <= 1; ++dj)
+        for (int di = -1; di <= 1; ++di) {
+            const int nb = id + dj * tx + di;
+            const float k = mvK1(M, Mf, nb);
+            if ((int(Mf[nb]) & MV_OWN) && k > TINY) {
+                S += k;
+                w += k * Dc[nb];
+                ws += k * DcS[nb];
+            }
+        }
+    Dnc = w / S;
+    DncS = ws / S;
+}
+inline void mvHApplyGBody(device float4* q, device float4* S,
+                          device const MVMom* M,
+                          device const uint* Mf, device const float4* Dc,
+                          device const float4* extra,
+                          device const float4* DcS,
+                          device const float4* extraS, constant MVP& P,
+                          int base, int i, int j) {
+    const int id = base + j * P.tx + i;
+    const float kc = mvK1(M, Mf, id);
+    if (kc <= TINY) return; // covered at t^{n+1}: left as is
+    float Sc; float4 Dncc, DncSc;
+    mvNeighAvg2(M, Mf, Dc, DcS, id, P.tx, Sc, Dncc, DncSc);
+    float4 Dv = kc * Dc[id] + (1.0f - kc) * Dncc;
+    float4 DvS = kc * DcS[id] + (1.0f - kc) * DncSc;
+    for (int dj = -1; dj <= 1; ++dj)
+        for (int di = -1; di <= 1; ++di) {
+            const int nb = id + dj * P.tx + di;
+            const float kn = mvK1(M, Mf, nb);
+            if (!(int(Mf[nb]) & MV_OWN) || kn <= TINY || kn >= 1.0f - TINY)
+                continue;
+            float Sn; float4 Dncn, DncSn;
+            mvNeighAvg2(M, Mf, Dc, DcS, nb, P.tx, Sn, Dncn, DncSn);
+            Dv += (kn * (1.0f - kn) / Sn) * (Dc[nb] - Dncn);
+            DvS += (kn * (1.0f - kn) / Sn) * (DcS[nb] - DncSn);
+        }
     const float4 s0 = S[id];
-    const float G = clamp(s0.y + P.dt * DS[id].y + extraS[id].y, P.gLo, P.gHi);
-    S[id] = float4(s0.x + P.dt * DS[id].x + extraS[id].x, G, 0.0f, 0.0f);
-    q[id] = floorStateG(q[id] + P.dt * D[id] + extra[id], G);
+    const float G = clamp(s0.y + P.dt * DvS.y + extraS[id].y, P.gLo, P.gHi);
+    S[id] = float4(s0.x + P.dt * DvS.x + extraS[id].x, G, 0.0f, 0.0f);
+    q[id] = floorStateG(q[id] + P.dt * Dv + extra[id], G);
 }
 
 // ---- two-gas kernels: plain (one grid) and pool (gid.z = slot) -----------
+kernel void mv_dc_g(device const float4* q [[buffer(0)]],
+                    device const float4* S [[buffer(1)]],
+                    device const MVMom* M [[buffer(2)]],
+                    device const uint* Mf [[buffer(14)]],
+                    device const float4* dUa [[buffer(3)]],
+                    device const float4* dUb [[buffer(4)]],
+                    device const float4* dSa [[buffer(5)]],
+                    device const float4* dSb [[buffer(6)]],
+                    device float4* Dc [[buffer(7)]],
+                    device float4* DcS [[buffer(8)]],
+                    constant MVP& P [[buffer(9)]],
+                    uint2 g [[thread_position_in_grid]]) {
+    mvDcGBody(q, S, M, Mf, dUa, dUb, dSa, dSb, Dc, DcS, P, 0, int(g.x) + NG,
+              int(g.y) + NG);
+}
+kernel void mv_dc_g_pool(device const float4* q [[buffer(0)]],
+                         device const float4* S [[buffer(1)]],
+                         device const MVMom* M [[buffer(2)]],
+                         device const uint* Mf [[buffer(14)]],
+                         device const float4* dUa [[buffer(3)]],
+                         device const float4* dUb [[buffer(4)]],
+                         device const float4* dSa [[buffer(5)]],
+                         device const float4* dSb [[buffer(6)]],
+                         device float4* Dc [[buffer(7)]],
+                         device float4* DcS [[buffer(8)]],
+                         constant MVP& P [[buffer(9)]],
+                         device const uint* slots [[buffer(10)]],
+                         uint3 g [[thread_position_in_grid]]) {
+    mvDcGBody(q, S, M, Mf, dUa, dUb, dSa, dSb, Dc, DcS, P,
+              int(slots[g.z]) * P.stride, int(g.x) + NG, int(g.y) + NG);
+}
+kernel void mv_happly_g(device float4* q [[buffer(0)]],
+                        device float4* S [[buffer(1)]],
+                        device const MVMom* M [[buffer(2)]],
+                        device const uint* Mf [[buffer(14)]],
+                        device const float4* Dc [[buffer(3)]],
+                        device const float4* extra [[buffer(4)]],
+                        device const float4* DcS [[buffer(5)]],
+                        device const float4* extraS [[buffer(6)]],
+                        constant MVP& P [[buffer(7)]],
+                        uint2 g [[thread_position_in_grid]]) {
+    mvHApplyGBody(q, S, M, Mf, Dc, extra, DcS, extraS, P, 0, int(g.x) + NG,
+                  int(g.y) + NG);
+}
+kernel void mv_happly_g_pool(device float4* q [[buffer(0)]],
+                             device float4* S [[buffer(1)]],
+                             device const MVMom* M [[buffer(2)]],
+                             device const uint* Mf [[buffer(14)]],
+                             device const float4* Dc [[buffer(3)]],
+                             device const float4* extra [[buffer(4)]],
+                             device const float4* DcS [[buffer(5)]],
+                             device const float4* extraS [[buffer(6)]],
+                             constant MVP& P [[buffer(7)]],
+                             device const uint* slots [[buffer(8)]],
+                             uint3 g [[thread_position_in_grid]]) {
+    mvHApplyGBody(q, S, M, Mf, Dc, extra, DcS, extraS, P,
+                  int(slots[g.z]) * P.stride, int(g.x) + NG, int(g.y) + NG);
+}
 kernel void mv_grad_g(device const float4* q [[buffer(0)]],
                       device const float* M [[buffer(1)]],
+                      device const uint* Mf [[buffer(14)]],
                       device const float4* S [[buffer(2)]],
                       device float4* Gdx [[buffer(3)]],
                       device float4* Gdy [[buffer(4)]],
                       constant MVP& P [[buffer(5)]],
                       uint2 g [[thread_position_in_grid]]) {
-    mvGradGBody(q, M, P.stage, S, Gdx, Gdy, P.tx, P.dx, P.dy, 0,
+    mvGradGBody(q, M, Mf, P.stage, S, Gdx, Gdy, P.tx, P.dx, P.dy, 0,
                 int(g.x) + NG, int(g.y) + NG);
     const int id = (int(g.y) + NG) * P.tx + int(g.x) + NG;
-    if (M[id * 16 + 14] != 0.0f) { // injecting cell: no slope
+    // injecting cell: no slope
+    if (!(Mf[id] & uint(MV_UNIT)) && M[id * 16 + 14] != 0.0f) {
         Gdx[id] = float4(0.0f); Gdy[id] = float4(0.0f);
     }
 }
 kernel void mv_flux_x_g(device const float4* q [[buffer(0)]],
                         device const MVMom* M [[buffer(1)]],
+                        device const uint* Mf [[buffer(14)]],
                         device const float4* Gdx [[buffer(2)]],
                         device const float4* Gdy [[buffer(3)]],
                         device const float4* S [[buffer(4)]],
@@ -1517,11 +1704,12 @@ kernel void mv_flux_x_g(device const float4* q [[buffer(0)]],
                         device float4* FSx [[buffer(6)]],
                         constant MVP& P [[buffer(7)]],
                         uint2 g [[thread_position_in_grid]]) {
-    mvFluxXGBody(q, M, Gdx, Gdy, S, Fx, FSx, P, 0, int(g.x) + NG - 1,
+    mvFluxXGBody(q, M, Mf, Gdx, Gdy, S, Fx, FSx, P, 0, int(g.x) + NG - 1,
                  int(g.y) + NG);
 }
 kernel void mv_flux_y_g(device const float4* q [[buffer(0)]],
                         device const MVMom* M [[buffer(1)]],
+                        device const uint* Mf [[buffer(14)]],
                         device const float4* Gdx [[buffer(2)]],
                         device const float4* Gdy [[buffer(3)]],
                         device const float4* S [[buffer(4)]],
@@ -1529,11 +1717,12 @@ kernel void mv_flux_y_g(device const float4* q [[buffer(0)]],
                         device float4* FSy [[buffer(6)]],
                         constant MVP& P [[buffer(7)]],
                         uint2 g [[thread_position_in_grid]]) {
-    mvFluxYGBody(q, M, Gdx, Gdy, S, Fy, FSy, P, 0, int(g.x) + NG,
+    mvFluxYGBody(q, M, Mf, Gdx, Gdy, S, Fy, FSy, P, 0, int(g.x) + NG,
                  int(g.y) + NG - 1);
 }
 kernel void mv_du_g(device const float4* q [[buffer(0)]],
                     device const MVMom* M [[buffer(1)]],
+                    device const uint* Mf [[buffer(14)]],
                     device const float4* Gdx [[buffer(2)]],
                     device const float4* Gdy [[buffer(3)]],
                     device const float4* S [[buffer(4)]],
@@ -1545,24 +1734,13 @@ kernel void mv_du_g(device const float4* q [[buffer(0)]],
                     device float4* dS [[buffer(10)]],
                     constant MVP& P [[buffer(11)]],
                     uint2 g [[thread_position_in_grid]]) {
-    mvDuGBody(q, M, Gdx, Gdy, S, Fx, Fy, FSx, FSy, dU, dS, P, 0,
+    mvDuGBody(q, M, Mf, Gdx, Gdy, S, Fx, Fy, FSx, FSy, dU, dS, P, 0,
               int(g.x) + NG, int(g.y) + NG);
-}
-kernel void mv_apply_g(device float4* q [[buffer(0)]],
-                       device float4* S [[buffer(1)]],
-                       device const MVMom* M [[buffer(2)]],
-                       device const float4* D [[buffer(3)]],
-                       device const float4* extra [[buffer(4)]],
-                       device const float4* DS [[buffer(5)]],
-                       device const float4* extraS [[buffer(6)]],
-                       constant MVP& P [[buffer(7)]],
-                       uint2 g [[thread_position_in_grid]]) {
-    mvApplyGBody(q, S, M, D, extra, DS, extraS, P, 0, int(g.x) + NG,
-                 int(g.y) + NG);
 }
 
 kernel void mv_grad_g_pool(device const float4* q [[buffer(0)]],
                            device const float* M [[buffer(1)]],
+                           device const uint* Mf [[buffer(14)]],
                            device const float4* S [[buffer(2)]],
                            device float4* Gdx [[buffer(3)]],
                            device float4* Gdy [[buffer(4)]],
@@ -1570,15 +1748,17 @@ kernel void mv_grad_g_pool(device const float4* q [[buffer(0)]],
                            device const uint* slots [[buffer(6)]],
                            uint3 g [[thread_position_in_grid]]) {
     const int base = int(slots[g.z]) * P.stride;
-    mvGradGBody(q, M, P.stage, S, Gdx, Gdy, P.tx, P.dx, P.dy, base,
+    mvGradGBody(q, M, Mf, P.stage, S, Gdx, Gdy, P.tx, P.dx, P.dy, base,
                 int(g.x) + NG, int(g.y) + NG);
     const int id = base + (int(g.y) + NG) * P.tx + int(g.x) + NG;
-    if (M[id * 16 + 14] != 0.0f) { // injecting cell: no slope
+    // injecting cell: no slope
+    if (!(Mf[id] & uint(MV_UNIT)) && M[id * 16 + 14] != 0.0f) {
         Gdx[id] = float4(0.0f); Gdy[id] = float4(0.0f);
     }
 }
 kernel void mv_flux_x_g_pool(device const float4* q [[buffer(0)]],
                              device const MVMom* M [[buffer(1)]],
+                             device const uint* Mf [[buffer(14)]],
                              device const float4* Gdx [[buffer(2)]],
                              device const float4* Gdy [[buffer(3)]],
                              device const float4* S [[buffer(4)]],
@@ -1587,11 +1767,12 @@ kernel void mv_flux_x_g_pool(device const float4* q [[buffer(0)]],
                              constant MVP& P [[buffer(7)]],
                              device const uint* slots [[buffer(8)]],
                              uint3 g [[thread_position_in_grid]]) {
-    mvFluxXGBody(q, M, Gdx, Gdy, S, Fx, FSx, P, int(slots[g.z]) * P.stride,
+    mvFluxXGBody(q, M, Mf, Gdx, Gdy, S, Fx, FSx, P, int(slots[g.z]) * P.stride,
                  int(g.x) + NG - 1, int(g.y) + NG);
 }
 kernel void mv_flux_y_g_pool(device const float4* q [[buffer(0)]],
                              device const MVMom* M [[buffer(1)]],
+                             device const uint* Mf [[buffer(14)]],
                              device const float4* Gdx [[buffer(2)]],
                              device const float4* Gdy [[buffer(3)]],
                              device const float4* S [[buffer(4)]],
@@ -1600,11 +1781,12 @@ kernel void mv_flux_y_g_pool(device const float4* q [[buffer(0)]],
                              constant MVP& P [[buffer(7)]],
                              device const uint* slots [[buffer(8)]],
                              uint3 g [[thread_position_in_grid]]) {
-    mvFluxYGBody(q, M, Gdx, Gdy, S, Fy, FSy, P, int(slots[g.z]) * P.stride,
+    mvFluxYGBody(q, M, Mf, Gdx, Gdy, S, Fy, FSy, P, int(slots[g.z]) * P.stride,
                  int(g.x) + NG, int(g.y) + NG - 1);
 }
 kernel void mv_du_g_pool(device const float4* q [[buffer(0)]],
                          device const MVMom* M [[buffer(1)]],
+                         device const uint* Mf [[buffer(14)]],
                          device const float4* Gdx [[buffer(2)]],
                          device const float4* Gdy [[buffer(3)]],
                          device const float4* S [[buffer(4)]],
@@ -1617,21 +1799,8 @@ kernel void mv_du_g_pool(device const float4* q [[buffer(0)]],
                          constant MVP& P [[buffer(11)]],
                          device const uint* slots [[buffer(12)]],
                          uint3 g [[thread_position_in_grid]]) {
-    mvDuGBody(q, M, Gdx, Gdy, S, Fx, Fy, FSx, FSy, dU, dS, P,
+    mvDuGBody(q, M, Mf, Gdx, Gdy, S, Fx, Fy, FSx, FSy, dU, dS, P,
               int(slots[g.z]) * P.stride, int(g.x) + NG, int(g.y) + NG);
-}
-kernel void mv_apply_g_pool(device float4* q [[buffer(0)]],
-                            device float4* S [[buffer(1)]],
-                            device const MVMom* M [[buffer(2)]],
-                            device const float4* D [[buffer(3)]],
-                            device const float4* extra [[buffer(4)]],
-                            device const float4* DS [[buffer(5)]],
-                            device const float4* extraS [[buffer(6)]],
-                            constant MVP& P [[buffer(7)]],
-                            device const uint* slots [[buffer(8)]],
-                            uint3 g [[thread_position_in_grid]]) {
-    mvApplyGBody(q, S, M, D, extra, DS, extraS, P, int(slots[g.z]) * P.stride,
-                 int(g.x) + NG, int(g.y) + NG);
 }
 
 // ---- injection through pieces of a moving body --------------------------
@@ -1670,6 +1839,7 @@ inline float4 mvInjState(MVInj c, constant MVInjP& IP) {
 }
 kernel void mv_inject(device const float4* q [[buffer(0)]],
                       device const MVMom* M [[buffer(1)]],
+                      device const uint* Mf [[buffer(14)]],
                       device const float4* Gdx [[buffer(2)]],
                       device const float4* Gdy [[buffer(3)]],
                       device float4* dU [[buffer(4)]],
@@ -1678,7 +1848,7 @@ kernel void mv_inject(device const float4* q [[buffer(0)]],
                       uint g [[thread_position_in_grid]]) {
     const MVInj c = cells[g];
     const int id = int(c.cell);
-    const MVMom m = M[id];
+    const MVMom m = mvLoad(M, Mf, id);
     const float4 wc = toPrim(q[id]);
     float4 d = float4(0.0f);
     if (m.ebA > 0.0f) {
@@ -1703,6 +1873,7 @@ kernel void mv_inject(device const float4* q [[buffer(0)]],
 }
 kernel void mv_inject_g(device const float4* q [[buffer(0)]],
                         device const MVMom* M [[buffer(1)]],
+                        device const uint* Mf [[buffer(14)]],
                         device const float4* Gdx [[buffer(2)]],
                         device const float4* Gdy [[buffer(3)]],
                         device const float4* S [[buffer(4)]],
@@ -1713,7 +1884,7 @@ kernel void mv_inject_g(device const float4* q [[buffer(0)]],
                         uint g [[thread_position_in_grid]]) {
     const MVInj c = cells[g];
     const int id = int(c.cell);
-    const MVMom m = M[id];
+    const MVMom m = mvLoad(M, Mf, id);
     const float4 qc = q[id];
     const float Gc = S[id].y, gc = 1.0f + 1.0f / Gc;
     const float4 wc = toPrimG(qc, Gc);
