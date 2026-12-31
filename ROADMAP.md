@@ -1190,6 +1190,41 @@ normal velocity, slip). First brick laid:
   kernels keep their separate passes and the one-gas gradient still reads
   the record; the blit of U^n back before the second stage.
 
+  **Cost of the moving path, second pass** (`perf/moving-path-cost-2`; no
+  new gate: results bit for bit unchanged, covered by the lock-step gates of
+  the moving path). Same case and same 150 steps as above. Profile at the
+  start: GPU 38 % plus 7 % in its synchronisations, geometry of the step
+  8 %, average of the fluxes of the registers 6 %, restriction 5 %, regrid
+  5 %, copy of U^n 3 %. Changes:
+  - **Average of the fluxes on the sides only** for the patches of a level
+    without children: their registers are read there and nowhere else
+    (`refluxFineApply_`). 1.36 → 0.61 s.
+  - **Restriction in parallel** (each patch writes the parent cells it
+    covers). 1.22 → 0.34 s.
+  - **Both families of faces in one GPU pass** with two gases
+    (`mv_flux_g`): state, gradients and scalars read once instead of twice.
+  - **U^n neither copied aside nor copied back** on the patches whose
+    ghosts the GPU fills between the stages: the predictor is written
+    beside U^n (`mvUpdatePhase(toRef)`) and the two trade their buffers
+    (`mvSwapRef`), once after the predictor and once before the final
+    update. Every ghost cell of such a patch is in one of the lists of the
+    GPU fill, so none keeps a value of the other buffer. The base grid and
+    the levels on the CPU fill keep the copies.
+  Measured, runs of `main` and of the branch in alternation on the same
+  machine state: 31.2 → **27.2 s** (-13 %; that day the machine ran `main`
+  in 31 s against 22.4 s the day before, cause not looked for). Output files and
+  trajectory log identical byte for byte with `main` on this case and, over
+  60 steps, on the eleven cases of the entry above; restarts identical.
+  Measured and dropped:
+  - the two ghost exchanges of a phase in one pass (gradients in x and y,
+    D^c of the state and of the scalars): no gain, the scattered writes
+    cost, not the reading of the list;
+  - a face computed twice costs 0.4 s per 1800 passes against 1.0 s for the
+    pass: computing the four faces of each cell in the kernel of the rate
+    would save about one pass in three there. Not done.
+  The geometry of the step is near its floor: 318 patches of 2000 are
+  rebuilt per step, those along the walls, 80 % of it in `buildMoving`.
+
   **Bounds of Gamma in WENO5 with two gases** (`fix/weno-gamma-clamp`; gates
   `weno_suite` gate 9 CI CPU, `mlgpu_amr` gate 7 CI GPU). The RK stages of
   the two-gas WENO5 scheme without bodies (`stepWenoY`, `stepLevelWeno_`,

@@ -1001,8 +1001,18 @@ private:
         // in-place update U_ref -> U_ref + dt D + extra from the rate of the
         // step: dUa, or 0.5 (dUa + dUb) at the end of a 2nd-order step
         // (`second`: the state is first put back to U^n)
+        // The patches whose ghosts the GPU fills between the stages (every
+        // ghost cell is then in one of its lists, cf. ensureMvMaps_): the
+        // predictor is written beside U^n and the two trade their buffers,
+        // instead of U^n being copied aside and copied back.
+        const bool swapRef = o2 && l > 0 && gpuGhosts;
+        const auto swapState = [&] {
+            dev->mvSwapRef(true);
+            for (Unit& u : us) u.g = patchRef(l, *u.p);
+        };
         const auto composite = [&](bool second) {
-            if (second) dev->mvRestoreRefGpu(act);
+            if (second && swapRef) swapState(); // the state is U^n again
+            else if (second) dev->mvRestoreRefGpu(act);
             dev->mvDcPhase(dt, second, act); // + D^c ghost exchange (GPU)
             if (needHand) { // freshly covered cells: hand M1 over (CPU)
                 dev->mvFlush(); // (also: the update before read `extra`)
@@ -1082,7 +1092,8 @@ private:
                     if (sp) baseFoldX_(dev->mvExtraS(-1));
                 }
             }
-            dev->mvUpdatePhase(dt, act);
+            dev->mvUpdatePhase(dt, act, swapRef && !second);
+            if (swapRef && !second) swapState(); // the state is U* now
         };
         if (!needHand) { // `extra` stays zero for the whole step
             const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
@@ -1154,7 +1165,7 @@ private:
         prepare(0, t, thBase); // caller filled the ghosts
         if (o2) {
             const std::size_t n = std::size_t(us[0].g.totx()) * us[0].g.toty();
-            parallelFor(us.size(), [&](std::size_t ku) {
+            if (!swapRef) parallelFor(us.size(), [&](std::size_t ku) {
                 dev->mvSaveRef(us[ku].slot); // U^n (extended, with ghosts)
             });
             dev->mvRatePhase(0, false, act, true); // fluxes kept aside
@@ -1171,8 +1182,32 @@ private:
             injectStage(1, true);
             composite(true); // U^n + dt D(average rate)
             dev->mvFlush();
+            // The patches of a level without children: their registers are
+            // read on their four sides only (refluxFineApply_), so only
+            // those faces are averaged. Elsewhere the parent cells of the
+            // level below read them anywhere (parentCell_): all of them.
+            const bool leaf = l > 0 && (l + 1 >= cfg_.maxLevels ||
+                                        lvls_[l].patches.empty());
             parallelFor(us.size(), [&](std::size_t ku) {
                 const Unit& u = us[ku];
+                if (leaf) {
+                    const auto sides = [&](Cons* fx, const Cons* f1x,
+                                           Cons* fy, const Cons* f1y) {
+                        for (int r = NG; r < NG + nf_; ++r)
+                            for (int e : {NG - 1, NG + nf_ - 1}) {
+                                const std::size_t a = pidx_(e, r);
+                                const std::size_t b = pidx_(r, e);
+                                fx[a] = Real(0.5) * (fx[a] + f1x[a]);
+                                fy[b] = Real(0.5) * (fy[b] + f1y[b]);
+                            }
+                    };
+                    sides(dev->mvFx(u.slot), dev->mvF1x(u.slot),
+                          dev->mvFy(u.slot), dev->mvF1y(u.slot));
+                    if (sp)
+                        sides(dev->mvFSx(u.slot), dev->mvF1Sx(u.slot),
+                              dev->mvFSy(u.slot), dev->mvF1Sy(u.slot));
+                    return;
+                }
                 avgInPlace_(dev->mvFx(u.slot), dev->mvF1x(u.slot), n);
                 avgInPlace_(dev->mvFy(u.slot), dev->mvF1y(u.slot), n);
                 if (sp) { // species fluxes of the registers
@@ -2214,7 +2249,9 @@ private:
     void restrictLevel_(int l) { // level l (>=1) onto l-1
         const int bC = cfg_.blockC;
         Level& L = lvls_[l - 1];
-        for (const Patch& p : L.patches) {
+        // (each patch writes the parent cells it covers, and no other)
+        parallelFor(L.patches.size(), [&](std::size_t kp) {
+            const Patch& p = L.patches[kp];
             const GridRef g = patchRef(l, p);
             const Cons* Sf = cfg_.species ? L.pool->mvS(p.slot) : nullptr;
             for (int b = 0; b < bC; ++b)
@@ -2251,7 +2288,7 @@ private:
                                 Cons{Real(np / den), Real(ng / den), 0, 0};
                     }
                 }
-        }
+        });
     }
 
     // ---- tagging ---------------------------------------------------------
