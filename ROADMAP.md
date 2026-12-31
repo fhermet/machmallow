@@ -1190,6 +1190,34 @@ normal velocity, slip). First brick laid:
   kernels keep their separate passes and the one-gas gradient still reads
   the record; the blit of U^n back before the second stage.
 
+  **Pools of the levels sized to their patches** (`fix/cut-pool-capacity`;
+  gate `cutcell_moving_gpu`, "pools that grow"). `AmrGpuMLCut` gave the
+  pool of each level a slot for every patch the domain could hold: at 5
+  levels on `rocket_exhaust_re1300.ini`, 170 500 slots and 36 GB for a
+  few thousand patches, on a machine of 16 GB. The GPU then gave up its
+  command buffers (out of memory), nothing read their status, and the run
+  went on with a wrong state: 5994 patches after 2 steps where 1780 are
+  due, in 106 s.
+  - The pool of a level starts with `AmrConfig::poolChunk` slots (256) and
+    grows by an eighth when it runs out (`growSlots_`,
+    `CutCell2DGpu::growPool`: each buffer allocated anew, its slots kept).
+    The slots are taken in the same order as before.
+  - `amr.max_patches`, which this class ignored, bounds the patches of all
+    its levels together and stops the run with the message of `AmrGpuML`.
+  - A command buffer of the moving path that fails stops the run with the
+    reason Metal gives (`mvCheck_`).
+  - `run` prints the slots held, the peak of patches and the memory of the
+    pools.
+  Gate: the blob on 3 levels with pools that grow at every patch or so
+  against pools of the whole domain: same states bit for bit (gap 0), 151
+  slots held for a peak of 144 against 320; `max_patches` below the need
+  stops the run. Measured: 3 levels, 581 MB of pools (2560 slots for 2433
+  patches) where the whole domain took about 2.4 GB, output identical byte
+  for byte with `main` and same time (19.0 s the 150 steps); 5 levels, 300
+  steps: 4.1 GB (17 916 slots, the peak of 16 458 patches is that of the
+  initial regrids, 2644 afterwards). The pools do not shrink. The failure
+  of the GPU has no gate: it takes more memory than the machine has.
+
   **Cost of the moving path, second pass** (`perf/moving-path-cost-2`; no
   new gate: results bit for bit unchanged, covered by the lock-step gates of
   the moving path). Same case and same 150 steps as above. Profile at the

@@ -313,6 +313,54 @@ public:
                                           MTL::ResourceStorageModeShared);
         std::memset(sides_->contents(), 0, nSlots * sizeof(std::uint32_t));
     }
+    int poolSlots() const { return nSlots_; }
+    // Room for `nSlots` slots, more than the pool has: each of its buffers
+    // is allocated anew, the slots it holds are kept and the new ones are
+    // as enablePool and the enable*Pool that followed left theirs. The
+    // addresses taken from the pool before the call are stale after it.
+    void growPool(int nSlots) {
+        if (nSlots <= nSlots_) return;
+        mvFlush(); // nothing of the GPU may be on its way to the old ones
+        const std::size_t o = std::size_t(nSlots_), n = std::size_t(nSlots);
+        for (MTL::Buffer** b :
+             {&qP_, &FxP_, &FyP_, &DcP_, &DP_, &geoP_, &slots_, &sides_,
+              &GdxP_, &GdyP_, &qnP_, &mv_[1].M, &mv_[1].Mf, &mv_[1].dUa,
+              &mv_[1].dUb, &mv_[1].extra, &f1x_[1], &f1y_[1], &sp_[1].S,
+              &sp_[1].Sn, &sp_[1].dSa, &sp_[1].dSb, &sp_[1].DcS, &sp_[1].DS,
+              &sp_[1].extraS, &sp_[1].FSx, &sp_[1].FSy, &sp_[1].f1Sx,
+              &sp_[1].f1Sy}) {
+            if (!*b) continue;
+            const std::size_t was = (*b)->length(), per = was / o;
+            MTL::Buffer* nb = ctx_.device()->newBuffer(
+                per * n, MTL::ResourceStorageModeShared);
+            if (!nb)
+                throw std::runtime_error(
+                    "AMR GPU pool: no memory for " + std::to_string(n) +
+                    " patches on one level. Refine less (raise "
+                    "amr.tag_threshold) or lower amr.levels.");
+            std::memcpy(nb->contents(), (*b)->contents(), was);
+            std::memset(static_cast<char*>(nb->contents()) + was, 0,
+                        per * n - was);
+            (*b)->release();
+            *b = nb;
+        }
+        const std::size_t cells = std::size_t(tx_) * ty_;
+        auto* g = static_cast<CCMom*>(geoP_->contents());
+        for (std::size_t k = cells * o; k < cells * n; ++k) g[k] = CCMom{};
+        nSlots_ = nSlots;
+    }
+    // Bytes of the pool, all its buffers together.
+    std::size_t poolBytes() const {
+        std::size_t s = 0;
+        for (const MTL::Buffer* b :
+             {qP_, FxP_, FyP_, DcP_, DP_, geoP_, slots_, sides_, GdxP_, GdyP_,
+              qnP_, mv_[1].M, mv_[1].Mf, mv_[1].dUa, mv_[1].dUb, mv_[1].extra,
+              f1x_[1], f1y_[1], sp_[1].S, sp_[1].Sn, sp_[1].dSa, sp_[1].dSb,
+              sp_[1].DcS, sp_[1].DS, sp_[1].extraS, sp_[1].FSx, sp_[1].FSy,
+              sp_[1].f1Sx, sp_[1].f1Sy})
+            if (b) s += b->length();
+        return s;
+    }
     // Edges of the slot's patch that are physical domain sides (mm::Side
     // bits): the 2nd-order fluxes reconstruct constant there, as the CPU
     // (cutCellDcO2's physSides) — else the interior gradient against the
@@ -815,6 +863,7 @@ public:
         if (!batch_) return;
         batch_->commit();
         batch_->waitUntilCompleted();
+        mvCheck_(batch_);
         batch_->release();
         batch_ = nullptr;
         ++mvSyncs_;
@@ -1080,7 +1129,21 @@ private:
         if (batching_) return;
         cmd->commit();
         cmd->waitUntilCompleted();
+        mvCheck_(cmd);
         ++mvSyncs_;
+    }
+    // A command buffer the GPU gave up leaves its buffers as they were, and
+    // the run would go on with them: it stops instead. (Seen with pools of
+    // more memory than the machine has.)
+    static void mvCheck_(MTL::CommandBuffer* cmd) {
+        if (cmd->status() != MTL::CommandBufferStatusError) return;
+        const NS::Error* e = cmd->error();
+        const NS::String* d = e ? e->localizedDescription() : nullptr;
+        throw std::runtime_error(
+            std::string("GPU: a command buffer of the moving path failed (") +
+            (d ? d->utf8String() : "no description") +
+            "). Out of memory is the usual cause: fewer levels, or less "
+            "refinement (amr.tag_threshold).");
     }
     void mvCopy_(MTL::CommandBuffer* cmd, MTL::Buffer* f, int which) {
         const Map& m = map_[which];

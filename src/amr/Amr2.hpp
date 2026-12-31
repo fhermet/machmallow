@@ -51,6 +51,8 @@ struct AmrConfig {
                 y <= tagBox[3]);
     }
     int regridEvery = 4;
+    int poolChunk = 256;        // AmrGpuMLCut: slots a level starts with,
+                                // and the least it adds when it runs out
     int maxPatches = 0;         // GPU slot-pool capacity (0 = auto from
                                 // device memory; AmrGpuML only)
     bool reflux = true;         // off only to demonstrate the leak

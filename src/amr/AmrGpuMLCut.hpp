@@ -69,7 +69,8 @@ public:
         int nbx = 0, nby = 0;
         std::vector<int> blockOf;
         std::vector<Patch> patches;
-        std::vector<int> freeSlots;
+        std::vector<int> freeSlots; // of the `cap` slots the pool holds
+        int cap = 0;
         std::unique_ptr<CutCell2DGpu> pool;
         bool mvMaps = false; // GPU ghost-exchange maps up to date
         bool mvGhostGpu = false; // state ghosts filled on the GPU
@@ -163,7 +164,11 @@ public:
             L.nbx = (nx << (l - 1)) / cfg.blockC;
             L.nby = (ny << (l - 1)) / cfg.blockC;
             L.blockOf.assign(std::size_t(L.nbx) * L.nby, -1);
-            const int cap = L.nbx * L.nby;
+            // the pool of a level holds the patches the level has had, not
+            // those the domain could hold (growSlots_): at depth these are
+            // 50 times more, and every slot is memory the machine commits
+            const int cap = std::min(L.nbx * L.nby, std::max(1, cfg.poolChunk));
+            L.cap = cap;
             L.pool = std::make_unique<CutCell2DGpu>(ctx, nf_, nf_, dxAt_(l),
                                                     dyAt_(l));
             L.pool->enablePool(cap);
@@ -456,7 +461,7 @@ public:
             L.patches.clear();
             L.blockOf.assign(L.blockOf.size(), -1);
             L.freeSlots.clear();
-            for (int sl = L.nbx * L.nby - 1; sl >= 0; --sl)
+            for (int sl = L.cap - 1; sl >= 0; --sl)
                 L.freeSlots.push_back(sl);
             L.mvMaps = false;
         }
@@ -2445,9 +2450,70 @@ private:
         return true;
     }
 
+public:
+    // Slots in use and slots held, all levels together; bytes of the pools.
+    std::size_t slotsUsed() const {
+        std::size_t n = 0;
+        for (const Level& L : lvls_) n += std::size_t(L.cap) - L.freeSlots.size();
+        return n;
+    }
+    std::size_t slotsHeld() const {
+        std::size_t n = 0;
+        for (const Level& L : lvls_) n += std::size_t(L.cap);
+        return n;
+    }
+    std::size_t poolBytes() const {
+        std::size_t n = 0;
+        for (const Level& L : lvls_) n += L.pool->poolBytes();
+        return n;
+    }
+    // The most slots in use at once so far.
+    std::size_t slotsPeak() const { return slotsPeak_; }
+
+private:
+    // amr.max_patches, if given, bounds the patches of all the levels
+    // together: beyond it the run would leave the memory of the machine,
+    // and says so instead.
+    void checkPatchBudget_() const {
+        const std::size_t used = slotsUsed();
+        if (cfg_.maxPatches > 0 && used >= std::size_t(cfg_.maxPatches)) {
+            const double kb =
+                double(poolBytes()) / double(slotsHeld()) / 1024.0;
+            const std::size_t bigger = std::size_t(cfg_.maxPatches) * 2;
+            throw std::runtime_error(
+                "AMR GPU slot pool exhausted: all " +
+                std::to_string(cfg_.maxPatches) + " patches of "
+                "amr.max_patches in use at levels=" +
+                std::to_string(cfg_.maxLevels) + " (~" +
+                std::to_string(int(kb)) + " KB/patch, " +
+                std::to_string(std::size_t(used * kb / 1024)) +
+                " MB). Refine less (raise amr.tag_threshold), lower "
+                "amr.levels, or set amr.max_patches = " +
+                std::to_string(bigger) + " (~" +
+                std::to_string(std::size_t(bigger * kb / 1024)) +
+                " MB) if memory allows.");
+        }
+    }
+    // The pool of level l has no free slot left: an eighth more of them
+    // (poolChunk at least), up to what the level can hold. The new slots
+    // come after the others and are taken in increasing order, as those of
+    // a pool that had held them from the start.
+    void growSlots_(int l) {
+        Level& L = lvls_[l - 1];
+        const int full = L.nbx * L.nby;
+        const int cap = std::min(
+            full, L.cap + std::max({1, cfg_.poolChunk, L.cap / 8}));
+        assert(cap > L.cap);
+        L.pool->growPool(cap);
+        for (int sl = cap - 1; sl >= L.cap; --sl) L.freeSlots.push_back(sl);
+        L.cap = cap;
+    }
+
     Patch makePatch_(int l, int bi, int bj) {
         Level& L = lvls_[l - 1];
-        assert(!L.freeSlots.empty());
+        checkPatchBudget_();
+        if (L.freeSlots.empty()) growSlots_(l);
+        slotsPeak_ = std::max(slotsPeak_, slotsUsed() + 1);
         const int slot = L.freeSlots.back();
         L.freeSlots.pop_back();
         const int bC = cfg_.blockC;
@@ -2572,6 +2638,7 @@ private:
     std::vector<Cons> mvScratch_;
     MovingStats mvStats_;
     MvWin baseMvWin_;          // cf. Patch::mvWin, for the base grid
+    std::size_t slotsPeak_ = 0;
     bool o2Ready_ = false; // O2 pipelines/buffers enabled
     bool mvReady_ = false; // moving pipelines/buffers enabled
     double tGeo_ = 0;      // time of the stored geometry outside a level step

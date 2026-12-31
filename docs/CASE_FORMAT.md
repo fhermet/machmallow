@@ -666,7 +666,7 @@ Limits, to know before choosing:
 | `refine_box` | none | `x0 x1 y0 y1`: outside this box the two gradient criteria tag nothing (bodies are still followed). The rest of the domain stays at the base resolution: a cheap **buffer** between the region of interest and the sides (see "Which open side?") |
 | `regrid_every` | 4 | re-tag every K base steps |
 | `subcycle` | false | true = Berger–Colella subcycling (fine at dt/2) |
-| `max_patches` | 0 | GPU slot-pool cap (0 = auto ~1/8 of the working set) |
+| `max_patches` | 0 | GPU slot-pool cap (0 = auto ~1/8 of the working set). With `solid_method = cutcell` the pools grow with the patches and 0 means no cap: a value stops the run with a message before it leaves the memory of the machine |
 
 ## `[output]` — VTK / checkpoint output
 
