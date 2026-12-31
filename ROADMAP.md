@@ -1190,6 +1190,29 @@ normal velocity, slip). First brick laid:
   kernels keep their separate passes and the one-gas gradient still reads
   the record; the blit of U^n back before the second stage.
 
+  **Area of a polygon in a cell, from a corner of the cell**
+  (`fix/cut-area-roundoff`; gate `cutcell_poly`, "ogive on cells of
+  1/1280"). `polygonBoxArea` and `polygonQuadArea` summed the shoelace
+  products of absolute coordinates: they cancel to eps x y, which a cell of
+  1/1280 at x, y ~ 2 sees as a few 1e-9 of its area, above the 1e-9 under
+  which `roundMoments` covers a cell. On the 5th level of
+  `rocket_exhaust_re1300.ini` cells deep in the body kept a volume of
+  rounding noise: alive, with no open face, their state drifted (the
+  runner repaints them at each step, it drifted again), reached the floor
+  of density at step 24, and the viscous limit mu / rho brought dt to
+  1e-10: the run stood still at t = 0.0477. Four levels are under the
+  threshold (cells 4 times larger), which is why nothing showed before.
+  The sums are now taken from a corner of the cell (of the quadrilateral).
+  Gate: the ogive on the cells of 5 levels, at its place and carried 100
+  units away with its grid: cells with a volume and four closed faces 0 and
+  0 (621 and 9046 before), largest change of a volume when carried 1.9e-9
+  (3.3e-6 before). The 5-level case then goes past t = 0.0477 (40 steps,
+  no cell out of bounds). The volumes change in their last bits, so the
+  results of the cases with polygons are no longer those of before bit for
+  bit: on the 150 steps of the 3-level case, same hierarchy, trajectory
+  within 5e-8 relative, fields within 5e-4 (a turbulent jet amplifies the
+  last bit). CPU and GPU share the geometry and stay locked.
+
   **Pools of the levels sized to their patches** (`fix/cut-pool-capacity`;
   gate `cutcell_moving_gpu`, "pools that grow"). `AmrGpuMLCut` gave the
   pool of each level a slot for every patch the domain could hold: at 5

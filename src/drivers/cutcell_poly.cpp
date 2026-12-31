@@ -485,6 +485,54 @@ int main() {
         ok = ok && diff == 0 && steps > 100;
     }
 
+    // ---- cells of rounding noise, fine grid far from the origin ----------
+    // The ogive of rocket_exhaust.ini on the cells of 5 levels (1/1280), at
+    // its place and carried 100 units away with its grid. A cell the body
+    // covers must have no volume at all: with a volume of rounding noise
+    // above the 1e-9 of roundMoments it is alive, with no open face, and
+    // the solver divides by it. Counted: cells with a volume and four
+    // closed faces; and the largest change of a volume when body and grid
+    // move together (the same cells, the same cuts).
+    {
+        const cutcell::Polygon nose = {
+            {2.1200, 2.2000}, {2.1167, 2.2833}, {2.1067, 2.3667},
+            {2.0900, 2.4500}, {2.0667, 2.5333}, {2.0367, 2.6167},
+            {2.0000, 2.7000}, {1.9633, 2.6167}, {1.9333, 2.5333},
+            {1.9100, 2.4500}, {1.8933, 2.3667}, {1.8833, 2.2833},
+            {1.8800, 2.2000}};
+        const double h = 1.0 / 1280.0;
+        const int I0 = 2368, I1 = 2752, J0 = 2816, J1 = 3488; // the ogive
+        long noise[2] = {0, 0}, cut = 0;
+        double shift = 0;
+        std::vector<Real> vol0;
+        for (int k = 0; k < 2; ++k) {
+            const double off = k ? 100.0 : 0.0;
+            const cutcell::Polygon P = cutcell::translated(nose, off, off);
+            std::size_t n = 0;
+            for (int j = J0; j < J1; ++j)
+                for (int i = I0; i < I1; ++i, ++n) {
+                    const CellMoments m = cutcell::polygonMoments(
+                        P, off + i * h, off + (i + 1) * h, off + j * h,
+                        off + (j + 1) * h);
+                    if (m.vol > 0 && m.apXlo <= 0 && m.apXhi <= 0 &&
+                        m.apYlo <= 0 && m.apYhi <= 0)
+                        ++noise[k];
+                    if (k == 0) {
+                        vol0.push_back(m.vol);
+                        if (m.vol > 0 && m.vol < 1) ++cut;
+                    } else {
+                        shift = std::max(
+                            shift, std::fabs(double(m.vol) - double(vol0[n])));
+                    }
+                }
+        }
+        std::printf("ogive on cells of 1/1280 (%ld cut cells): cells with a "
+                    "volume and no open face %ld, carried 100 away %ld | "
+                    "largest change of a volume when carried: %.2e\n",
+                    cut, noise[0], noise[1], shift);
+        ok = ok && cut > 500 && noise[0] == 0 && noise[1] == 0 && shift < 1e-7;
+    }
+
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
