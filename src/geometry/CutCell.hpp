@@ -236,10 +236,15 @@ inline double polygonBoxArea(const Polygon& poly, double x0, double x1,
     if (!in.empty()) clip(0, x1, -1.0);
     if (!in.empty()) clip(1, y0, 1.0);
     if (!in.empty()) clip(1, y1, -1.0);
+    // Shoelace from a corner of the box, not from the origin of the domain:
+    // the products of absolute coordinates cancel to eps * x * y, which a
+    // cell of 1/1280 at x, y ~ 2 sees as 1e-8 of its area — above the 1e-9
+    // under which a cell is covered. A cell deep in the body then kept a
+    // volume of rounding noise and stayed alive.
     double a = 0;
     for (std::size_t i = 0; i < in.size(); ++i) {
         const auto P = in[i], Q = in[(i + 1) % in.size()];
-        a += P[0] * Q[1] - Q[0] * P[1];
+        a += (P[0] - x0) * (Q[1] - y0) - (Q[0] - x0) * (P[1] - y0);
     }
     return 0.5 * std::fabs(a);
 }
@@ -770,10 +775,11 @@ inline double polygonQuadArea(const Polygon& poly,
         }
         in.swap(out);
     }
-    double a = 0;
+    double a = 0; // from a corner of the quadrilateral (cf. polygonBoxArea)
+    const double ox = q[0][0], oy = q[0][1];
     for (std::size_t i = 0; i < in.size(); ++i) {
         const auto P = in[i], Q = in[(i + 1) % in.size()];
-        a += P[0] * Q[1] - Q[0] * P[1];
+        a += (P[0] - ox) * (Q[1] - oy) - (Q[0] - ox) * (P[1] - oy);
     }
     return 0.5 * std::fabs(a);
 }
