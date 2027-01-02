@@ -353,6 +353,13 @@ public:
                 }
             for (int l = cfg_.maxLevels - 1; l >= 1; --l)
                 restrictLevel_(l);
+            // the ghosts of the patches, before the next pass tags from
+            // them: left at zero, every edge of every patch showed a jump
+            // and was refined (5-level rocket: 16458 patches at init for a
+            // hierarchy of 1602)
+            fillPhysicalGhosts(b, 0);
+            for (int l = 1; l < cfg_.maxLevels; ++l)
+                fillLevelGhosts_(l, 0, Real(-1));
         }
     }
 
@@ -389,6 +396,14 @@ public:
                 }
             for (int l = cfg_.maxLevels - 1; l >= 1; --l)
                 restrictLevel_(l);
+            // the ghosts of the patches, before the next pass tags from
+            // them: left at zero, every edge of every patch showed a jump
+            // and was refined (5-level rocket: 16458 patches at init for a
+            // hierarchy of 1602)
+            fillPhysicalGhosts(b, 0);
+            baseScalarGhosts_(0);
+            for (int l = 1; l < cfg_.maxLevels; ++l)
+                fillLevelGhosts_(l, 0, Real(-1));
         }
     }
 

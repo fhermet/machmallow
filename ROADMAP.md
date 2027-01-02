@@ -1230,6 +1230,38 @@ normal velocity, slip). First brick laid:
   kernels keep their separate passes and the one-gas gradient still reads
   the record; the blit of U^n back before the second stage.
 
+  **init no longer refines every edge of every patch**
+  (`fix/init-ghost-tagging`; gates `ml_amr` gate 4, `mlgpu_amr`, and
+  `cutcell_moving_gpu`, "init on 4 levels"). Taken up as "the pools never
+  shrink": after init the 5-level rocket held 17916 slots (4069 MB) for a
+  hierarchy of 2644 patches. The pools were not the cause. `init` builds
+  the levels one pass at a time, each pass tagging from the patches of the
+  one before, whose ghosts were still at zero: every edge of every patch
+  showed a jump and was refined, on every level from the third (16458
+  patches at init; the first regrid of the run removed them, the slots
+  stayed). `AmrML`, `AmrGpuML` and `AmrGpuMLCut` now fill the ghosts (base
+  and patches) at the end of each pass.
+  - 5-level rocket after 3 steps: 1602 patches and 465 MB of pools
+    (2048 slots) against 2644 and 4069 MB; 3 levels over 300 steps: peak
+    of 460 patches against 756, 174 MB against 233, trajectory unchanged
+    to the 9 digits of the log.
+  - gates, patches after init against those a regrid gives once a short
+    step has filled the ghosts (ratio, gate < 1.1), and the same numbers
+    as the CPU class: Sod on 4 levels, `AmrML`, 28 / 28 (164 / 28, ratio
+    5.86, before); DMR on 4 levels, `AmrGpuML`, 38 / 38 (124 / 38, 3.26);
+    moving blob on 4 levels, `AmrGpuMLCut`, 134 / 134 (720 / 134, 5.37).
+  - `bc_open_gpu` required the CPU and GPU classes to hold the same number
+    of patches at every step, while they agree to 1e-6 and not bit for
+    bit: a cell next to the tagging threshold can be tagged on one side
+    only. It held at the threshold of the gate by chance: on `main`, 4 of
+    6 thresholds within 5 % of it fail. With the new initial hierarchy it
+    failed (163 patches against 165 at step 104, states within 2.7e-5).
+    The gate now measures the gap (patches within 5 %; measured 0, 1.2, 0,
+    0 %) and keeps its 1e-4 on the states.
+  The pools still never shrink: with the hierarchy of init right, nothing
+  measured asks for it (30426 slots for a peak of 27476 patches at 5
+  levels, the patches growing all along the run).
+
   **One set of thresholds on the volume of a cell**
   (`fix/geometry-thresholds`; gate `cutcell_poly`, "box with walls 2e-7
   of a cell off the grid"). "Covered" was a volume at or below 1e-9, written

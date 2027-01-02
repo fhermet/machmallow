@@ -443,6 +443,47 @@ bool dtCovered(MetalContext& ctx) {
            std::fabs(double(g0) - double(c0)) < 1e-5 * double(c0);
 }
 
+// ---- 3d. the hierarchy of init is the one of the flow (cf. ml_amr, gate 4) ----
+// The viscous blob on 4 levels: the patches after init, against those a
+// regrid gives once a short step has filled the ghosts; and the same
+// numbers of patches as the CPU class, level by level.
+bool initHierarchy(MetalContext& ctx) {
+    const Blob B;
+    const int N = 32, levels = 4;
+    AmrConfig cfg = config(levels, true, Real(0.02));
+    const auto wire = [&](auto& amr) {
+        amr.bodiesAt = [&](double t) {
+            return std::vector<Polygon>{
+                cutcell::translated(B.poly, B.ux * t, B.uy * t)};
+        };
+        amr.fillPhysicalGhosts = [&](auto& g, double t) {
+            B.fillOutside(g, t);
+        };
+        amr.fillPatchPhysical = [&](auto& g, double t, unsigned) {
+            B.fillOutside(g, t);
+        };
+        amr.init([&](Real x, Real y) { return toCons(B.exact(x, y, 0)); });
+    };
+    AmrML cpu(N, N, 0, 0, 1, 1, cfg);
+    AmrGpuMLCut gpu(ctx, N, N, 0, 0, 1, 1, cfg);
+    wire(cpu);
+    wire(gpu);
+    std::size_t n0 = 0, n1 = 0;
+    bool same = true;
+    for (int l = 1; l < levels; ++l) {
+        n0 += gpu.patchCount(l);
+        same = same && gpu.patchCount(l) == cpu.patchCount(l);
+    }
+    gpu.step(Real(0.01) * gpu.maxStableDtAll(Real(0.4)), 0);
+    gpu.regrid();
+    for (int l = 1; l < levels; ++l) n1 += gpu.patchCount(l);
+    std::printf("init on 4 levels, moving blob: patches after init %zu, "
+                "after a step and a regrid %zu (ratio %.2f, gate < 1.1), "
+                "same as the CPU class: %s\n",
+                n0, n1, double(n0) / double(n1), same ? "yes" : "NO");
+    return n1 > 0 && double(n0) < 1.1 * double(n1) && same;
+}
+
 // ---- 4. shock piston ----------------------------------------------------------
 bool piston(MetalContext& ctx) {
     const double w = 0.25, c0 = 1.0, p0 = 1.0, rho0 = 1.4;
@@ -613,6 +654,7 @@ int main() {
     ok = blob(ctx, true) && ok;
     ok = pools(ctx) && ok;
     ok = dtCovered(ctx) && ok;
+    ok = initHierarchy(ctx) && ok;
     ok = piston(ctx) && ok;
     ok = rayleigh(ctx) && ok;
     WENO = true;
