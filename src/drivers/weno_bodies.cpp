@@ -53,6 +53,8 @@ const int BC = 4;
 // ---- gate 1: isentropic vortex, body riding with the flow ------------------
 struct Vortex {
     double ux = 0.6, uy = 0.3, x0 = 0.35, y0 = 0.40, R = 0.07, beta = 1.0;
+    Vortex() = default;
+    Vortex(double u, double v) : ux(u), uy(v) {}
     Prim at(double x, double y, double t) const {
         const double dx = x - x0 - ux * t, dy = y - y0 - uy * t;
         const double e = std::exp(0.5 * (1 - (dx * dx + dy * dy) / (R * R)));
@@ -62,8 +64,11 @@ struct Vortex {
                     Real(uy + beta * e * dx / R), Real(rho * T)};
     }
 };
-double vortexError(int N, bool weno) {
-    const Vortex V;
+// (ux, uy): the speed of the flow and of the body; 0, 0 = a body at rest
+// next to a vortex at rest, what a static body in one gas runs with
+// scheme = weno5 (the runner sends it through this scheme)
+double vortexError(int N, bool weno, double ux = 0.6, double uy = 0.3) {
+    const Vortex V(ux, uy);
     const double tEnd = 0.5;
     Grid g(N, N, 0, 0, 1, 1);
     for (int j = 0; j < g.toty(); ++j)
@@ -311,6 +316,23 @@ int main() {
         }
         const double o = std::log2(e5[1] / e5[2]);
         std::printf("gate 1 — vortex next to a body moving with the flow, "
+                    "L1(rho) at N = 32, 64, 128: 2nd order %.3e %.3e %.3e | "
+                    "WENO5 away from the body %.3e %.3e %.3e (%.1f and %.1f "
+                    "times lower at 64 and 128, gate 5; order %.2f, gate "
+                    "1.8)\n",
+                    e2[0], e2[1], e2[2], e5[0], e5[1], e5[2], e2[1] / e5[1],
+                    e2[2] / e5[2], o);
+        ok = ok && e5[1] < e2[1] / 5 && e5[2] < e2[2] / 5 && o > 1.8;
+    }
+    {
+        double e2[3], e5[3];
+        int k = 0;
+        for (int N : {32, 64, 128}) {
+            e2[k] = vortexError(N, false, 0, 0);
+            e5[k++] = vortexError(N, true, 0, 0);
+        }
+        const double o = std::log2(e5[1] / e5[2]);
+        std::printf("gate 1b — vortex at rest next to a body at rest, "
                     "L1(rho) at N = 32, 64, 128: 2nd order %.3e %.3e %.3e | "
                     "WENO5 away from the body %.3e %.3e %.3e (%.1f and %.1f "
                     "times lower at 64 and 128, gate 5; order %.2f, gate "

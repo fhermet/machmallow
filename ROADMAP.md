@@ -1230,6 +1230,35 @@ normal velocity, slip). First brick laid:
   kernels keep their separate passes and the one-gas gradient still reads
   the record; the blit of U^n back before the second stage.
 
+  **WENO5 around bodies at rest in one gas**
+  (`feature/weno-static-cutcell`; gates `weno_bodies` gate 1b CI CPU,
+  `restart_check.sh cases/ogive_cutcell_weno5.ini` hybrid and cpu CI GPU;
+  case `cases/ogive_cutcell_weno5.ini`). `scheme = weno5` was refused with
+  a cut-cell body at rest in one gas. No new scheme: the runner sends such
+  a case through the moving cut-cell path with bodies that do not move, as
+  it already did with two gases (`bodyPath` in `run.cpp`): WENO5 on the
+  faces whose six cells along the normal are whole fluid cells, the
+  2nd-order scheme next to the body.
+  - accuracy (`weno_bodies` gate 1b, vortex at rest next to a body at
+    rest, exact solution): L1(rho) 1.80e-3 / 1.56e-4 / 3.73e-5 at 32 / 64 /
+    128 cells against 7.15e-3 / 2.43e-3 / 4.83e-4, i.e. 15.6 and 12.9 times
+    lower at 64 and 128; order 2.06 (time integration of order 2, as for
+    the moving body);
+  - through the runner: restart of the case identical byte for byte, on
+    `hybrid` and on `cpu`;
+  - Mach 2 ogive on 3 levels at t = 0.6, against `scheme = muscl` on the
+    static cut cells: same shocks, density peak at the nose 3.709 against
+    3.724, mean gap on the density 0.005, the waves of the facets of the
+    nose carried further; GPU against CPU: mean gap 2.5e-4. 2499 base steps
+    in 28 s (1971 steps in 29 s with `muscl`), 272 s on `cpu`;
+  - limits: the bodies as polygons (`rect`, `triangle`, `polygon`); a
+    `circle` or a `halfplane` region, and staircase bodies, keep
+    `scheme = muscl` (refused with a message that says so). The static
+    cut-cell scheme itself (`CutCell2D`, `AmrGpuCut`) has no WENO5: a
+    2-level single-gas case with `weno5` runs on the multi-level classes.
+    Not measured: why the moving path takes 27 % more steps than the
+    static one on this case.
+
   **init no longer refines every edge of every patch**
   (`fix/init-ghost-tagging`; gates `ml_amr` gate 4, `mlgpu_amr`, and
   `cutcell_moving_gpu`, "init on 4 levels"). Taken up as "the pools never

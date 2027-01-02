@@ -17,7 +17,7 @@ line**. Unknown keys are flagged by `./build/run --check`.
 | `cfl` | 0.4 | CFL number |
 | `mu` | 0 | dynamic viscosity; `> 0` → Navier–Stokes (incompatible with two-gas) |
 | `backend` | `hybrid` | `cpu` (reference) \| `hybrid` (Metal GPU) |
-| `scheme` | `muscl` | `muscl` (MUSCL-Hancock) \| `weno5` (WENO5 + RK3; with bodies: WENO5 away from them on the moving cut cells, see `[solid]`) |
+| `scheme` | `muscl` | `muscl` (MUSCL-Hancock) \| `weno5` (WENO5 + RK3; with cut-cell bodies, moving or not: WENO5 away from them, see `[solid]`) |
 | `restart` | — | path to a checkpoint to resume from (cf. `[output]`) |
 
 ---
@@ -405,8 +405,11 @@ two gases) from the WENO5 reconstruction; the other faces keep the
 2nd-order scheme, and the time integration stays the two-stage one of the
 moving path. On a vortex carried past a body the error is 14 times lower
 than with `muscl` at 64 and 128 cells (gate `weno_bodies`); reference case
-`cases/rocket_twogas_weno5.ini`. Staircase bodies and the static
-single-gas cut cells keep `scheme = muscl`. With `mu > 0` the moving wall is
+`cases/rocket_twogas_weno5.ini`. Bodies at rest in one gas take the same
+path with `scheme = weno5` (13 to 16 times lower on a vortex at rest next
+to a body at rest; `cases/ogive_cutcell_weno5.ini`), provided every region
+is a `rect`, a `triangle` or a `polygon`. Staircase bodies, and cut-cell
+`circle` / `halfplane` regions, keep `scheme = muscl`. With `mu > 0` the moving wall is
 no-slip (the gas sticks to it and receives the work of the wall shear),
 second-order like the static cut cells. It runs on the
 multi-level classes (`cpu` and `hybrid`), and the time step is also limited so
