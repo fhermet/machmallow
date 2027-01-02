@@ -103,6 +103,8 @@ jobs:
           tools/restart_check.sh cases/open_jet.ini 1500
           tools/restart_check.sh cases/bubble.ini 14
           tools/restart_check.sh cases/train_tunnel.ini 30
+          tools/restart_check.sh cases/ogive_cutcell_weno5.ini 20
+          tools/restart_check.sh cases/ogive_cutcell_weno5.ini 20 cpu
           ./build/run cases/piston_moving.ini
           ./build/immersed_gpu
           ./build/detonation

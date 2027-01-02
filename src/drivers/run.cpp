@@ -529,8 +529,8 @@ int list() {
         "             (immersed body: same geometric grammar as [ic],\n"
         "              no state ; reflective wall. backend cpu + muscl\n"
         "              single-gas ; base grid only. scheme = weno5: with\n"
-        "              solid_method = cutcell and moving bodies or\n"
-        "              [species], WENO5 away from the bodies)\n"
+        "              solid_method = cutcell and rect / triangle /\n"
+        "              polygon regions, WENO5 away from the bodies)\n"
         "             velocity.N = u v, ramp.N = T (cutcell only): region N\n"
         "             moves at (u, v), from rest over [0, T] if ramp is set\n"
         "             wall.N = T TW | flux Q (mu > 0): the wall of region N\n"
@@ -724,16 +724,26 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(
                     "two gases with cut-cell bodies: no [reaction]");
         }
-        // WENO5 with bodies: on the moving cut-cell path only (moving
-        // bodies, or two gases), where it reconstructs the faces away from
-        // the bodies; the cells next to a body keep the 2nd-order scheme.
+        // WENO5 with bodies: on the moving cut-cell path, where it
+        // reconstructs the faces away from the bodies; the cells next to a
+        // body keep the 2nd-order scheme. Bodies at rest in one gas go
+        // through that path too (as those of two gases do): it needs the
+        // bodies as polygons.
+        const bool cutWeno = cutCell && cd.hasSolids() && acfg.weno &&
+                             !moving && !cutSpecies;
         if (cd.hasSolids() && acfg.weno) {
-            if (!(cutCell && (moving || cutSpecies)))
+            if (!cutCell)
                 throw std::runtime_error(
                     "immersed solids with scheme = weno5: needs solid_method "
-                    "= cutcell with moving bodies (velocity.N, mass.N) or "
-                    "two gases ([species]); otherwise scheme = muscl");
+                    "= cutcell; otherwise scheme = muscl");
+            if (!cd.movingSupported())
+                throw std::runtime_error(
+                    "scheme = weno5 with cut-cell bodies: every [solid] "
+                    "region must be a rect, a triangle or a polygon (circle "
+                    "or halfplane: scheme = muscl)");
         }
+        // the moving cut-cell path: bodies given at each time (bodiesAt)
+        const bool bodyPath = moving || cutSpecies || cutWeno;
         // Thermal option of the walls of the bodies ([solid] wall.N):
         // refused where it is not done yet, rather than run adiabatic.
         if (cd.hasBodyWalls()) {
@@ -892,7 +902,7 @@ int main(int argc, char** argv) {
                 wireCpu(amr);
                 wireSpecies(amr);
                 wireInject(amr);
-                if (moving || cutSpecies) {
+                if (bodyPath) {
                     amr.bodiesAt = bodiesAt;
                     amr.bodyWalls = cd.wallOfBodies();
                 }
@@ -916,7 +926,7 @@ int main(int argc, char** argv) {
                 wireSpecies(amr);
                 amr.ghostsCopyOrData = cd.ghostsCopyOrData();
                 wireInject(amr);
-                if (moving || cutSpecies) {
+                if (bodyPath) {
                     amr.bodiesAt = bodiesAt;
                     amr.bodyWalls = cd.wallOfBodies();
                 }
