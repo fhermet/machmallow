@@ -894,6 +894,7 @@ int main(int argc, char** argv) {
                 Amr2 amr(cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, acfg);
                 wireCpu(amr);
                 if (cutCell) amr.momentFn = momentFn;
+                if (cutCell) amr.lattice = cd.lattice();
                 else if (cd.hasSolids())
                     amr.solidAt = [&cd](Real x, Real y) { return cd.solidAt(x, y); };
                 rc = runCase(amr, cd, cfg);
@@ -907,6 +908,7 @@ int main(int argc, char** argv) {
                     amr.bodyWalls = cd.wallOfBodies();
                 }
                 else if (cutCell) amr.momentFn = momentFn;
+                if (cutCell) amr.lattice = cd.lattice();
                 else if (cd.hasSolids())
                     amr.solidAt = [&cd](Real x, Real y) { return cd.solidAt(x, y); };
                 rc = runCase(amr, cd, cfg, dyn);
@@ -918,6 +920,7 @@ int main(int argc, char** argv) {
                               acfg);
                 wireGpu(amr);
                 amr.momentFn = momentFn;
+                amr.lattice = cd.lattice();
                 rc = runCase(amr, cd, cfg);
             } else if (cutCell) {
                 AmrGpuMLCut amr(ctx, cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly,
@@ -931,6 +934,7 @@ int main(int argc, char** argv) {
                     amr.bodyWalls = cd.wallOfBodies();
                 }
                 else amr.momentFn = momentFn;
+                amr.lattice = cd.lattice();
                 rc = runCase(amr, cd, cfg, dyn);
             } else if (twoLevel) {
                 AmrGpu amr(ctx, cd.nx, cd.ny, cd.x0, cd.y0, cd.lx, cd.ly, acfg);

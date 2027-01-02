@@ -622,6 +622,56 @@ bool gate10_rotation() {
     return ok;
 }
 
+// ---- 11. a wall the case puts on a grid line is on it ----------------------
+// A domain of 2.4 x 1.6 on 240 x 160 cells and a rect, a triangle and a
+// polygon with walls on grid lines (0.6, 1.75, ...: numbers fp32 does not
+// hold). The cut-cell geometry is built on the cells of 3 levels (1/400),
+// on the lattice of the case in double (CaseDef::lattice) and, for the
+// record, on the one of the fp32 grid (what the classes did): there, the
+// walls are ~1e-8 off the lines and leave rows of slivers, cells of a
+// volume fraction ~1e-5 whose state is barely tied to the flow (on
+// cases/ogive_cutcell_weno5.ini one of them drifted and cost 29 % of the
+// steps). Counted: the cells with a volume fraction in ]0, 1e-3[.
+bool gate11_alignedWalls() {
+    const std::string path = "/tmp/mm_casedef_aligned.ini";
+    std::FILE* f = std::fopen(path.c_str(), "w");
+    std::fputs("[domain]\nx0 = 0\nx1 = 2.4\ny0 = 0\ny1 = 1.6\n[grid]\n"
+               "nx = 240\nny = 160\n[state.a]\nrho = 1\nu = 0\nv = 0\n"
+               "p = 1\n[ic]\ndefault = a\n[bc]\nleft = transmissive\n"
+               "right = transmissive\nbottom = transmissive\n"
+               "top = transmissive\n[solid]\n"
+               "region.1 = rect 0.3 0.7 0.6 1.1\n"
+               "region.2 = triangle 1.1 0.3 1.75 0.3 1.1 0.9\n"
+               "region.3 = polygon 1.75 1.0 2.3 1.0 2.3 1.3 2.05 1.45 1.75 "
+               "1.3\n", f);
+    std::fclose(f);
+    const CaseDef cd = CaseDef::parse(Config::load(path));
+    const int R = 4; // cells of the third level
+    Grid g(cd.nx * R, cd.ny * R, cd.x0, cd.y0, cd.lx, cd.ly);
+    const auto fn = [&](double x0, double x1, double y0, double y1) {
+        return cd.cutCellMoments(x0, x1, y0, y1);
+    };
+    const cutcell::Lattice fp32{double(cd.x0), double(cd.y0),
+                                double(cd.lx / Real(cd.nx)),
+                                double(cd.ly / Real(cd.ny))};
+    const auto slivers = [&](const cutcell::Lattice& lat, std::size_t& cut) {
+        const cutcell::Geometry G = cutcell::build(g, fn, lat);
+        std::size_t n = 0;
+        cut = G.nCut;
+        for (const CellMoments& m : G.cell)
+            if (m.vol > Real(0) && m.vol < Real(1e-3)) ++n;
+        return n;
+    };
+    std::size_t cutD = 0, cutF = 0;
+    const std::size_t nD = slivers(cd.lattice(), cutD);
+    const std::size_t nF = slivers(fp32, cutF);
+    std::printf("gate 11: walls on grid lines, cells of 3 levels: slivers "
+                "(volume fraction below 1e-3) %zu on the lattice of the case "
+                "(%zu cut cells), %zu on the lattice of the fp32 grid (%zu "
+                "cut cells)\n", nD, cutD, nF, cutF);
+    return nD == 0 && nF > 100 && cutD > 100;
+}
+
 int main() {
     bool ok = true;
     ok = gate1_sodL1() && ok;
@@ -634,6 +684,7 @@ int main() {
     ok = gate8_inject() && ok;
     ok = gate9_freeBody() && ok;
     ok = gate10_rotation() && ok;
+    ok = gate11_alignedWalls() && ok;
     if (!ok) {
         std::fprintf(stderr, "FAIL\n");
         return EXIT_FAILURE;
