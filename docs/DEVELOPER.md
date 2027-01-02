@@ -136,6 +136,12 @@ everything; just add the execution line to the right suite:
   has one pool per level instead, which starts small and grows with the
   patches of the level (`growSlots_`, `CutCell2DGpu::growPool`): the
   addresses taken from a pool are stale after a patch is made.
+- The cut-cell geometry is built in double from the numbers of the case
+  file: the runner gives the classes the lattice of the case
+  (`amr.lattice = cd.lattice()`) and the bodies in double. From the fp32
+  grid (`i * Real(dx)`), a wall put on a grid line is 1e-8 off it and
+  leaves a row of slivers (gate `casedef_test` 11). A driver that builds a
+  class itself gets the lattice of its fp32 grid unless it sets `lattice`.
 - A command buffer is waited for with `MetalContext::wait(cmd)`, never with
   `cmd->waitUntilCompleted()`: the first reads the status and stops the run
   when the GPU gave the buffer up (CI counts the second).

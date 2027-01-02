@@ -179,6 +179,17 @@ public:
         return L.blockOf[std::size_t(bj) * L.nbx + bi] >= 0;
     }
 
+    // The lattice the cut-cell geometry is built on. The grids hold their
+    // origin and cell size in fp32: a wall the case puts on a grid line is
+    // then 1e-8 off it, and the geometry sees a row of slivers along it
+    // (volume fraction ~1e-5). The runner gives the lattice of the case in
+    // double (CaseDef::lattice); left at dx = 0, it is the one of the grid.
+    cutcell::Lattice lattice{0, 0, 0, 0};
+    cutcell::Lattice geoLattice() const {
+        if (lattice.dx > 0) return lattice;
+        return cutcell::Lattice{double(base.x0), double(base.y0), double(base.dx),
+                                double(base.dy)};
+    }
     template <class IC>
     void init(IC ic) {
         init(ic, [](Real, Real) { return Real(0); });
@@ -571,8 +582,7 @@ private:
     }
     bool movingOn_() const { return cfg_.cutCell && bool(bodiesAt); }
     cutcell::Lattice lattice_() const {
-        return cutcell::Lattice{double(base.x0), double(base.y0),
-                                double(base.dx), double(base.dy)};
+        return geoLattice();
     }
     cutcell::Geometry geoAt_(const Grid& g, double t) const {
         return cutcell::buildPolygons(g, bodiesAt(t), lattice_(), &bodyWalls);
@@ -612,8 +622,7 @@ private:
         return cutcell::build(g, [&](double x0, double x1, double y0,
                                      double y1) {
             return momentFn(x0, x1, y0, y1);
-        }, cutcell::Lattice{double(base.x0), double(base.y0), double(base.dx),
-                            double(base.dy)});
+        }, geoLattice());
     }
 
     std::vector<cutcell::InjCell> buildInj_(const Grid& g,
@@ -625,8 +634,7 @@ private:
                 "injection through a body face needs 2nd-order cut cells");
         return cutcell::buildInjection(
             g, injectEdges, geo,
-            cutcell::Lattice{double(base.x0), double(base.y0), double(base.dx),
-                             double(base.dy)});
+            geoLattice());
     }
 
     // Geometry of the (l-1)-level parent grid that owns cell (cg,cgj); pairs

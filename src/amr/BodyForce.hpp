@@ -230,8 +230,7 @@ std::vector<BodyLoad> bodyLoads(
     if (bodies.empty()) return out;
     const int bC = amr.fineCells() / 2;
     const GridRef b = amr.coarseRef();
-    const cutcell::Lattice lat{double(b.x0), double(b.y0), double(b.dx),
-                               double(b.dy)};
+    const cutcell::Lattice lat = amr.geoLattice();
     // two gases: the pressure of each cell closes on its own Gamma
     const bool sp = amr.species();
     const Real Ginj = sp ? amr.injectGm() : Real(0);

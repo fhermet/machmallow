@@ -54,6 +54,13 @@ namespace mm {
 class CaseDef {
 public:
     Real x0 = 0, y0 = 0, lx = 1, ly = 1;
+    // The grid lines as the case file gives them, in double: the lattice
+    // the cut-cell geometry is built on (origin, cell size). In fp32 the
+    // line i is i * Real(dx), 1e-8 off where the case puts its walls.
+    double x0d = 0, y0d = 0, lxd = 1, lyd = 1;
+    cutcell::Lattice lattice() const {
+        return cutcell::Lattice{x0d, y0d, lxd / nx, lyd / ny};
+    }
     int nx = 64, ny = 64;
     bool periodicX = false, periodicY = false;
     Real gx = 0, gy = 0; // gravity ([physics] gravity = gx gy)
@@ -67,6 +74,10 @@ public:
         c.y0 = Real(cfg.getReal("domain.y0", 0));
         c.lx = Real(cfg.getReal("domain.x1", 1)) - c.x0;
         c.ly = Real(cfg.getReal("domain.y1", 1)) - c.y0;
+        c.x0d = cfg.getReal("domain.x0", 0);
+        c.y0d = cfg.getReal("domain.y0", 0);
+        c.lxd = cfg.getReal("domain.x1", 1) - c.x0d;
+        c.lyd = cfg.getReal("domain.y1", 1) - c.y0d;
         if (c.lx <= 0 || c.ly <= 0)
             throw std::runtime_error("[domain] x1/y1 must exceed x0/y0");
         c.nx = cfg.getInt("grid.nx", 64);
@@ -652,12 +663,12 @@ public:
             CellMoments b;
             switch (r.shape) {
             case Region::Shape::Circle:
-                b = cutcell::circleMoments(r.p[0], r.p[1], r.p[2], x0, x1, y0,
-                                           y1);
+                b = cutcell::circleMoments(r.pd[0], r.pd[1], r.pd[2], x0, x1,
+                                           y0, y1);
                 break;
             case Region::Shape::HalfPlane:
-                b = cutcell::halfplaneMoments(r.p[0], r.p[1], r.p[2], x0, x1,
-                                              y0, y1);
+                b = cutcell::halfplaneMoments(r.pd[0], r.pd[1], r.pd[2], x0,
+                                              x1, y0, y1);
                 break;
             case Region::Shape::Rect:
             case Region::Shape::Triangle:
@@ -979,6 +990,10 @@ private:
             HalfPlane, BandX, BandY, Rect, Circle, SineX, Triangle, Polygon
         } shape;
         Real p[6] = {0, 0, 0, 0, 0, 0};
+        // [solid]: the same numbers as the case file gives them, in double.
+        // The cut-cell geometry takes these: rounded to fp32, a wall put on
+        // a grid line is 1e-8 off it (cf. CaseDef::lattice).
+        double pd[6] = {0, 0, 0, 0, 0, 0};
         cutcell::Polygon poly;    // Shape::Polygon: its vertices, in order
         Real speed = 0, norm = 1; // half-plane front motion
         Real vel[2] = {0, 0};     // [solid] prescribed translation velocity
@@ -1015,9 +1030,10 @@ private:
         // The region as a polygon (rect, triangle, polygon only).
         cutcell::Polygon polygon() const {
             if (shape == Shape::Rect)
-                return {{p[0], p[2]}, {p[1], p[2]}, {p[1], p[3]}, {p[0], p[3]}};
+                return {{pd[0], pd[2]}, {pd[1], pd[2]}, {pd[1], pd[3]},
+                        {pd[0], pd[3]}};
             if (shape == Shape::Triangle)
-                return {{p[0], p[1]}, {p[2], p[3]}, {p[4], p[5]}};
+                return {{pd[0], pd[1]}, {pd[2], pd[3]}, {pd[4], pd[5]}};
             return poly;
         }
 
@@ -1124,13 +1140,14 @@ private:
         while (in >> tok) out.push_back(tok);
         return out;
     }
-    static Real num_(const std::string& s) {
+    static double numD_(const std::string& s) {
         char* end = nullptr;
         const double x = std::strtod(s.c_str(), &end);
         if (end == s.c_str() || *end != '\0')
             throw std::runtime_error("case file: not a number: " + s);
-        return Real(x);
+        return x;
     }
+    static Real num_(const std::string& s) { return Real(numD_(s)); }
 
     struct NamedState {
         Prim w{};
@@ -1310,13 +1327,19 @@ private:
                     "y1 x2 y2 x3 y3 ..., at least 3 vertices): " + spec);
             r.shape = Region::Shape::Polygon;
             for (std::size_t k = 1; k + 1 < n; k += 2)
-                r.poly.push_back({double(num_(toks[k])),
-                                  double(num_(toks[k + 1]))});
+                r.poly.push_back({numD_(toks[k]), numD_(toks[k + 1])});
             checkPolygon_(r.poly, spec);
         } else {
             throw std::runtime_error("unknown solid region shape: " +
                                      toks[0]);
         }
+        // the numbers of the shape in double, for the cut-cell geometry
+        if (r.shape == Region::Shape::Rect ||
+            r.shape == Region::Shape::Circle ||
+            r.shape == Region::Shape::HalfPlane ||
+            r.shape == Region::Shape::Triangle)
+            for (std::size_t k = 1; k < n && k <= 6; ++k)
+                r.pd[k - 1] = numD_(toks[k]);
         return r;
     }
 

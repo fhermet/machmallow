@@ -1230,6 +1230,41 @@ normal velocity, slip). First brick laid:
   kernels keep their separate passes and the one-gas gradient still reads
   the record; the blit of U^n back before the second stage.
 
+  **A wall the case puts on a grid line is on it**
+  (`fix/geometry-double-lattice`; gate `casedef_test` 11). Taken up as "the
+  moving path takes 27 % more steps than the static one" on
+  `ogive_cutcell_weno5.ini`. Neither the path nor its time step: one cell
+  bounded the step, at the corner of the flare, with a volume fraction of
+  1.5e-5, whose velocity went from 2.28 to 4.53 and density from 0.94 to
+  0.45 during the run (flux redistribution ties the state of such a cell
+  to the flow by its volume only), the step falling with it. That cell is
+  one of a row along the wall y = 0.6: the grids hold their origin and
+  cell size in fp32, so the line 60 sits at 60 * Real(0.01) =
+  0.59999999, and the vertices went through fp32 too (0.60000002): the
+  wall was 3.7e-8 off the line and left a row of slivers. Along every wall
+  a case puts on a grid line.
+  - the geometry is now built in double from the numbers of the case file:
+    `CaseDef::lattice()` (origin, cell size) given to the four cut-cell
+    classes (`lattice`, `geoLattice()`), vertices and shapes of `[solid]`
+    kept in double (`Region::pd`, `numD_`). No tolerance changed. A driver
+    that builds a class itself keeps the lattice of its fp32 grid.
+  - gate: rect, triangle and polygon with walls on grid lines, cells of 3
+    levels: 0 sliver (volume fraction below 1e-3) on the lattice of the
+    case, 956 on the one of the fp32 grid.
+  - `ogive_cutcell_weno5.ini`: 1938 base steps in 19.8 s against 2499 in
+    27.6 s (-22 % of steps, -28 % of time); density in [1.110, 3.574]
+    against [0.942, 4.906], the extremes being those of the slivers. With
+    `scheme = muscl` on the static cut cells: 1934 steps against 1971,
+    density minimum 1.111 against 0.921.
+  - `rocket_exhaust_re1300.ini`, 1500 steps on 3 levels: no gain (t =
+    0.96300 against 0.96252, 88.6 s against 88.3 s); altitude within
+    4e-5, velocity 1e-5, thrust 1.6e-4, mass 1.5e-6 (relative). Every
+    cut-cell case of the runner changes at that level: its geometry is no
+    longer the same to the last digits.
+  - not done: the state of a sliver that a body does leave (a wall 1e-5
+    of a cell off a line, on purpose or by motion) is still only tied to
+    the flow by its volume; it still bounds the time step.
+
   **WENO5 around bodies at rest in one gas**
   (`feature/weno-static-cutcell`; gates `weno_bodies` gate 1b CI CPU,
   `restart_check.sh cases/ogive_cutcell_weno5.ini` hybrid and cpu CI GPU;

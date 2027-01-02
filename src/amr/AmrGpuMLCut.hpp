@@ -214,6 +214,16 @@ public:
                        lvls_[l - 1].pool->poolData(p.slot)};
     }
 
+    // The lattice the cut-cell geometry is built on. The grids hold their
+    // origin and cell size in fp32: a wall the case puts on a grid line is
+    // then 1e-8 off it, and the geometry sees a row of slivers along it
+    // (volume fraction ~1e-5). The runner gives the lattice of the case in
+    // double (CaseDef::lattice); left at dx = 0, it is the one of the grid.
+    cutcell::Lattice lattice{0, 0, 0, 0};
+    cutcell::Lattice geoLattice() const {
+        if (lattice.dx > 0) return lattice;
+        return cutcell::Lattice{double(x0_), double(y0_), double(dxc_), double(dyc_)};
+    }
     template <class IC>
     void init(IC ic) {
         init(ic, [](Real, Real) { return Real(0); });
@@ -637,8 +647,7 @@ private:
         return cutcell::build(tmp, [&](double a, double b, double c0,
                                        double d) {
             return momentFn(a, b, c0, d);
-        }, cutcell::Lattice{double(x0_), double(y0_), double(dxc_),
-                            double(dyc_)});
+        }, geoLattice());
     }
     std::vector<cutcell::InjCell> buildInj_(int nx, int ny, Real ox, Real oy,
                                             Real lx, Real ly,
@@ -651,8 +660,7 @@ private:
         Grid tmp(nx, ny, ox, oy, lx, ly); // geometry-only
         return cutcell::buildInjection(
             tmp, injectEdges, geo,
-            cutcell::Lattice{double(x0_), double(y0_), double(dxc_),
-                             double(dyc_)});
+            geoLattice());
     }
     // an injecting cell is reconstructed at 1st order (cf. AmrML)
     static void noInjSlope_(const GridRef& g,
@@ -748,8 +756,7 @@ public:
 private:
     bool movingOn_() const { return bool(bodiesAt); }
     cutcell::Lattice lattice_() const {
-        return cutcell::Lattice{double(x0_), double(y0_), double(dxc_),
-                                double(dyc_)};
+        return geoLattice();
     }
 
     // One step of level l over [t, t+dt] with the bodies in prescribed motion:
