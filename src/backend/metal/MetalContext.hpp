@@ -2,6 +2,7 @@
 
 #include <Metal/Metal.hpp>
 
+#include <stdexcept>
 #include <string>
 
 namespace mm {
@@ -30,6 +31,23 @@ public:
     // Caller releases.
     MTL::ComputePipelineState* makePipeline(MTL::Library* lib,
                                             const std::string& function) const;
+
+    // Wait for a committed command buffer, and stop if the GPU gave it up:
+    // its buffers are then left as they were, and a run that went on would
+    // go on with a wrong state, silently. (Seen with more memory reserved
+    // than the machine has: kIOGPUCommandBufferCallbackErrorOutOfMemory.)
+    // Every command buffer of the solvers is waited for through here.
+    static void wait(MTL::CommandBuffer* cmd) {
+        cmd->waitUntilCompleted();
+        if (cmd->status() != MTL::CommandBufferStatusError) return;
+        const NS::Error* e = cmd->error();
+        const NS::String* d = e ? e->localizedDescription() : nullptr;
+        throw std::runtime_error(
+            std::string("GPU: a command buffer failed (") +
+            (d ? d->utf8String() : "no description") +
+            "). Out of memory is the usual cause: fewer levels, less "
+            "refinement (amr.tag_threshold) or a smaller amr.max_patches.");
+    }
 
 private:
     MTL::Device* device_ = nullptr;

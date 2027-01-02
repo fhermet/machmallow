@@ -136,6 +136,9 @@ everything; just add the execution line to the right suite:
   has one pool per level instead, which starts small and grows with the
   patches of the level (`growSlots_`, `CutCell2DGpu::growPool`): the
   addresses taken from a pool are stale after a patch is made.
+- A command buffer is waited for with `MetalContext::wait(cmd)`, never with
+  `cmd->waitUntilCompleted()`: the first reads the status and stops the run
+  when the GPU gave the buffer up (CI counts the second).
 
 The four AMR classes and their automatic selection: `Amr2`/`AmrGpu` (fast 2
 levels); `AmrML`/`AmrGpuML` (arbitrary depth, two-gas, WENO5, reaction). A

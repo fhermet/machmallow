@@ -182,7 +182,7 @@ public:
             MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
             encodeWaveAll_(cmd);
             cmd->commit();
-            cmd->waitUntilCompleted();
+            MetalContext::wait(cmd);
             readWave_();
         }
         const Real dxc = dxc_(), dyc = dyc_();
@@ -474,7 +474,7 @@ private:
         zeroWaveAll_();
         encodeWaveAll_(cmd); // hazard tracking runs it after the updates
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
         readWave_(); // post-step speeds; regrid below only prolongates
                      // coarse data, so they remain a valid dt bound
         lap(timings.gpu);
@@ -505,7 +505,7 @@ private:
         coarse_.encodeStep(cmd, dtC);
         encodePoolStep_(cmd, dtF); // substep 1
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
         // t^{n+1} coarse copy for the substep-2 ghosts, before reflux
         coarseNew_.assign(c.q, c.q + std::size_t(c.totx()) * c.toty());
         lap(timings.gpu);
@@ -527,7 +527,7 @@ private:
         zeroWaveAll_();
         encodeWaveAll_(cmd);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
         readWave_();
         lap(timings.gpu);
 
