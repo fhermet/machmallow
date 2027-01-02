@@ -377,6 +377,72 @@ bool pools(MetalContext& ctx) {
            ha <= peak + peak / 8 + std::size_t(levels) && ha < hb && stopped;
 }
 
+// ---- 3c. the cells a body covers do not bound the time step -------------------
+// The viscous blob on 2 levels, CPU and GPU. After a few steps, every cell
+// the body covers (base grid and patches) is given the floor of density and
+// a velocity of 1e3: nothing of the fluid has changed, and the stable step
+// must not either. Counted before the fix, such a cell brought the viscous
+// limit mu / rho to zero (the 5-level run that stood still).
+template <class AMR>
+long poisonCovered(AMR& amr, int levels) {
+    long n = 0;
+    const Cons bad = toCons(Prim{Real(1e-10), Real(1e3), Real(1e3), Real(1e-10)});
+    const auto paint = [&](const GridRef& g, const cutcell::Geometry& geo) {
+        for (int j = NG; j < NG + g.ny; ++j)
+            for (int i = NG; i < NG + g.nx; ++i)
+                if (geo.at(i, j).vol <= Real(0)) {
+                    g.q[g.idx(i, j)] = bad;
+                    ++n;
+                }
+    };
+    paint(amr.coarseRef(), amr.baseGeo());
+    for (int l = 1; l < levels; ++l)
+        for (const auto& p : amr.level(l).patches)
+            paint(amr.patchRef(l, p), p.geo);
+    return n;
+}
+bool dtCovered(MetalContext& ctx) {
+    const Blob B;
+    const int N = 32, levels = 2;
+    AmrConfig cfg = config(levels, true, Real(0.02));
+    cfg.mu = Real(1e-3);
+    const auto wire = [&](auto& amr) {
+        amr.bodiesAt = [&](double t) {
+            return std::vector<Polygon>{
+                cutcell::translated(B.poly, B.ux * t, B.uy * t)};
+        };
+        amr.fillPhysicalGhosts = [&](auto& g, double t) {
+            B.fillOutside(g, t);
+        };
+        amr.fillPatchPhysical = [&](auto& g, double t, unsigned) {
+            B.fillOutside(g, t);
+        };
+        amr.init([&](Real x, Real y) { return toCons(B.exact(x, y, 0)); });
+    };
+    AmrML cpu(N, N, 0, 0, 1, 1, cfg);
+    AmrGpuMLCut gpu(ctx, N, N, 0, 0, 1, 1, cfg);
+    wire(cpu);
+    wire(gpu);
+    double t = 0;
+    for (int n = 0; n < 4; ++n) {
+        const Real dt = cpu.maxStableDtAll(Real(0.4));
+        cpu.step(dt, t);
+        gpu.step(dt, t);
+        t += double(dt);
+    }
+    const Real c0 = cpu.maxStableDtAll(Real(0.4));
+    const Real g0 = gpu.maxStableDtAll(Real(0.4));
+    const long nc = poisonCovered(cpu, levels), ng = poisonCovered(gpu, levels);
+    const Real c1 = cpu.maxStableDtAll(Real(0.4));
+    const Real g1 = gpu.maxStableDtAll(Real(0.4));
+    std::printf("covered cells at the floor of density, viscous blob on 2 "
+                "levels: stable dt CPU %.6e -> %.6e (%ld cells), GPU %.6e -> "
+                "%.6e (%ld cells)\n",
+                double(c0), double(c1), nc, double(g0), double(g1), ng);
+    return nc > 50 && ng == nc && c1 == c0 && g1 == g0 &&
+           std::fabs(double(g0) - double(c0)) < 1e-5 * double(c0);
+}
+
 // ---- 4. shock piston ----------------------------------------------------------
 bool piston(MetalContext& ctx) {
     const double w = 0.25, c0 = 1.0, p0 = 1.0, rho0 = 1.4;
@@ -546,6 +612,7 @@ int main() {
     ok = blob(ctx, false) && ok;
     ok = blob(ctx, true) && ok;
     ok = pools(ctx) && ok;
+    ok = dtCovered(ctx) && ok;
     ok = piston(ctx) && ok;
     ok = rayleigh(ctx) && ok;
     WENO = true;

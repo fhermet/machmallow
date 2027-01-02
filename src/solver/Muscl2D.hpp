@@ -43,10 +43,15 @@ inline Real heatConductivityG(Real mu, Real G) {
     return heatConductivity(mu) * KT_PER_CP * (1 + G);
 }
 
-inline Real maxStableDt(const Grid& g, Real cfl, Real mu = 0) {
+// `skip(i, j)`: cells that hold no fluid (covered by a body). Their state is
+// whatever was left there and must not bound the step: a density at the
+// floor in one of them brings the viscous limit mu / rho to zero.
+template <class Skip>
+inline Real maxStableDt(const Grid& g, Real cfl, Real mu, Skip skip) {
     Real sx = 0, sy = 0, nuMax = 0;
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i) {
+            if (skip(i, j)) continue;
             const Prim w = toPrim(g.at(i, j));
             const Real c = soundSpeed(w);
             sx = std::max(sx, std::fabs(w.u) + c);
@@ -63,6 +68,9 @@ inline Real maxStableDt(const Grid& g, Real cfl, Real mu = 0) {
         dt = std::min(dt, dtV);
     }
     return dt;
+}
+inline Real maxStableDt(const Grid& g, Real cfl, Real mu = 0) {
+    return maxStableDt(g, cfl, mu, [](int, int) { return false; });
 }
 
 // Scratch buffers reused across steps.
