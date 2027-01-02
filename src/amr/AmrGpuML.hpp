@@ -411,7 +411,7 @@ public:
                                 nf_);
             }
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
 
         const auto [sxC, syC] = coarse_.waveSpeeds();
         Real sx = sxC, sy = syC, rhoMin = coarse_.rhoMin();
@@ -719,7 +719,7 @@ private:
                         nf_, nf_);
         }
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
 
     // Strang reaction half-step (constant-volume per-cell source) on a
@@ -736,7 +736,7 @@ private:
             encodePoolP_(cmd, l, reactPP_, {qP_, sP_}, p, nf_, nf_);
         }
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
 
     const Cons* fxOf_(const Patch& p) const {
@@ -1207,7 +1207,7 @@ private:
                 }
             }
             cmd->commit();
-            cmd->waitUntilCompleted();
+            MetalContext::wait(cmd);
         }
     }
 

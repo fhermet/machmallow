@@ -255,6 +255,10 @@ target_include_directories(ml_amr PRIVATE src)
 # Hybrid multi-level AMR validation + 3-level DMR showcase.
 add_executable(mlgpu_amr src/drivers/mlgpu_amr.cpp)
 target_link_libraries(mlgpu_amr PRIVATE mm_metal)
+# by hand: asks the GPU for more memory than the machine has
+add_executable(gpu_oom src/drivers/gpu_oom.cpp)
+target_link_libraries(gpu_oom PRIVATE mm_metal)
+target_include_directories(gpu_oom PRIVATE src)
 add_executable(amr_uniform src/drivers/amr_uniform.cpp)
 target_include_directories(amr_uniform PRIVATE src)
 add_executable(amr_uniform_gpu src/drivers/amr_uniform.cpp)

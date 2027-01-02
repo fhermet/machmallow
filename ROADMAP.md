@@ -1190,6 +1190,24 @@ normal velocity, slip). First brick laid:
   kernels keep their separate passes and the one-gas gradient still reads
   the record; the blit of U^n back before the second stage.
 
+  **The status of every GPU command buffer is read**
+  (`fix/gpu-command-status`; gate `gpu_oom`, by hand, and a CI line). PR
+  #91 stopped the run when the GPU gave up a command buffer of the moving
+  path; the 27 other waits of the solvers (`Euler2DGpu`, `AmrGpu`,
+  `AmrGpuML`, the static cut path, the rest of `CutCell2DGpu`) still
+  waited without reading the status, with the same silent wrong state at
+  stake. All 29 now go through `MetalContext::wait`, which throws with the
+  reason Metal gives.
+  - Gate `gpu_oom` (compiled, run by hand: it asks for more memory than
+    the machine has): a command buffer filling 4 buffers of 1 MB completes;
+    one filling 17 buffers of 1 GB (1.5 times the working set of the
+    device, 10.7 GB) is stopped, "Insufficient Memory
+    (kIOGPUCommandBufferCallbackErrorOutOfMemory)".
+  - CI (CPU suite): no `waitUntilCompleted` outside `MetalContext.hpp`
+    (0 counted), so a new command buffer cannot be waited for unchecked.
+  No cost: 19.1 to 19.5 s the 150 steps of the 3-level case, against 19.0 to
+  19.2 s before (three runs, within the spread between runs).
+
   **Area of a polygon in a cell, from a corner of the cell**
   (`fix/cut-area-roundoff`; gate `cutcell_poly`, "ogive on cells of
   1/1280"). `polygonBoxArea` and `polygonQuadArea` summed the shoelace

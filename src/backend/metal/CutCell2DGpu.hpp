@@ -182,7 +182,7 @@ public:
         encode(cmd, hybrid_, {geo_, Dc_, D_}, p, nx_, ny_);
         encode(cmd, update_, {q_, geo_, D_}, p, nx_, ny_);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
 
     // ---- phase-split single-grid step -----------------------------------
@@ -197,14 +197,14 @@ public:
         encode(cmd, fluxY_, {q_, geo_, Fy_}, p, nx_, ny_ + 1);
         encode(cmd, dc_, {q_, geo_, Fx_, Fy_, Dc_}, p, nx_, ny_);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
     void hybridPhase() {
         const Params p{tx_, ty_, nx_, ny_, float(dx_), float(dy_), 0, 0};
         MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
         encode(cmd, hybrid_, {geo_, Dc_, D_}, p, nx_, ny_);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
     void updatePhase(Real dt) {
         const Params p{tx_, ty_, nx_, ny_, float(dx_), float(dy_),
@@ -212,7 +212,7 @@ public:
         MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
         encode(cmd, update_, {q_, geo_, D_}, p, nx_, ny_);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
     Cons* dcData() { return static_cast<Cons*>(Dc_->contents()); }
     Cons* dData() { return static_cast<Cons*>(D_->contents()); }
@@ -248,7 +248,7 @@ public:
         const auto sync = [&](const std::function<void()>& f) {
             if (!f) return;
             cmd->commit();
-            cmd->waitUntilCompleted();
+            MetalContext::wait(cmd);
             f();
             cmd = ctx_.queue()->commandBuffer();
         };
@@ -260,7 +260,7 @@ public:
         sync(afterDc);
         encode(cmd, hybrid_, {geo_, Dc_, D_}, p, nx_, ny_);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
     Cons* gdxData() { return static_cast<Cons*>(Gdx_->contents()); }
     Cons* gdyData() { return static_cast<Cons*>(Gdy_->contents()); }
@@ -273,7 +273,7 @@ public:
         MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
         encode(cmd, update_, {q_, geo_, D_}, p, nx_, ny_);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
     // RK2 stage 2: q <- floor(0.5 q^n + 0.5 (q + dt D)). Call divO2() (from
     // the stage-1 state) first.
@@ -283,7 +283,7 @@ public:
         MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
         encode(cmd, rk2_, {q_, qn_, geo_, D_}, p, nx_, ny_);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
 
     // ---- pooled multi-patch layout (all slots advanced in one dispatch) ---
@@ -403,7 +403,7 @@ public:
         encodeP(cmd, hybridP_, {geoP_, DcP_, DP_}, p, nx_, ny_, z);
         encodeP(cmd, updateP_, {qP_, geoP_, DP_}, p, nx_, ny_, z);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
 
     // ---- phase-split pool step (composite cross-patch FRD on the CPU) ----
@@ -416,7 +416,7 @@ public:
         encodeP(cmd, fluxYP_, {qP_, geoP_, FyP_}, p, nx_, ny_ + 1, z);
         encodeP(cmd, dcP_, {qP_, geoP_, FxP_, FyP_, DcP_}, p, nx_, ny_, z);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
     void hybridPhasePool(const std::vector<int>& active) {
         setSlots_(active);
@@ -425,7 +425,7 @@ public:
         MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
         encodeP(cmd, hybridP_, {geoP_, DcP_, DP_}, p, nx_, ny_, z);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
     void updatePhasePool(Real dt, const std::vector<int>& active) {
         setSlots_(active);
@@ -434,7 +434,7 @@ public:
         MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
         encodeP(cmd, updateP_, {qP_, geoP_, DP_}, p, nx_, ny_, z);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
     Cons* poolDc(int slot) {
         return static_cast<Cons*>(DcP_->contents()) +
@@ -477,7 +477,7 @@ public:
         MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
         encodeP(cmd, gradP_, {qP_, geoP_, GdxP_, GdyP_}, p, nx_, ny_, z);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
     // GPU: 2nd-order reconstructed fluxes + D^c for the active slots. Call
     // after gradPhasePool and the CPU gradient-ghost exchange.
@@ -495,7 +495,7 @@ public:
         encodeP(cmd, dcO2P_, {qP_, geoP_, GdxP_, GdyP_, FxP_, FyP_, DcP_}, p,
                 nx_, ny_, z);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
     // RK2 stage 1: save q^n for the active slots, then q <- floor(q + dt D).
     void rk2Stage1Pool(Real dt, const std::vector<int>& active) {
@@ -515,7 +515,7 @@ public:
         MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
         encodeP(cmd, rk2P_, {qP_, qnP_, geoP_, DP_}, p, nx_, ny_, z);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
     Cons* poolGdx(int slot) {
         return static_cast<Cons*>(GdxP_->contents()) +
@@ -862,8 +862,7 @@ public:
     void mvFlush() {
         if (!batch_) return;
         batch_->commit();
-        batch_->waitUntilCompleted();
-        mvCheck_(batch_);
+        MetalContext::wait(batch_);
         batch_->release();
         batch_ = nullptr;
         ++mvSyncs_;
@@ -1128,22 +1127,8 @@ private:
     void mvDone_(MTL::CommandBuffer* cmd) {
         if (batching_) return;
         cmd->commit();
-        cmd->waitUntilCompleted();
-        mvCheck_(cmd);
+        MetalContext::wait(cmd);
         ++mvSyncs_;
-    }
-    // A command buffer the GPU gave up leaves its buffers as they were, and
-    // the run would go on with them: it stops instead. (Seen with pools of
-    // more memory than the machine has.)
-    static void mvCheck_(MTL::CommandBuffer* cmd) {
-        if (cmd->status() != MTL::CommandBufferStatusError) return;
-        const NS::Error* e = cmd->error();
-        const NS::String* d = e ? e->localizedDescription() : nullptr;
-        throw std::runtime_error(
-            std::string("GPU: a command buffer of the moving path failed (") +
-            (d ? d->utf8String() : "no description") +
-            "). Out of memory is the usual cause: fewer levels, or less "
-            "refinement (amr.tag_threshold).");
     }
     void mvCopy_(MTL::CommandBuffer* cmd, MTL::Buffer* f, int which) {
         const Map& m = map_[which];

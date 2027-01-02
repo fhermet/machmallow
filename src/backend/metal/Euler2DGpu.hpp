@@ -90,7 +90,7 @@ public:
         MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
         encodeWave(cmd);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
         const auto [sx, sy] = waveSpeeds();
         Real dt = cfl * std::min(dx_ / sx, dy_ / sy);
         if (mu_ > 0)
@@ -131,7 +131,7 @@ public:
         MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
         encodeStep(cmd, dt);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
 
     // Composable pieces for callers building combined command buffers
@@ -333,7 +333,7 @@ public:
         MTL::CommandBuffer* cmd = ctx_.queue()->commandBuffer();
         encodeReact(cmd, dt);
         cmd->commit();
-        cmd->waitUntilCompleted();
+        MetalContext::wait(cmd);
     }
     // Species flux scalars (Fpx, Ssx, Fgx, 0) per face, CPU-visible.
     const Cons* sfx() const {

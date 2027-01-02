@@ -67,7 +67,7 @@ int main() {
         enc->dispatchThreads(MTL::Size(N, 1, 1), MTL::Size(tg, 1, 1));
         enc->endEncoding();
         cmd->commit();
-        cmd->waitUntilCompleted();
+        mm::MetalContext::wait(cmd);
         return cmd->GPUEndTime() - cmd->GPUStartTime();
     };
 

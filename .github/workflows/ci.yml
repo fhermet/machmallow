@@ -57,6 +57,11 @@ jobs:
           ./build/reactor
           ./build/casedef_test
           for c in cases/*.ini; do ./build/run --check "$c"; done
+          # every command buffer is waited for through MetalContext::wait,
+          # which stops the run when the GPU gave it up (gpu_oom, by hand)
+          n=$(grep -rn "waitUntilCompleted" src shaders | grep -v "backend/metal/MetalContext.hpp" | wc -l)
+          echo "command buffers waited for without a status check: $n"
+          [ "$n" -eq 0 ]
 
       # GPU harnesses: GitHub macOS runners expose a paravirtualized
       # Metal device that normally supports compute. If no device exists
