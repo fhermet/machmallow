@@ -238,7 +238,7 @@ public:
         // the cells a body covers hold no fluid: they do not bound the step
         const auto dry = [](const cutcell::Geometry& geo) {
             return [&geo](int i, int j) {
-                return !geo.cell.empty() && geo.at(i, j).vol <= Real(0);
+                return !geo.cell.empty() && cutcell::isCovered(geo.at(i, j));
             };
         };
         Real dt = cfg_.species
@@ -656,7 +656,7 @@ private:
     void rk2Combine_(Grid& g, const cutcell::Geometry& geo,
                      const std::vector<Cons>& old, const std::vector<Cons>& D,
                      Real dt) const {
-        const Real tiny = Real(1e-9);
+        const Real tiny = cutcell::kTiny;
         for (int j = NG; j < NG + g.ny; ++j)
             for (int i = NG; i < NG + g.nx; ++i)
                 if (double(geo.at(i, j).vol) > double(tiny)) {
@@ -1095,7 +1095,7 @@ private:
         if (fut.cell.empty()) return false;
         return cutBand_(fut, i, j) ||
                std::fabs(fut.at(NG + i, NG + j).vol -
-                         geo.at(NG + i, NG + j).vol) > Real(1e-6);
+                         geo.at(NG + i, NG + j).vol) > cutcell::kTagMargin;
     }
     cutcell::Geometry futureGeo_(const Grid& g) const {
         if (!movingOn_() || !(horizon_ > 0)) return {};
@@ -1152,7 +1152,7 @@ private:
     bool cutBand_(const cutcell::Geometry& geo, int i, int j) const {
         if (!cutCellOn_() || geo.cell.empty()) return false;
         const Real k = geo.at(NG + i, NG + j).vol;
-        return k > Real(1e-6) && k < Real(1) - Real(1e-6);
+        return k > cutcell::kTagMargin && k < Real(1) - cutcell::kTagMargin;
     }
 
     // ---- tagging --------------------------------------------------------
@@ -1898,9 +1898,9 @@ private:
         const int i = pc.li, j = pc.lj;
         const double V = double(g.dx) * double(g.dy);
         const double kc = double(geo.at(i, j).vol);
-        if (kc <= 1e-9) return;
+        if (kc <= cutcell::kTinyD) return;
         const Cons Dc = Real(1.0 / (kc * V)) * dflux; // conservative rate
-        if (kc >= 1.0 - 1e-9) {                        // full cell: direct
+        if (kc >= 1.0 - cutcell::kTinyD) {                        // full cell: direct
             g.at(i, j) = floorState(g.at(i, j) + dt * Dc);
             return;
         }
@@ -1908,7 +1908,7 @@ private:
         for (int dj = -1; dj <= 1; ++dj)
             for (int di = -1; di <= 1; ++di) {
                 const double kk = double(geo.at(i + di, j + dj).vol);
-                if (kk > 1e-9) S += kk;
+                if (kk > cutcell::kTinyD) S += kk;
             }
         const Cons Dnc = Real(kc / S) * Dc;
         const Cons dD = Real(kc * (1 - kc) / S) * (Dc - Dnc);
@@ -1916,7 +1916,7 @@ private:
                                 dt * (Real(kc) * Dc + Real(1 - kc) * Dnc));
         for (int dj = -1; dj <= 1; ++dj)
             for (int di = -1; di <= 1; ++di)
-                if (double(geo.at(i + di, j + dj).vol) > 1e-9)
+                if (double(geo.at(i + di, j + dj).vol) > cutcell::kTinyD)
                     g.at(i + di, j + dj) =
                         floorState(g.at(i + di, j + dj) + dt * dD);
     }
@@ -1968,9 +1968,9 @@ private:
         const int i = pc.li, j = pc.lj;
         const double V = double(g.dx) * double(g.dy);
         const double kc = double(geo.at(i, j).vol);
-        if (kc <= 1e-9) return;
+        if (kc <= cutcell::kTinyD) return;
         const Real Dc = Real(1.0 / (kc * V)) * dflux;
-        if (kc >= 1.0 - 1e-9) {
+        if (kc >= 1.0 - cutcell::kTinyD) {
             phi[g.idx(i, j)] += dt * Dc;
             return;
         }
@@ -1978,14 +1978,14 @@ private:
         for (int dj = -1; dj <= 1; ++dj)
             for (int di = -1; di <= 1; ++di) {
                 const double kk = double(geo.at(i + di, j + dj).vol);
-                if (kk > 1e-9) S += kk;
+                if (kk > cutcell::kTinyD) S += kk;
             }
         const Real Dnc = Real(kc / S) * Dc;
         const Real dD = Real(kc * (1 - kc) / S) * (Dc - Dnc);
         phi[g.idx(i, j)] += dt * (Real(kc) * Dc + Real(1 - kc) * Dnc);
         for (int dj = -1; dj <= 1; ++dj)
             for (int di = -1; di <= 1; ++di)
-                if (double(geo.at(i + di, j + dj).vol) > 1e-9)
+                if (double(geo.at(i + di, j + dj).vol) > cutcell::kTinyD)
                     phi[g.idx(i + di, j + dj)] += dt * dD;
     }
 
@@ -2259,14 +2259,14 @@ private:
                     if (cutCellOn_()) { // volume (kappa) weighted restriction
                         const cutcell::Geometry& geo =
                             *parentGeo_(l - 1, p.ci0 + a, p.cj0 + b);
-                        if (double(geo.at(pc.li, pc.lj).vol) <= 1e-9) continue;
+                        if (double(geo.at(pc.li, pc.lj).vol) <= cutcell::kTinyD) continue;
                         double nr = 0, nmx = 0, nmy = 0, nE = 0, den = 0;
                         double np = 0, ng = 0;
                         for (int dj = 0; dj < 2; ++dj)
                             for (int di = 0; di < 2; ++di) {
                                 const double kk =
                                     double(p.geo.at(fi + di, fj + dj).vol);
-                                if (kk <= 1e-9) continue;
+                                if (kk <= cutcell::kTinyD) continue;
                                 const Cons& q = p.grid.at(fi + di, fj + dj);
                                 nr += kk * double(q.rho);
                                 nmx += kk * double(q.mx);

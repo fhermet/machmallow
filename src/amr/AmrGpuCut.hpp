@@ -138,7 +138,7 @@ public:
             Real sx = 0, sy = 0, nuMax = 0;
             for (int j = NG; j < NG + g.ny; ++j)
                 for (int i = NG; i < NG + g.nx; ++i) {
-                    if (cut && geo.at(i, j).vol <= Real(0)) continue;
+                    if (cut && cutcell::isCovered(geo.at(i, j))) continue;
                     const Prim w = toPrim(g.at(i, j));
                     const Real c = soundSpeed(w);
                     sx = std::max(sx, std::fabs(w.u) + c);
@@ -273,7 +273,7 @@ public:
                 // dilation below extends it into the surrounding fluid.
                 if (!t) {
                     const Real k = coarseGeo_.at(NG + i, NG + j).vol;
-                    t = k > Real(1e-6) && k < Real(1) - Real(1e-6);
+                    t = k > cutcell::kTagMargin && k < Real(1) - cutcell::kTagMargin;
                 }
                 tag[std::size_t(j) * nx + i] = t;
             }
@@ -775,7 +775,7 @@ private:
     Cons cutRefluxCorr_(int ci, int cj, const Cons& d, Real dt) {
         GridRef c = coarseRef();
         const double k = double(coarseGeo_.at(NG + ci, NG + cj).vol);
-        if (k > 1e-9)
+        if (k > cutcell::kTinyD)
             return floorState(c.at(NG + ci, NG + cj) +
                               Real(dt / (k * dxc_ * dyc_)) * d);
         return c.at(NG + ci, NG + cj);
@@ -867,7 +867,7 @@ private:
                         for (int di = 0; di < 2; ++di) {
                             const int fi = NG + 2 * a + di, fj = NG + 2 * b + dj;
                             const double k = double(p.geo.at(fi, fj).vol);
-                            if (k <= 1e-9) continue;
+                            if (k <= cutcell::kTinyD) continue;
                             const Cons& q = g.at(fi, fj);
                             nr += k * double(q.rho);
                             nmx += k * double(q.mx);

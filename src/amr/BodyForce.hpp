@@ -106,7 +106,7 @@ inline void addGrid(std::vector<WallTerm>& out, const GridRef& g,
                     const Real* Gm = nullptr, Real Ginj = 0, int gs = 1) {
     // (two gases: `Gm[gs * cell]` = Gamma of each cell, `Ginj` = the one of
     // what blows)
-    const Real tiny = Real(1e-9);
+    const Real tiny = cutcell::kTiny;
     // injecting vector of the cells the pieces go through (none: skipped)
     std::vector<cutcell::InjCell> cells;
     if (!edges.empty()) {

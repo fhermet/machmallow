@@ -106,7 +106,7 @@ template <class Gr, class GradAt, class Which, class PhiAt, class GmAt>
 inline bool extendGWith(Gr& g, const cutcell::MovingGeometry& M,
                         const cutcell::Geometry& geo, bool o2, GradAt gradAt,
                         Which which, PhiAt phiAt, GmAt GmAt_) {
-    const double tiny = 1e-9;
+    const double tiny = cutcell::kTinyD;
     struct Fresh { std::size_t id; Cons q; Real phi, G; };
     std::vector<Fresh> fresh;
     for (int j = 0; j < g.toty(); ++j)
@@ -215,7 +215,7 @@ inline std::vector<Cons> rateG(const Grid& g, const std::vector<Real>& phi,
     // Gamma of the cell at the wall); nothing for phi and Gamma
     const bool visc = mu > 0 && o2;
     const Real c23 = Real(2.0 / 3.0), c43 = Real(4.0 / 3.0);
-    const Real dx = g.dx, dy = g.dy, tiny = Real(1e-9);
+    const Real dx = g.dx, dy = g.dy, tiny = cutcell::kTiny;
     const Real hx = Real(0.5) * dx, hy = Real(0.5) * dy;
     const ScalarBounds B(gas);
     const Real Gmin = B.Glo, Gmax = B.Ghi;
@@ -466,7 +466,7 @@ inline void injectGWith(const cutcell::MovingGeometry& M,
                         const GasPair& gas,
                         const std::vector<cutcell::InjCell>& cells,
                         const Prim& inj, Real Yinj, Cons* dU, Cons* dS) {
-    const Real tiny = Real(1e-9);
+    const Real tiny = cutcell::kTiny;
     const Real Ginj = gas.Gamma(Yinj);
     const auto ax = [&](int i, int j) -> Real {
         if (!alive(M, i, j) || !alive(M, i + 1, j)) return 0;
@@ -555,7 +555,7 @@ inline void conservativeS(const Grid& g, const std::vector<Real>& phi,
                           const std::vector<Cons>& dS, Real dt, Own own,
                           std::vector<Cons>& Dc, std::vector<Cons>& extra) {
     const Real V = g.dx * g.dy;
-    const double tiny = 1e-9;
+    const double tiny = cutcell::kTinyD;
     const auto k0 = [&](int i, int j) { return double(M.g0.at(i, j).vol); };
     const auto k1 = [&](int i, int j) { return double(M.g1.at(i, j).vol); };
     Dc.assign(g.q.size(), Cons{0, 0, 0, 0});
@@ -588,7 +588,7 @@ inline void applyG(Grid& g, std::vector<Real>& phi, std::vector<Real>& Gm,
     const Real Gmin = B.Glo, Gmax = B.Ghi;
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i)
-            if (M.g1.at(i, j).vol > Real(1e-9)) {
+            if (M.g1.at(i, j).vol > cutcell::kTiny) {
                 const std::size_t id = g.idx(i, j);
                 Gm[id] = std::clamp(Gm[id] + dt * DS[id].mx + extraS[id].mx,
                                     Gmin, Gmax);
