@@ -636,11 +636,44 @@ bool gate7_gammaReflux(MetalContext& ctx) {
     return ok;
 }
 
+// ---- the hierarchy of init is the one of the flow (cf. ml_amr, gate 4) ----
+// Double Mach reflection on 4 levels: the patches after init, against those
+// a regrid gives once a short step has filled the ghosts; and the same
+// numbers of patches as the CPU class, level by level.
+bool gate_initHierarchy(MetalContext& ctx) {
+    AmrConfig cfg = dmrCfg();
+    cfg.maxLevels = 4;
+    AmrML cpu(64, 16, 0, 0, 4, 1, cfg);
+    AmrGpuML gpu(ctx, 64, 16, 0, 0, 4, 1, cfg);
+    wireDmr(cpu);
+    wireDmr(gpu);
+    cpu.init(dmrIc);
+    gpu.init(dmrIc);
+    std::size_t n0 = 0, n1 = 0;
+    bool same = true;
+    for (int l = 1; l < cfg.maxLevels; ++l) {
+        n0 += gpu.patchCount(l);
+        same = same && gpu.patchCount(l) == cpu.patchCount(l);
+    }
+    gpu.step(Real(0.01) * gpu.maxStableDtAll(CFL), 0);
+    gpu.regrid();
+    for (int l = 1; l < cfg.maxLevels; ++l) n1 += gpu.patchCount(l);
+    std::printf("init on 4 levels (DMR): patches after init %zu, after a "
+                "step and a regrid %zu (ratio %.2f, gate < 1.1), same as "
+                "the CPU class: %s\n",
+                n0, n1, double(n0) / double(n1), same ? "yes" : "NO");
+    return n1 > 0 && double(n0) < 1.1 * double(n1) && same;
+}
+
 int main(int argc, char** argv) {
     const int ny = (argc > 1) ? std::atoi(argv[1]) : 64;
     MetalContext ctx;
     std::printf("GPU: %s\n", ctx.device()->name()->utf8String());
 
+    if (!gate_initHierarchy(ctx)) {
+        std::printf("FAIL\n");
+        return 1;
+    }
     if (!gate1_lockstep(ctx) || !gate2_periodic(ctx) ||
         !gate3_speciesGpu(ctx) || !gate4_wenoGpu(ctx) ||
         !gate5_wenoViscousGpu(ctx) || !gate6_wenoSpeciesGpu(ctx) ||

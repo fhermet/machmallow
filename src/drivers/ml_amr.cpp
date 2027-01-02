@@ -211,11 +211,36 @@ bool gate3_periodicConservation() {
 
 } // namespace
 
+// ---- 4. the hierarchy of init is the one of the flow ----------------------
+// Sod on 4 levels. init builds the levels one pass at a time, each pass
+// tagging from the patches of the one before. With their ghosts left at
+// zero, every edge of every patch showed a jump and was refined: patches
+// the first regrid of the run removed. Counted: the patches after init
+// against those a regrid gives once a (short) step has filled the ghosts.
+bool gate4_initHierarchy() {
+    AmrConfig cfg;
+    cfg.subcycle = true;
+    cfg.maxLevels = 4;
+    AmrML amr(64, 16, 0, 0, 1, Real(0.25), cfg);
+    wireSod(amr);
+    amr.init(sodIc);
+    std::size_t n0 = 0, n1 = 0;
+    for (int l = 1; l < cfg.maxLevels; ++l) n0 += amr.patchCount(l);
+    amr.step(Real(0.01) * amr.maxStableDtAll(CFL), 0);
+    amr.regrid();
+    for (int l = 1; l < cfg.maxLevels; ++l) n1 += amr.patchCount(l);
+    std::printf("gate 4: Sod on 4 levels, patches after init %zu, after a "
+                "step and a regrid %zu (ratio %.2f, gate < 1.1)\n",
+                n0, n1, double(n0) / double(n1));
+    return n1 > 0 && double(n0) < 1.1 * double(n1);
+}
+
 int main() {
     bool ok = true;
     ok = gate1_twoLevelEquivalence() && ok;
     ok = gate2_threeLevelSod() && ok;
     ok = gate3_periodicConservation() && ok;
+    ok = gate4_initHierarchy() && ok;
     if (!ok) {
         std::fprintf(stderr, "FAIL\n");
         return EXIT_FAILURE;
