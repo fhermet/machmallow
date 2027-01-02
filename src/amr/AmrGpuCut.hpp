@@ -130,10 +130,15 @@ public:
     Real maxStableDtAll(Real cfl) const {
         // convective limit + explicit diffusion limit (as maxStableDt)
         const Real mu = cfg_.mu;
-        const auto waveDt = [&](const GridRef& g) {
+        // (`geo`: the cells a body covers hold no fluid and do not bound
+        // the step, as Amr2)
+        const auto waveDt = [&](const GridRef& g,
+                                const cutcell::Geometry& geo) {
+            const bool cut = !geo.cell.empty();
             Real sx = 0, sy = 0, nuMax = 0;
             for (int j = NG; j < NG + g.ny; ++j)
                 for (int i = NG; i < NG + g.nx; ++i) {
+                    if (cut && geo.at(i, j).vol <= Real(0)) continue;
                     const Prim w = toPrim(g.at(i, j));
                     const Real c = soundSpeed(w);
                     sx = std::max(sx, std::fabs(w.u) + c);
@@ -150,9 +155,9 @@ public:
             }
             return dt;
         };
-        Real dt = waveDt(coarseRef());
+        Real dt = waveDt(coarseRef(), coarseGeo_);
         for (const Patch& p : patches) {
-            Real dtF = waveDt(patchRef(p));
+            Real dtF = waveDt(patchRef(p), p.geo);
             if (cfg_.subcycle) dtF *= 2;
             dt = std::min(dt, dtF);
         }

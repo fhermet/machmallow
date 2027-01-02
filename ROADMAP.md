@@ -1190,6 +1190,23 @@ normal velocity, slip). First brick laid:
   kernels keep their separate passes and the one-gas gradient still reads
   the record; the blit of U^n back before the second stage.
 
+  **The cells a body covers do not bound the time step**
+  (`fix/dt-covered-cells`; gate `cutcell_moving_gpu`, "covered cells at
+  the floor of density"). The stable step was taken over every cell of
+  every grid, those in the bodies included, whose state is whatever was
+  left there. With a viscosity, one such cell at the floor of density
+  brings mu / rho, hence dt, to zero: this is what turned the cells of
+  rounding noise of the 5-level run (fixed at their source in the entry
+  below) into a run that stood still without a message. `maxStableDt` and
+  `maxStableDtY` take a `skip(i, j)`; `Amr2`, `AmrML`, `AmrGpuCut` and
+  `AmrGpuMLCut` give it the cells of zero volume of their geometry.
+  Gate: the viscous blob on 2 levels, CPU and GPU; the 68 covered cells
+  are given the floor of density and a velocity of 1e3: the stable dt
+  stays 7.009806e-3 on both (2.5e-12 before). On the 150 steps of the
+  3-level case the output and the trajectory are identical byte for byte:
+  the covered cells, repainted with the ambient state at rest, did not
+  bound its step.
+
   **The status of every GPU command buffer is read**
   (`fix/gpu-command-status`; gate `gpu_oom`, by hand, and a CI line). PR
   #91 stopped the run when the GPU gave up a command buffer of the moving

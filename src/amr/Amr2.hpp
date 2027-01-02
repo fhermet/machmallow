@@ -167,9 +167,15 @@ public:
     }
 
     Real maxStableDtAll(Real cfl) const {
-        Real dt = maxStableDt(coarse, cfl, cfg_.mu);
+        // the cells a body covers hold no fluid: they do not bound the step
+        const auto dry = [](const cutcell::Geometry& geo) {
+            return [&geo](int i, int j) {
+                return !geo.cell.empty() && geo.at(i, j).vol <= Real(0);
+            };
+        };
+        Real dt = maxStableDt(coarse, cfl, cfg_.mu, dry(coarseGeo_));
         for (const Patch& p : patches) {
-            Real dtF = maxStableDt(p.grid, cfl, cfg_.mu);
+            Real dtF = maxStableDt(p.grid, cfl, cfg_.mu, dry(p.geo));
             if (cfg_.subcycle) dtF *= 2; // fine takes two half steps
             dt = std::min(dt, dtF);
         }

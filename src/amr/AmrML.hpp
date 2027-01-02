@@ -235,16 +235,22 @@ public:
 
     Real maxStableDtAll(Real cfl) const {
         const Real gMax = std::max(gas_.gamma1, gas_.gamma2);
-        Real dt = cfg_.species ? maxStableDtY(base, baseGm_, cfl, cfg_.mu,
-                                              gMax, tr_(),
-                                              basePhi_.data())
-                               : maxStableDt(base, cfl, cfg_.mu);
+        // the cells a body covers hold no fluid: they do not bound the step
+        const auto dry = [](const cutcell::Geometry& geo) {
+            return [&geo](int i, int j) {
+                return !geo.cell.empty() && geo.at(i, j).vol <= Real(0);
+            };
+        };
+        Real dt = cfg_.species
+            ? maxStableDtY(base, baseGm_, cfl, cfg_.mu, gMax, tr_(),
+                           basePhi_.data(), dry(baseGeo_))
+            : maxStableDt(base, cfl, cfg_.mu, dry(baseGeo_));
         for (std::size_t k = 0; k < lvls_.size(); ++k)
             for (const Patch& p : lvls_[k].patches) {
                 Real dtl = cfg_.species
                     ? maxStableDtY(p.grid, p.Gmf, cfl, cfg_.mu, gMax, tr_(),
-                                   p.phi.data())
-                    : maxStableDt(p.grid, cfl, cfg_.mu);
+                                   p.phi.data(), dry(p.geo))
+                    : maxStableDt(p.grid, cfl, cfg_.mu, dry(p.geo));
                 if (cfg_.subcycle) dtl *= Real(1 << (k + 1));
                 dt = std::min(dt, dtl);
             }

@@ -41,13 +41,15 @@ struct ScratchY {
 // mu gamma / (Pr rho) in the viscous limit).
 // `tr` with `phi` (gases with their own properties): the diffusivity of
 // each cell, GasTransport::diffusivity / rho, instead of that bound.
+// (`skip`: the cells without fluid, cf. maxStableDt)
+template <class Skip>
 inline Real maxStableDtY(const Grid& g, const std::vector<Real>& Gm,
-                         Real cfl, Real mu = 0, Real gamMax = GAMMA,
-                         const GasTransport* tr = nullptr,
-                         const Real* phi = nullptr) {
+                         Real cfl, Real mu, Real gamMax,
+                         const GasTransport* tr, const Real* phi, Skip skip) {
     Real sx = 0, sy = 0, rhoMin = Real(1e30), nuMax = 0;
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i) {
+            if (skip(i, j)) continue;
             const std::size_t id = g.idx(i, j);
             const Prim w = toPrimG(g.q[id], Gm[id]);
             const Real c = soundSpeedG(w, 1 + 1 / Gm[id]);
@@ -71,6 +73,13 @@ inline Real maxStableDtY(const Grid& g, const std::vector<Real>& Gm,
                                         1 / (g.dy * g.dy))));
     }
     return dt;
+}
+inline Real maxStableDtY(const Grid& g, const std::vector<Real>& Gm,
+                         Real cfl, Real mu = 0, Real gamMax = GAMMA,
+                         const GasTransport* tr = nullptr,
+                         const Real* phi = nullptr) {
+    return maxStableDtY(g, Gm, cfl, mu, gamMax, tr, phi,
+                        [](int, int) { return false; });
 }
 
 // Pressure closes on the ADVECTED Gamma field (quasi-conservative

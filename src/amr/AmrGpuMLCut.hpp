@@ -255,7 +255,11 @@ public:
         const Real mu = cfg_.mu;
         // (maxima over the cells: exact whatever the order, so the rows of
         // a large grid and the patches of a level go in parallel)
-        const auto waveDt = [&](const GridRef& g, const Cons* S) {
+        // (`geo`: the cells a body covers hold no fluid and do not bound
+        // the step, as AmrML)
+        const auto waveDt = [&](const GridRef& g, const Cons* S,
+                                const cutcell::Geometry& geo) {
+            const bool cut = !geo.cell.empty();
             struct Mx { Real sx = 0, sy = 0, nuMax = 0, nuTr = 0; };
             const bool par = std::size_t(g.nx) * g.ny >= 4096;
             std::vector<Mx> rows(par ? std::size_t(g.ny) : 1);
@@ -266,6 +270,7 @@ public:
                 Real& nuMax = rows[par ? r : 0].nuMax;
                 Real& nuTr = rows[par ? r : 0].nuTr;
                 for (int i = NG; i < NG + g.nx; ++i) {
+                    if (cut && geo.at(i, j).vol <= Real(0)) continue;
                     // (two gases: the Gamma of the cell, as maxStableDtY)
                     const Real G = S ? S[g.idx(i, j)].mx : Real(0);
                     const Prim w =
@@ -311,14 +316,15 @@ public:
             return dt;
         };
         const bool sp = cfg_.species;
-        Real dt = waveDt(coarseRef(), sp ? baseScalars() : nullptr);
+        Real dt = waveDt(coarseRef(), sp ? baseScalars() : nullptr, baseGeo_);
         for (std::size_t k = 0; k < lvls_.size(); ++k) {
             const auto& ps = lvls_[k].patches;
             std::vector<Real> dts(ps.size());
             parallelFor(ps.size(), [&](std::size_t n) {
                 dts[n] = waveDt(patchRef(int(k) + 1, ps[n]),
                                 sp ? patchScalars(int(k) + 1, ps[n])
-                                   : nullptr);
+                                   : nullptr,
+                                ps[n].geo);
             });
             for (Real dtl : dts) {
                 if (cfg_.subcycle) dtl *= Real(1 << (k + 1));
