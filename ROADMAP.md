@@ -1122,6 +1122,46 @@ normal velocity, slip). First brick laid:
     0.086; correlation of the plume at t = 3: 0.88 / 0.84; pressure peak
     under the nozzle at t = 2.4: 1.14 for the reference, 1.12 and 1.03.
     WENO5 on 3 levels is the closer at every time, by 1.2 to 2.2;
+  - run on 5 levels (`chore/rocket-re1300-five-levels`; `amr.levels = 5`,
+    WENO5, 5120 x 6400 at the finest): 15104 base steps in 12 h 40, up to
+    27476 patches, 6.9 GB of GPU pools, 7.5 GB wired at most on a machine
+    of 16 GB. It needed PR #91 (pools sized to the patches), #92 (area of a
+    polygon in a cell) and was the occasion of #93 and #94. Same measures
+    as above, all fields sampled on 1280 x 1600 (area average):
+    - the motion is converged: y at t = 3 1.0908 / 1.0912 / 1.0914 on 3 /
+      4 / 5 levels (MUSCL 3 levels: 1.0909), vy 0.7834 / 0.7836 / 0.7836,
+      thrust 2.4048 / 2.4049 / 2.4038;
+    - the fields are not, point by point. Mean gap 4 -> 5 levels against
+      3 -> 4 (WENO5): exhaust fraction 0.0087 / 0.0116 at t = 1.6, 0.0260 /
+      0.0296 at t = 2.4, 0.0473 / 0.0500 at t = 3; pressure 0.0097 / 0.0126,
+      0.0258 / 0.0294, 0.0399 / 0.0526. A ratio of 0.75 to 0.95 per level,
+      where a converging scheme would give 0.5 or less: the large
+      structures agree (correlation of the plume 4 / 5 levels 0.98 at
+      t = 1.6, 0.89 at t = 3), the small ones of the shear layers are those
+      of an unsteady flow and differ from one grid to the next;
+    - the ranking holds against the 5 levels, at every time: gap of the
+      exhaust fraction at t = 3 0.047 (4 levels), 0.062 (WENO5 3 levels),
+      0.068 (MUSCL 3 levels); pressure 0.040, 0.069, 0.097;
+    - interface of the exhaust at t = 3: length 16358 / 23898 / 28207
+      (+46 %, +18 %), thickness 14.1 / 7.4 / 5.4 cells of the sampling grid:
+      it still follows the cell size; pressure peak under the nozzle at
+      t = 2.4: 1.125 / 1.140 / 1.118;
+    - exhaust mass in the domain at t = 3, for 1.2517 blown in each run:
+      0.788 (MUSCL 3), 0.900 (WENO5 3), 0.928 (4), 0.964 (5); at t = 1.6,
+      before the plume reaches the open sides, 0.667 in the four runs for
+      0.664 blown. The gap "seen, not explained" below is therefore what
+      has left through the open sides, which depends on how far the plume
+      has spread: the more diffusive the run, the more has left. It is not
+      converged either (+0.028, then +0.036);
+    - total mass in the domain (sampled): 27.26 at t = 1.6 and 25.75 at
+      t = 3 on 5 levels, within 0.9 % of the three other runs at each time:
+      the "mass drift" the runner prints (8e-2 to 1e-1) is the air the
+      blast pushes out of an open domain, not a conservation error; the
+      figure of the 5-level run is taken from its restart at t = 1.13 and
+      does not compare with the others.
+    Found on the way, not fixed: a restart keeps the last line of
+    `_body.csv` when the run that wrote it was stopped in the middle of it
+    (one line of one field, here `1.1`).
   - limits of that conclusion: neither run is converged (unsteady flow,
     the gap to the reference grows with time); the reference is itself
     WENO5 (no MUSCL run on 4 levels); the thickness of the interfaces
