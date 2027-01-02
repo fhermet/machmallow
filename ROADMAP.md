@@ -1230,6 +1230,29 @@ normal velocity, slip). First brick laid:
   kernels keep their separate passes and the one-gas gradient still reads
   the record; the blit of U^n back before the second stage.
 
+  **A long run can be followed, and its body log survives a stop**
+  (`fix/run-log-restart`; gate `tools/restart_check.sh`, hardened). Three
+  defects of the runner, met on the 5-level run:
+  - its output was buffered when redirected to a file: nothing of a run
+    in the background showed before its end (0 byte after 8 s, 426 now).
+    `stdout` is written a line at a time, and each frame prints a line
+    (time, step, patches, wall clock);
+  - `_body.csv` was buffered too: a run that was stopped left a last line
+    cut in the middle, and the restart kept it when what was left of its
+    time read as an earlier one (`1.1` for `1.163...`). The log is written
+    a line at a time, and the restart drops a line without its end or its
+    13 fields;
+  - the restart lost the line of the step of the checkpoint when its
+    time, written on 9 digits, had been rounded up: it was compared with
+    the exact time, within 1e-12. Found by the hardened gate; compared now
+    with the time as the log writes it.
+  Gate: `restart_check.sh` compared the last N lines of the body log,
+  from a restart that found no log. The restarted run now finds the log a
+  stopped run leaves (the lines up to the checkpoint, three more past it,
+  and the first 3 characters of a fourth) and the whole file must be the
+  one of the run in one go, byte for byte. FAIL with the runner of `main`,
+  PASS on the 6 cases of the CI and on `rocket_exhaust_re1300.ini`.
+
   **The cells a body covers do not bound the time step**
   (`fix/dt-covered-cells`; gate `cutcell_moving_gpu`, "covered cells at
   the floor of density"). The stable step was taken over every cell of

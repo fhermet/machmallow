@@ -196,19 +196,34 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
     std::FILE* bodyLog = nullptr;
     if (dyn) {
         // restart: the log goes on, without the lines of a previous run
-        // past the checkpoint
+        // past the checkpoint, and without a line that run did not finish
+        // (stopped in the middle of it: the line has no end, or not its
+        // 13 fields; the `1.1` left of `1.163...` reads as an earlier time)
         std::vector<std::string> kept;
         if (!restart.empty()) {
+            // the time of the checkpoint as the log writes it (9 digits):
+            // compared with the exact one, the line of the step of the
+            // checkpoint is lost when its time was rounded up
+            char tw[32];
+            std::snprintf(tw, sizeof(tw), "%.9g", double(t));
+            const double tLog = std::strtod(tw, nullptr);
             std::ifstream in(prefix + "_body.csv");
             std::string line;
             bool head = true;
             while (std::getline(in, line)) {
                 if (head) { head = false; continue; }
-                if (std::strtod(line.c_str(), nullptr) <= t * (1 + 1e-12))
+                const bool whole =
+                    !in.eof() &&
+                    std::count(line.begin(), line.end(), ',') == 12;
+                if (whole &&
+                    std::strtod(line.c_str(), nullptr) <= tLog)
                     kept.push_back(line);
             }
         }
         bodyLog = std::fopen((prefix + "_body.csv").c_str(), "w");
+        // a line at a time: a run that is stopped leaves whole lines, and
+        // the log can be followed while the run goes on
+        if (bodyLog) std::setvbuf(bodyLog, nullptr, _IOLBF, 0);
         if (bodyLog) {
             std::fprintf(bodyLog, "t,body,x,y,vx,vy,mass,fx,fy,mdot,theta,"
                                   "omega,torque\n");
@@ -347,6 +362,12 @@ int runCase(AMR& amr, const CaseDef& cd, const Config& cfg,
                           ++frame);
             writeFrame(name, amr);
             if (every <= 0) nextFrame += tEnd / frames;
+            // what a run in the background is followed by
+            std::printf("frame %04d at t = %.6g | step %d | %zu patches | "
+                        "%.0f s\n",
+                        frame, double(t), step0 + steps, patchTotal(amr),
+                        std::chrono::duration<double>(Clock::now() - t0)
+                            .count());
         }
         if (ckEvery > 0 && (step0 + steps) % ckEvery == 0 && !atEnd)
             writeCk(false);
@@ -592,6 +613,9 @@ int list() {
 } // namespace
 
 int main(int argc, char** argv) {
+    // a line at a time even when redirected to a file: else nothing of a
+    // long run shows before its end
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc < 2) return usage();
     const std::string a1 = argv[1];
     if (a1 == "--list") return list();

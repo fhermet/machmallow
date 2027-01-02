@@ -35,16 +35,22 @@ mk() { # name, steps, checkpoint to restart from ('' = none)
 mk whole $((2 * n)) ""
 mk first "$n" ""
 mk second "$n" "$dir/first.ck"
-for r in whole first second; do
+for r in whole first; do
     "$run" "$dir/$r.ini" > "$dir/$r.log" 2>&1 || { cat "$dir/$r.log"; echo FAIL; exit 1; }
 done
+# The body log a stopped run leaves: its lines up to the checkpoint, three
+# more past it, and a last line cut in the middle (its first 3 characters,
+# which read as an earlier time). The restart must drop the four.
+if [ -f "$dir/whole_body.csv" ]; then
+    head -n $((n + 4)) "$dir/whole_body.csv" > "$dir/second_body.csv"
+    sed -n "$((n + 5))p" "$dir/whole_body.csv" | cut -c1-3 | tr -d '\n' >> "$dir/second_body.csv"
+fi
+"$run" "$dir/second.ini" > "$dir/second.log" 2>&1 || { cat "$dir/second.log"; echo FAIL; exit 1; }
 grep restarted "$dir/second.log"
 ok=1
 cmp "$dir/whole.ck" "$dir/second.ck" || ok=0
 if [ -f "$dir/whole_body.csv" ]; then
-    tail -n "$n" "$dir/whole_body.csv" > "$dir/a.txt"
-    tail -n "$n" "$dir/second_body.csv" > "$dir/b.txt"
-    cmp "$dir/a.txt" "$dir/b.txt" || ok=0
+    cmp "$dir/whole_body.csv" "$dir/second_body.csv" || ok=0
 fi
 if [ -f "$dir/whole_log.csv" ]; then
     awk -F, -v n="$n" 'NR > 1 && $1 > n' "$dir/whole_log.csv" | cut -d, -f1-18 > "$dir/a.txt"
