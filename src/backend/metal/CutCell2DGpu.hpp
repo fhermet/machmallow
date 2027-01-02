@@ -569,10 +569,10 @@ public:
                     const std::uint8_t* own, unsigned physSides, MVMom* out,
                     std::uint32_t* outF, int wi0 = 0, int wi1 = 1 << 30, int wj0 = 0,
                     int wj1 = 1 << 30) const {
-        const double tiny = 1e-9;
+        const double tiny = cutcell::kTinyD;
         const auto alive = [&](int i, int j) {
-            return G.g0.at(i, j).vol > Real(1e-9) ||
-                   G.g1.at(i, j).vol > Real(1e-9);
+            return G.g0.at(i, j).vol > cutcell::kTiny ||
+                   G.g1.at(i, j).vol > cutcell::kTiny;
         };
         const auto ax = [&](int i, int j) -> Real {
             if (i < 0 || i + 1 >= tx_) return 0;
@@ -617,7 +617,7 @@ public:
                         m.noy = float(-sy / A);
                     }
                 }
-                const Real tR = Real(1e-9);
+                const Real tR = cutcell::kTiny;
                 if (a.vol > tR && a.eb.area > tR * dx_) {
                     m.flags |= MV_CUT0;
                     m.cx0 = float(a.eb.cx - xc);
@@ -667,10 +667,10 @@ public:
     void packInject(const cutcell::MovingGeometry& G,
                     const std::vector<cutcell::InjCell>& cells,
                     std::size_t base, std::vector<MVInj>& out) const {
-        const Real tiny = Real(1e-9);
+        const Real tiny = cutcell::kTiny;
         const auto alive = [&](int i, int j) {
-            return G.g0.at(i, j).vol > Real(1e-9) ||
-                   G.g1.at(i, j).vol > Real(1e-9);
+            return G.g0.at(i, j).vol > cutcell::kTiny ||
+                   G.g1.at(i, j).vol > cutcell::kTiny;
         };
         const auto ax = [&](int i, int j) -> Real {
             if (!alive(i, j) || !alive(i + 1, j)) return 0;

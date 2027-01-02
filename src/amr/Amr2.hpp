@@ -170,7 +170,7 @@ public:
         // the cells a body covers hold no fluid: they do not bound the step
         const auto dry = [](const cutcell::Geometry& geo) {
             return [&geo](int i, int j) {
-                return !geo.cell.empty() && geo.at(i, j).vol <= Real(0);
+                return !geo.cell.empty() && cutcell::isCovered(geo.at(i, j));
             };
         };
         Real dt = maxStableDt(coarse, cfl, cfg_.mu, dry(coarseGeo_));
@@ -317,7 +317,7 @@ public:
                 // without over-refining the solid interior (kappa = 0 cells).
                 if (!t && cutCellOn_()) {
                     const Real k = coarseGeo_.at(NG + i, NG + j).vol;
-                    t = k > Real(1e-6) && k < Real(1) - Real(1e-6);
+                    t = k > cutcell::kTagMargin && k < Real(1) - cutcell::kTagMargin;
                 }
                 tag[std::size_t(j) * nx + i] = t;
             }
@@ -608,7 +608,7 @@ private:
     void rk2Combine_(Grid& g, const cutcell::Geometry& geo,
                      const std::vector<Cons>& old, const std::vector<Cons>& D,
                      Real dt) {
-        const Real tiny = Real(1e-9);
+        const Real tiny = cutcell::kTiny;
         for (int j = NG; j < NG + g.ny; ++j)
             for (int i = NG; i < NG + g.nx; ++i)
                 if (double(geo.at(i, j).vol) > double(tiny)) {
@@ -819,7 +819,7 @@ private:
     // floor, and reduce to the uniform reflux when kappa = apertures = 1.
     Cons cutRefluxCorr_(int ci, int cj, const Cons& d, Real dt) {
         const double k = double(coarseGeo_.at(NG + ci, NG + cj).vol);
-        if (k > 1e-9)
+        if (k > cutcell::kTinyD)
             return floorState(coarse.at(NG + ci, NG + cj) +
                               Real(dt / (k * coarse.dx * coarse.dy)) * d);
         return coarse.at(NG + ci, NG + cj);
@@ -904,7 +904,7 @@ private:
                         for (int di = 0; di < 2; ++di) {
                             const int fi = NG + 2 * a + di, fj = NG + 2 * b + dj;
                             const double k = double(p.geo.at(fi, fj).vol);
-                            if (k <= 1e-9) continue;
+                            if (k <= cutcell::kTinyD) continue;
                             const Cons& q = p.grid.at(fi, fj);
                             nr += k * double(q.rho);
                             nmx += k * double(q.mx);

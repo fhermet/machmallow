@@ -1230,6 +1230,33 @@ normal velocity, slip). First brick laid:
   kernels keep their separate passes and the one-gas gradient still reads
   the record; the blit of U^n back before the second stage.
 
+  **One set of thresholds on the volume of a cell**
+  (`fix/geometry-thresholds`; gate `cutcell_poly`, "box with walls 2e-7
+  of a cell off the grid"). "Covered" was a volume at or below 1e-9, written
+  out in some fifty places (solvers, AMR classes, forces, backend); the
+  counters of a Geometry (`nFull`, `nCovered`, `nCut`) used 1e-6 on both
+  sides, and the cells left out of the time step (PR #94) a volume of 0.
+  `geometry/CutCell.hpp` now holds `kTiny`, `kTinyD`, `kWenoFull`,
+  `kTagMargin`, `isCovered`, `isFull`, and every consumer reads them
+  (`TINY` and `WENO_FULL` of the shader mirror them).
+  - the counters follow the classes of the solver. Gate: a box whose
+    walls are 2e-7 of a cell off the grid; 32 slivers and 98 nearly full
+    cells, which the solver works on and the counters called covered and
+    full: gap between counters and classes 0 (130 before);
+  - the time step leaves out `isCovered` cells, as the scheme freezes them;
+  - no result changes: the 150 steps of the 3-level rocket and 60 steps of
+    7 cases (`rocket_twogas`, `rocket_tilt`, `cylinder_cutcell`,
+    `jet_cutcell`, `ogive_cutcell`, `train_tunnel_cutcell`, `wedge`) are
+    identical byte for byte.
+  Found, and left as it is: the refinement tags a cell as cut with a
+  margin of 1e-6 (`kTagMargin`), which is not the class of the solver. The
+  cell along a wall on a grid line is cut for the solver (a volume one ulp
+  below 1) and not tagged: such a wall is not refined for itself, an
+  oblique one is. Tagging it was tried: `cutcell_inject` goes from 62 to
+  100 finest patches on 3 levels and its pressure departure at ignition
+  from 0.074 to 0.23 (threshold 0.2). A change of behaviour for every case
+  with an aligned wall, to be decided for itself.
+
   **A long run can be followed, and its body log survives a stop**
   (`fix/run-log-restart`; gate `tools/restart_check.sh`, hardened). Three
   defects of the runner, met on the 5-level run:

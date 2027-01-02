@@ -76,7 +76,7 @@ void paintCovered(AMR& amr, const Cons& st) {
             if (geo.cell.empty()) return;
             for (int j = NG; j < NG + g.ny; ++j)
                 for (int i = NG; i < NG + g.nx; ++i)
-                    if (geo.at(i, j).vol <= Real(1e-9)) g.at(i, j) = st;
+                    if (cutcell::isCovered(geo.at(i, j))) g.at(i, j) = st;
         };
         paint(amr.coarseRef(), amr.baseGeo());
         for (int l = 1; l < amr.numLevels(); ++l)

@@ -270,7 +270,7 @@ public:
                 Real& nuMax = rows[par ? r : 0].nuMax;
                 Real& nuTr = rows[par ? r : 0].nuTr;
                 for (int i = NG; i < NG + g.nx; ++i) {
-                    if (cut && geo.at(i, j).vol <= Real(0)) continue;
+                    if (cut && cutcell::isCovered(geo.at(i, j))) continue;
                     // (two gases: the Gamma of the cell, as maxStableDtY)
                     const Real G = S ? S[g.idx(i, j)].mx : Real(0);
                     const Prim w =
@@ -945,8 +945,8 @@ private:
             for (int j = NG; j < NG + u.g.ny; ++j)
                 for (int i = NG; i < NG + u.g.nx; ++i) {
                     if (!moving::alive(u.M, i, j)) continue;
-                    if (double(u.M.g0.at(i, j).vol) <= 1e-9) needExt[0] = true;
-                    if (double(u.M.g1.at(i, j).vol) <= 1e-9)
+                    if (double(u.M.g0.at(i, j).vol) <= cutcell::kTinyD) needExt[0] = true;
+                    if (double(u.M.g1.at(i, j).vol) <= cutcell::kTinyD)
                         needExt[1] = needHand = true;
                 }
         }
@@ -1052,7 +1052,7 @@ private:
                     for (int j = NG; j < NG + g.ny; ++j)
                         for (int i = NG; i < NG + g.nx; ++i) {
                             if (!moving::alive(u.M, i, j) ||
-                                double(u.M.g1.at(i, j).vol) > 1e-9)
+                                double(u.M.g1.at(i, j).vol) > cutcell::kTinyD)
                                 continue;
                             const std::size_t id = g.idx(i, j);
                             const double k0 = double(u.M.g0.at(i, j).vol);
@@ -1060,7 +1060,7 @@ private:
                             Cons M1 =
                                 dt * (second ? Real(0.5) * (dUa[id] + dUb[id])
                                              : dUa[id]);
-                            if (k0 > 1e-9)
+                            if (k0 > cutcell::kTinyD)
                                 M1 = M1 + Real(k0 * double(V)) * g.at(i, j);
                             moving::handOver(g, u.M, i, j, M1, own,
                                              dev->mvExtra(u.slot));
@@ -1070,7 +1070,7 @@ private:
                             Cons S1 =
                                 dt * (second ? Real(0.5) * (dSa[id] + dSb[id])
                                              : dSa[id]);
-                            if (k0 > 1e-9)
+                            if (k0 > cutcell::kTinyD)
                                 S1 = S1 + Real(k0 * double(V)) *
                                               Cons{S[id].rho, S[id].mx, 0, 0};
                             moving::handOver(g, u.M, i, j, S1, own,
@@ -1554,7 +1554,7 @@ private:
         if (fut.cell.empty()) return false;
         return cutBand_(fut, i, j) ||
                std::fabs(fut.at(NG + i, NG + j).vol -
-                         geo.at(NG + i, NG + j).vol) > Real(1e-6);
+                         geo.at(NG + i, NG + j).vol) > cutcell::kTagMargin;
     }
     cutcell::Geometry futureGeo_(const GridRef& g) const {
         if (!movingOn_() || !(horizon_ > 0)) return {};
@@ -2046,9 +2046,9 @@ private:
         const int i = pc.li, j = pc.lj;
         const double V = double(g.dx) * double(g.dy);
         const double kc = double(geo.at(i, j).vol);
-        if (kc <= 1e-9) return;
+        if (kc <= cutcell::kTinyD) return;
         const Real Dc = Real(1.0 / (kc * V)) * dflux;
-        if (kc >= 1.0 - 1e-9) {
+        if (kc >= 1.0 - cutcell::kTinyD) {
             pc.S[g.idx(i, j)].*c += dt * Dc;
             return;
         }
@@ -2056,14 +2056,14 @@ private:
         for (int dj = -1; dj <= 1; ++dj)
             for (int di = -1; di <= 1; ++di) {
                 const double kk = double(geo.at(i + di, j + dj).vol);
-                if (kk > 1e-9) S += kk;
+                if (kk > cutcell::kTinyD) S += kk;
             }
         const Real Dnc = Real(kc / S) * Dc;
         const Real dD = Real(kc * (1 - kc) / S) * (Dc - Dnc);
         pc.S[g.idx(i, j)].*c += dt * (Real(kc) * Dc + Real(1 - kc) * Dnc);
         for (int dj = -1; dj <= 1; ++dj)
             for (int di = -1; di <= 1; ++di)
-                if (double(geo.at(i + di, j + dj).vol) > 1e-9)
+                if (double(geo.at(i + di, j + dj).vol) > cutcell::kTinyD)
                     pc.S[g.idx(i + di, j + dj)].*c += dt * dD;
     }
 
@@ -2091,9 +2091,9 @@ private:
         const int i = pc.li, j = pc.lj;
         const double V = double(g.dx) * double(g.dy);
         const double kc = double(geo.at(i, j).vol);
-        if (kc <= 1e-9) return;
+        if (kc <= cutcell::kTinyD) return;
         const Cons Dc = Real(1.0 / (kc * V)) * dflux;
-        if (kc >= 1.0 - 1e-9) {
+        if (kc >= 1.0 - cutcell::kTinyD) {
             g.at(i, j) = floorState(g.at(i, j) + dt * Dc);
             return;
         }
@@ -2101,7 +2101,7 @@ private:
         for (int dj = -1; dj <= 1; ++dj)
             for (int di = -1; di <= 1; ++di) {
                 const double kk = double(geo.at(i + di, j + dj).vol);
-                if (kk > 1e-9) S += kk;
+                if (kk > cutcell::kTinyD) S += kk;
             }
         const Cons Dnc = Real(kc / S) * Dc;
         const Cons dD = Real(kc * (1 - kc) / S) * (Dc - Dnc);
@@ -2109,7 +2109,7 @@ private:
                                 dt * (Real(kc) * Dc + Real(1 - kc) * Dnc));
         for (int dj = -1; dj <= 1; ++dj)
             for (int di = -1; di <= 1; ++di)
-                if (double(geo.at(i + di, j + dj).vol) > 1e-9)
+                if (double(geo.at(i + di, j + dj).vol) > cutcell::kTinyD)
                     g.at(i + di, j + dj) =
                         floorState(g.at(i + di, j + dj) + dt * dD);
     }
@@ -2270,14 +2270,14 @@ private:
                     const int fi = NG + 2 * a, fj = NG + 2 * b;
                     ParentCell pc = parentCell_(l - 1, p.ci0 + a, p.cj0 + b);
                     const cutcell::Geometry& geo = *pc.geo;
-                    if (double(geo.at(pc.li, pc.lj).vol) <= 1e-9) continue;
+                    if (double(geo.at(pc.li, pc.lj).vol) <= cutcell::kTinyD) continue;
                     double nr = 0, nmx = 0, nmy = 0, nE = 0, den = 0;
                     double np = 0, ng = 0; // two gases: phi, Gamma
                     for (int dj = 0; dj < 2; ++dj)
                         for (int di = 0; di < 2; ++di) {
                             const double kk =
                                 double(p.geo.at(fi + di, fj + dj).vol);
-                            if (kk <= 1e-9) continue;
+                            if (kk <= cutcell::kTinyD) continue;
                             const Cons& q = g.at(fi + di, fj + dj);
                             nr += kk * double(q.rho);
                             nmx += kk * double(q.mx);
@@ -2329,7 +2329,7 @@ private:
     bool cutBand_(const cutcell::Geometry& geo, int i, int j) const {
         if (geo.cell.empty()) return false;
         const Real k = geo.at(NG + i, NG + j).vol;
-        return k > Real(1e-6) && k < Real(1) - Real(1e-6);
+        return k > cutcell::kTagMargin && k < Real(1) - cutcell::kTagMargin;
     }
     void markDilated_(std::vector<std::uint8_t>& want, const Level& lv, int nx,
                       int ny, int ci, int cj) const {

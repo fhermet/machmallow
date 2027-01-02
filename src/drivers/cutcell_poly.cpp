@@ -533,6 +533,40 @@ int main() {
         ok = ok && cut > 500 && noise[0] == 0 && noise[1] == 0 && shift < 1e-7;
     }
 
+    // ---- one set of thresholds: the counters follow the solver ------------
+    // A box whose left wall leaves a sliver of fluid of 2e-7 of a cell in
+    // one column, and whose right wall takes 2e-7 of the next column. The
+    // solver works on both (a volume above kTiny, below 1); the counters of
+    // the geometry, with thresholds of their own (1e-6), called the first
+    // covered and the second full. Counted: cells the counters class
+    // otherwise than isCovered / isFull, and what the former rule gave.
+    {
+        const int N = 64;
+        const double h = 1.0 / N, s = 2e-7 * h;
+        Grid g(N, N, 0, 0, 1, 1);
+        const cutcell::Polygon box = {{0.25 + s, 0.25}, {0.75 + s, 0.25},
+                                      {0.75 + s, 0.75}, {0.25 + s, 0.75}};
+        const auto G = cutcell::build(
+            g, [&](double x0, double x1, double y0, double y1) {
+                return cutcell::polygonMoments(box, x0, x1, y0, y1);
+            });
+        std::size_t full = 0, covered = 0, cut = 0, sliver = 0, nearFull = 0;
+        for (const CellMoments& m : G.cell) {
+            ++(cutcell::isFull(m) ? full : cutcell::isCovered(m) ? covered : cut);
+            if (m.vol > cutcell::kTiny && m.vol < Real(1e-6)) ++sliver;
+            if (m.vol < Real(1) && m.vol > Real(1) - Real(1e-6)) ++nearFull;
+        }
+        const long gap = std::labs(long(G.nFull) - long(full)) +
+                         std::labs(long(G.nCovered) - long(covered)) +
+                         std::labs(long(G.nCut) - long(cut));
+        std::printf("box with walls 2e-7 of a cell off the grid: %zu slivers "
+                    "and %zu nearly full cells the solver works on (classed "
+                    "covered and full by thresholds of 1e-6); counters "
+                    "against the solver's classes: gap %ld (cut %zu)\n",
+                    sliver, nearFull, gap, G.nCut);
+        ok = ok && sliver >= 32 && nearFull >= 32 && gap == 0;
+    }
+
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

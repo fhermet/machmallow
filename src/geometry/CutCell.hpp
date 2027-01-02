@@ -35,12 +35,41 @@ struct EBFace {
     WallHeat wall;          // thermal option of this wall ([solid] wall.N)
 };
 
+// The thresholds on the volume fraction of a cell, in ONE place. Every
+// consumer (solvers, AMR classes, forces, time step, the counters of a
+// Geometry, and TINY / WENO_FULL of shaders/cutcell.metal) reads these.
+//  - kTiny: at or below, a cell holds no fluid ("covered"): frozen by the
+//    scheme, out of the time step. roundMoments clips below it to 0. Also
+//    the floor of an area or an aperture. kTinyD: the same for a double.
+//  - a cell is full when its volume fraction is 1 (isFull), cut otherwise.
+//  - kWenoFull: WENO5 only reconstructs across cells fuller than this
+//    (1e-6 > fp32 epsilon: a cell the body barely touches stays 2nd order).
+//  - kTagMargin: the refinement tags a cell as cut when its volume is
+//    further than this from 0 and from 1, or changes by more than this
+//    before the next regrid. Not the classes of the solver, and left so on
+//    purpose: the cell along a wall ON A GRID LINE is cut for the solver
+//    (roundMoments gives it a volume one ulp below 1) but not tagged, so
+//    such a wall is not refined for itself, only where the flow asks for
+//    it. Tagging it changes the hierarchy and the results of every case
+//    with an aligned wall.
+namespace cutcell {
+constexpr double kTinyD = 1e-9;
+constexpr Real kTiny = Real(1e-9);
+constexpr Real kWenoFull = Real(1) - Real(1e-6);
+constexpr Real kTagMargin = Real(1e-6);
+} // namespace cutcell
+
 struct CellMoments {
     Real vol = 1;                            // fluid volume fraction Lambda
     Real apXlo = 1, apXhi = 1;               // face apertures (fluid fraction)
     Real apYlo = 1, apYhi = 1;
     EBFace eb;                               // valid when 0 < vol < 1
 };
+
+namespace cutcell {
+inline bool isCovered(const CellMoments& m) { return m.vol <= kTiny; }
+inline bool isFull(const CellMoments& m) { return m.vol >= Real(1); }
+} // namespace cutcell
 
 namespace cutcell {
 
@@ -392,7 +421,7 @@ inline PolyCut polygonCut(const Polygon& polyIn, double x0, double x1,
 inline CellMoments roundMoments(double vol, const double ap[4], double cx,
                                 double cy) {
     CellMoments m;
-    if (vol < 1e-9) vol = 0;       // clip roundoff / below the solver's `tiny`
+    if (vol < kTinyD) vol = 0;     // clip roundoff: a covered cell
     m.vol = Real(vol);
     m.apXlo = Real(ap[0]);
     m.apXhi = Real(ap[1]);
@@ -458,7 +487,7 @@ inline CellMoments polygonsMoments(std::size_t n, PolyAt polyAt, Skip skip,
     double ap[4];
     for (int f = 0; f < 4; ++f) {
         ap[f] = std::clamp(1.0 - cl[f], 0.0, 1.0);
-        if (ap[f] < 1e-9) ap[f] = 0;           // two bodies closing the face
+        if (ap[f] < kTinyD) ap[f] = 0;           // two bodies closing the face
     }
     return roundMoments(std::clamp(1.0 - cv, 0.0, 1.0), ap,
                         w > 1e-30 ? wcx / w : cx1, w > 1e-30 ? wcy / w : cy1);
@@ -525,6 +554,7 @@ struct Geometry {
     int totx = 0, toty = 0;
     Real dx = 0, dy = 0;
     std::vector<CellMoments> cell;
+    // (by isFull / isCovered: the classes the solver works with)
     std::size_t nFull = 0, nCovered = 0, nCut = 0;
     const CellMoments& at(int i, int j) const {
         return cell[std::size_t(j) * totx + i];
@@ -569,12 +599,7 @@ inline Geometry build(const Grid& g, F momentFn, const Lattice& base) {
             CellMoments m = momentFn(xf[std::size_t(i)], xf[std::size_t(i) + 1],
                                      yf[std::size_t(j)], yf[std::size_t(j) + 1]);
             closeEB(m, g.dx, g.dy);
-            if (m.vol > Real(1) - Real(1e-6))   // 1e-6 > fp32 epsilon
-                ++G.nFull;
-            else if (m.vol < Real(1e-6))
-                ++G.nCovered;
-            else
-                ++G.nCut;
+            ++(isFull(m) ? G.nFull : isCovered(m) ? G.nCovered : G.nCut);
             G.cell[std::size_t(j) * G.totx + i] = m;
         }
     return G;
@@ -718,7 +743,7 @@ inline std::vector<InjCell> buildInjection(const Grid& g,
             // NEXT wall of the body (alive, with a wall of its own, but not
             // this one): taking it too would blow the end of the piece twice.
             const CellMoments& m = geo.cell[id];
-            if (!(m.vol > Real(1e-9))) return false;
+            if (!(m.vol > kTiny)) return false;
             const double sx = (double(m.apXhi) - double(m.apXlo)) * double(g.dy);
             const double sy = (double(m.apYhi) - double(m.apYlo)) * double(g.dx);
             return sx * e.nx + sy * e.ny > 1e-7 * double(g.dx);
@@ -986,7 +1011,7 @@ inline std::vector<InjCell> buildInjectionMoving(
     std::vector<std::array<Real, 2>> rot;
     const std::size_t tx = std::size_t(M.g0.totx);
     const auto live = [&](std::size_t id) {
-        return M.g0.cell[id].vol > Real(1e-9) || M.g1.cell[id].vol > Real(1e-9);
+        return M.g0.cell[id].vol > kTiny || M.g1.cell[id].vol > kTiny;
     };
     for (std::size_t e = 0; e < edges.size(); ++e) {
         const double dx = disp[e][0], dy = disp[e][1];
@@ -1145,8 +1170,7 @@ inline Geometry buildRows(const Grid& g, F fn, const Lattice& base) {
             CellMoments m = fn(id, xf[std::size_t(i)], xf[std::size_t(i) + 1],
                                yf[j], yf[j + 1]);
             closeEB(m, g.dx, g.dy);
-            ++count[j][m.vol > Real(1) - Real(1e-6) ? 0
-                       : m.vol < Real(1e-6) ? 1 : 2];
+            ++count[j][isFull(m) ? 0 : isCovered(m) ? 1 : 2];
             G.cell[id] = m;
         }
     });
@@ -1184,7 +1208,7 @@ inline void buildRowsWindowInto(Geometry& G, const Grid& g, F fn,
     if (i0 > i1 || j0 > j1) return;
     if (win) { win[0] = i0; win[1] = i1; win[2] = j0; win[3] = j1; }
     const auto kind = [](const CellMoments& m) {
-        return m.vol > Real(1) - Real(1e-6) ? 0 : m.vol < Real(1e-6) ? 1 : 2;
+        return isFull(m) ? 0 : isCovered(m) ? 1 : 2;
     };
     std::vector<std::array<long, 3>> count(std::size_t(j1 - j0 + 1), {0, 0, 0});
     const auto row = [&](std::size_t r) {

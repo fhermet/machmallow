@@ -68,7 +68,7 @@ inline double cutTotalEnergy(const Grid& g, const cutcell::Geometry& geo) {
 namespace moving {
 
 inline bool alive(const cutcell::MovingGeometry& M, int i, int j) {
-    return M.g0.at(i, j).vol > Real(1e-9) || M.g1.at(i, j).vol > Real(1e-9);
+    return M.g0.at(i, j).vol > cutcell::kTiny || M.g1.at(i, j).vol > cutcell::kTiny;
 }
 
 // Give a state to the interior cells that are alive during the step but hold
@@ -85,7 +85,7 @@ template <class G, class GradAt, class Which>
 inline bool extendWith(G& g, const cutcell::MovingGeometry& M,
                        const cutcell::Geometry& geo, bool o2, GradAt gradAt,
                        Which which) {
-    const double tiny = 1e-9;
+    const double tiny = cutcell::kTinyD;
     std::vector<std::pair<std::size_t, Cons>> fresh;
     for (int j = 0; j < g.toty(); ++j)
         for (int i = 0; i < g.totx(); ++i) {
@@ -167,7 +167,7 @@ inline bool extend(Grid& g, const cutcell::MovingGeometry& M,
 // the apertures and the time integration are unchanged.
 inline bool wenoFace(const cutcell::MovingGeometry& M, int i, int j, int di,
                      int dj) {
-    const Real full = Real(1) - Real(1e-6);
+    const Real full = cutcell::kWenoFull;
     for (int k = -2; k <= 3; ++k) {
         const int ii = i + k * di, jj = j + k * dj;
         if (ii < 0 || ii >= M.g0.totx || jj < 0 || jj >= M.g0.toty)
@@ -205,7 +205,7 @@ inline std::vector<Cons> rate(const Grid& g, const cutcell::MovingGeometry& M,
     const bool o2 = gradIn != nullptr;
     const auto primAt = [&](int i, int j) { return toPrim(g.at(i, j)); };
     const bool visc = mu > 0 && o2;
-    const Real dx = g.dx, dy = g.dy, tiny = Real(1e-9);
+    const Real dx = g.dx, dy = g.dy, tiny = cutcell::kTiny;
     const Real hx = Real(0.5) * dx, hy = Real(0.5) * dy;
     const Real kT = visc ? heatConductivity(mu) : Real(0);
     const Real c23 = Real(2.0 / 3.0), c43 = Real(4.0 / 3.0);
@@ -378,7 +378,7 @@ inline void injectWith(const cutcell::MovingGeometry& M,
                        StateAt&& state, GradAt&& gradAt, XC&& xc, YC&& yc,
                        const std::vector<cutcell::InjCell>& cells,
                        const Prim& inj, Cons* dU) {
-    const Real tiny = Real(1e-9);
+    const Real tiny = cutcell::kTiny;
     const auto ax = [&](int i, int j) -> Real {
         if (!alive(M, i, j) || !alive(M, i + 1, j)) return 0;
         return M.avg.at(i, j).apXhi;
@@ -457,7 +457,7 @@ inline void inject(const Grid& g, const cutcell::MovingGeometry& M,
 template <class G, class Own>
 inline void handOver(const G& g, const cutcell::MovingGeometry& M, int i, int j,
                      const Cons& M1, Own own, Cons* extra) {
-    const double tiny = 1e-9, V = double(g.dx * g.dy);
+    const double tiny = cutcell::kTinyD, V = double(g.dx * g.dy);
     const auto k1 = [&](int a, int b) { return double(M.g1.at(a, b).vol); };
     const auto in = [&](int a, int b) {
         return a >= 0 && a < g.totx() && b >= 0 && b < g.toty();
@@ -486,7 +486,7 @@ inline void conservative(const Grid& g, const cutcell::MovingGeometry& M,
                          const std::vector<Cons>& dU, Real dt, Own own,
                          std::vector<Cons>& Dc, std::vector<Cons>& extra) {
     const Real V = g.dx * g.dy;
-    const double tiny = 1e-9;
+    const double tiny = cutcell::kTinyD;
     const auto k0 = [&](int i, int j) { return double(M.g0.at(i, j).vol); };
     const auto k1 = [&](int i, int j) { return double(M.g1.at(i, j).vol); };
     Dc.assign(g.q.size(), Cons{0, 0, 0, 0});
@@ -518,7 +518,7 @@ template <class Own>
 inline void hybrid(const Grid& g, const cutcell::MovingGeometry& M,
                    const std::vector<Cons>& Dc, Own own,
                    std::vector<Cons>& D) {
-    const double tiny = 1e-9;
+    const double tiny = cutcell::kTinyD;
     const auto k1 = [&](int i, int j) { return double(M.g1.at(i, j).vol); };
     D.assign(g.q.size(), Cons{0, 0, 0, 0});
     for (int j = NG; j < NG + g.ny; ++j)
@@ -558,7 +558,7 @@ inline void apply(Grid& out, const Grid& ref, const cutcell::MovingGeometry& M,
                   Real dt) {
     for (int j = NG; j < NG + ref.ny; ++j)
         for (int i = NG; i < NG + ref.nx; ++i)
-            if (M.g1.at(i, j).vol > Real(1e-9))
+            if (M.g1.at(i, j).vol > cutcell::kTiny)
                 out.at(i, j) = floorState(ref.at(i, j) +
                                           dt * D[ref.idx(i, j)] +
                                           extra[ref.idx(i, j)]);

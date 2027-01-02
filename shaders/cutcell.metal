@@ -14,7 +14,10 @@ using namespace metal;
 constant float GAMMA = 1.4f;
 constant float RHO_FLOOR = 1e-10f;
 constant float P_FLOOR = 1e-10f;
+// The thresholds of src/geometry/CutCell.hpp (kTiny, kWenoFull): one value,
+// mirrored here.
 constant float TINY = 1e-9f;
+constant float WENO_FULL = 1.0f - 1e-6f;
 constant float SPEED_CAP = 50.0f;
 constant int NG = 3;
 
@@ -752,7 +755,7 @@ inline float mvWeno5(float v0, float v1, float v2, float v3, float v4) {
 }
 inline bool mvWenoFace(device const MVMom* M,
                        device const uint* Mf, int id, int st) {
-    const float full = 1.0f - 1e-6f;
+    const float full = WENO_FULL;
     for (int k = -2; k <= 3; ++k) {
         const int c = id + k * st;
         if (mvK0(M, Mf, c) < full || mvK1(M, Mf, c) < full) return false;

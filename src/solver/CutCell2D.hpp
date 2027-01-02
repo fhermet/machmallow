@@ -63,7 +63,7 @@ inline std::vector<PrimGrad> lsqGradients(const Grid& g,
                                           const cutcell::Geometry& geo,
                                           bool limited = true,
                                           const std::vector<Real>* Gm = nullptr) {
-    const Real tiny = Real(1e-9);
+    const Real tiny = cutcell::kTiny;
     std::vector<PrimGrad> grad(g.q.size());
     const auto kap = [&](int i, int j) { return double(geo.at(i, j).vol); };
     const auto toPrim = [&](const Cons& q) {
@@ -216,7 +216,7 @@ inline std::vector<Cons> cutCellDiv(const Grid& g,
                                     const cutcell::Geometry& geo,
                                     bool limited = true, Real mu = 0) {
     const Real dx = g.dx, dy = g.dy, V = dx * dy;
-    const Real tiny = Real(1e-9);
+    const Real tiny = cutcell::kTiny;
     const Real hx = Real(0.5) * dx, hy = Real(0.5) * dy;
     const auto grad = lsqGradients(g, geo, limited);
     const auto kap = [&](int i, int j) { return double(geo.at(i, j).vol); };
@@ -361,7 +361,7 @@ inline Cons floorState(const Cons& q);   // defined below
 inline std::vector<Cons> cutCellDc(const Grid& g, const cutcell::Geometry& geo,
                                    std::vector<Cons>& Fx,
                                    std::vector<Cons>& Fy) {
-    const Real dx = g.dx, dy = g.dy, V = dx * dy, tiny = Real(1e-9);
+    const Real dx = g.dx, dy = g.dy, V = dx * dy, tiny = cutcell::kTiny;
     const auto kap = [&](int i, int j) { return double(geo.at(i, j).vol); };
     Fx.assign(g.q.size(), Cons{0, 0, 0, 0});
     Fy.assign(g.q.size(), Cons{0, 0, 0, 0});
@@ -429,7 +429,7 @@ inline std::vector<Cons> cutCellDcO2(const Grid& g,
                                      unsigned physSides = SideLeft | SideRight |
                                                           SideBottom | SideTop,
                                      Real mu = 0) {
-    const Real dx = g.dx, dy = g.dy, V = dx * dy, tiny = Real(1e-9);
+    const Real dx = g.dx, dy = g.dy, V = dx * dy, tiny = cutcell::kTiny;
     const Real hx = Real(0.5) * dx, hy = Real(0.5) * dy;
     const Real kT = mu > 0 ? heatConductivity(mu) : Real(0);
     const Real c23 = Real(2.0 / 3.0), c43 = Real(4.0 / 3.0);
@@ -583,7 +583,7 @@ inline void injectDcO2(const cutcell::Geometry& geo, Real dx, Real dy,
                        StateAt&& state, GradAt&& gradAt, XC&& xc, YC&& yc,
                        const std::vector<cutcell::InjCell>& cells,
                        const Prim& inj, Cons* Dc) {
-    const Real tiny = Real(1e-9), V = dx * dy;
+    const Real tiny = cutcell::kTiny, V = dx * dy;
     for (const cutcell::InjCell& c : cells) {
         const CellMoments& m = geo.at(c.i, c.j);
         const Real L = std::hypot(c.ax, c.ay);
@@ -629,7 +629,7 @@ inline void injectDcO2(const Grid& g, const cutcell::Geometry& geo,
 inline std::vector<Cons> cutCellHybridD(const Grid& g,
                                         const cutcell::Geometry& geo,
                                         const std::vector<Cons>& Dc) {
-    const Real tiny = Real(1e-9);
+    const Real tiny = cutcell::kTiny;
     const auto kap = [&](int i, int j) { return double(geo.at(i, j).vol); };
     std::vector<Cons> D(g.q.size(), Cons{0, 0, 0, 0});
     for (int j = NG; j < NG + g.ny; ++j)
@@ -665,7 +665,7 @@ inline std::vector<Cons> cutCellHybridD(const Grid& g,
 // Positivity-floored forward-Euler update of the fluid cells from a divergence.
 inline void applyCutUpdate(Grid& g, const cutcell::Geometry& geo,
                            const std::vector<Cons>& D, Real dt) {
-    const Real tiny = Real(1e-9);
+    const Real tiny = cutcell::kTiny;
     for (int j = NG; j < NG + g.ny; ++j)
         for (int i = NG; i < NG + g.nx; ++i)
             if (double(geo.at(i, j).vol) > double(tiny))
@@ -705,7 +705,7 @@ inline Cons floorState(const Cons& q) {
 template <class Fill>
 inline void stepCutCell(Grid& g, const cutcell::Geometry& geo, Real dt,
                         Fill fill, bool limited = true, Real mu = 0) {
-    const Real tiny = Real(1e-9);
+    const Real tiny = cutcell::kTiny;
     const auto kap = [&](int i, int j) { return double(geo.at(i, j).vol); };
 
     fill(g);
